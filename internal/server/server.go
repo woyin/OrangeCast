@@ -65,6 +65,12 @@ func New(cfg *config.Config, s *store.Store, worker *queue.Worker, refresher *rs
 	return srv, nil
 }
 
+// CleanupLoginLimiter 清理登录限流器中已过窗口的记录，防止 map 长期增长。
+// 由 serve 的周期清理任务调用。
+func (s *Server) CleanupLoginLimiter() {
+	s.loginLimiter.Cleanup()
+}
+
 // configureNotifications 在配置了 Webhook 或 Telegram 时，让 worker 在来源处理完成后推送通知。
 func configureNotifications(worker *queue.Worker, cfg *config.Config) {
 	if hook := notificationHook(cfg); worker != nil && hook != nil {
