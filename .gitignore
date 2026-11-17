@@ -8,6 +8,7 @@ deployment-config.md
 
 # Go 构建产物
 /orangecast
+/cloudwisepod
 /bin/
 data/
 *.db
@@ -48,7 +49,6 @@ go.work.sum
 .agents/
 .claude/
 skills-lock.json
-internal/server/*_hl-a_1.wav
 
 # pi-subagents 运行时产物（mission/handoff/worktree-diff）
 /.pi-subagents/

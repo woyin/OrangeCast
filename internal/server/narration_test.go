@@ -39,8 +39,8 @@ func seedHighlightAndNarration(t *testing.T, srv *Server, sourceID string) (stri
 		`{"title":"T","summary":{"text":"S","citations":["seg-0001"]},"keyPoints":[{"content":"要点","citations":["seg-0001"]}],"chapters":[],"quotes":[],"tags":[]}`)
 	srv.store.SetCurrentVersion(ctx, models.SourceEpisode, sourceID, store.KindKnowledgeCard, cv)
 
-	// 一条 Narration（hl-a）
-	os.MkdirAll(srv.cfg.NarrationDir, 0o755)
+	// 一条 Narration（hl-a）；音频目录用临时目录，避免 wav 被写进包目录。
+	srv.cfg.NarrationDir = t.TempDir()
 	rel := sourceID + "_hl-a_1.wav"
 	wavPath := filepath.Join(srv.cfg.NarrationDir, rel)
 	os.WriteFile(wavPath, []byte("fake-wav-content"), 0o644)
