@@ -78,12 +78,19 @@ func runServe() {
 	srv.StartAutomaticDiscovery(workerCtx)
 	srv.StartKnowledgeArticles(workerCtx)
 	srv.StartLearningReviews(workerCtx)
+	// 运行期清理：过期会话与登录限流记录（启动即清理一次，之后每小时）。
+	go runPeriodicCleanup(workerCtx, runtimeCleanupInterval, func(ctx context.Context) error {
+		srv.CleanupLoginLimiter()
+		return s.DeleteExpiredSessions(ctx)
+	})
 
 	httpServer := &http.Server{
-		Addr:         ":" + cfg.Port,
-		Handler:      srv.Router(),
-		ReadTimeout:  15 * time.Minute, // 上传大文件需要
-		WriteTimeout: 15 * time.Minute,
+		Addr:              ":" + cfg.Port,
+		Handler:           srv.Router(),
+		ReadTimeout:       15 * time.Minute, // 上传大文件需要
+		WriteTimeout:      15 * time.Minute,
+		ReadHeaderTimeout: 10 * time.Second, // 限制慢速请求头，防慢速攻击
+		IdleTimeout:       2 * time.Minute,  // 复用连接的空闲上限
 	}
 
 	// 优雅关闭
@@ -101,5 +108,31 @@ func runServe() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	workerCancel()
-	_ = httpServer.Shutdown(ctx)
+	if err := httpServer.Shutdown(ctx); err != nil {
+		log.Printf("HTTP 服务关闭失败: %v", err)
+	}
+}
+
+// runtimeCleanupInterval 运行期清理周期：过期会话与登录限流记录。
+const runtimeCleanupInterval = time.Hour
+
+// runPeriodicCleanup 立即执行一次清理，之后按 interval 周期执行；ctx 取消后退出。
+// 单次清理失败只记日志，不终止服务。
+func runPeriodicCleanup(ctx context.Context, interval time.Duration, cleanup func(context.Context) error) {
+	cleanupOnce := func() {
+		if err := cleanup(ctx); err != nil {
+			log.Printf("运行期清理失败: %v", err)
+		}
+	}
+	cleanupOnce()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cleanupOnce()
+		}
+	}
 }
