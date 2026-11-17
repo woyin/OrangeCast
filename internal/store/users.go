@@ -81,10 +81,13 @@ func (s *Store) CreateSession(ctx context.Context, userID, expiresAt string) (st
 }
 
 // GetSessionByToken 按 token 查会话，返回未过期的会话对应的 userID。
+// expires_at 可能是 RFC3339（2026-11-17T10:00:00Z）或 'YYYY-MM-DD HH:MM:SS'，
+// 比较前用 datetime() 归一到同一格式：直接比较字符串时 'T'(0x54) 大于 ' '(0x20)，
+// 会把当天已过期的会话判为有效。
 func (s *Store) GetSessionByToken(ctx context.Context, token string) (string, error) {
 	var userID string
 	err := s.DB.QueryRowContext(ctx,
-		`SELECT user_id FROM sessions WHERE token = ? AND expires_at > datetime('now')`, token).
+		`SELECT user_id FROM sessions WHERE token = ? AND datetime(expires_at) > datetime('now')`, token).
 		Scan(&userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
@@ -102,8 +105,9 @@ func (s *Store) DeleteSession(ctx context.Context, token string) error {
 }
 
 // DeleteExpiredSessions 清理过期会话。
+// 同样用 datetime(expires_at) 归一，兼容 RFC3339 与 'YYYY-MM-DD HH:MM:SS' 两种历史写法。
 func (s *Store) DeleteExpiredSessions(ctx context.Context) error {
-	_, err := s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE expires_at <= datetime('now')`)
+	_, err := s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE datetime(expires_at) <= datetime('now')`)
 	return err
 }
 
