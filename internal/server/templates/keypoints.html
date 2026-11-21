@@ -1,7 +1,7 @@
 {{define "title"}}关键要点 · OrangeCast{{end}}
 {{define "content"}}
 <h1>关键要点</h1>
-<p class="meta">要把素材用于 Scout，请前往 <a href="/themes">主题</a> 选择已授权的 KeyPoint；“集合”不是编辑流程的一部分。</p>
+<p class="meta"><a href="/notes">返回笔记与重点</a> · <a href="/snips">随听片段</a> · <a href="/themes">主题集合</a></p>
 
 <form method="get" action="/keypoints" class="panel"><h2>筛选素材</h2><label>来源类型 <select name="source_type"><option value="">全部</option><option value="episode" {{if eq .Filter.SourceType "episode"}}selected{{end}}>Episode</option><option value="upload" {{if eq .Filter.SourceType "upload"}}selected{{end}}>Upload</option><option value="document" {{if eq .Filter.SourceType "document"}}selected{{end}}>Document</option></select></label><label>Source ID <input name="source_id" value="{{.Filter.SourceID}}"></label><label>Podcast ID <input name="podcast_id" value="{{.Filter.PodcastID}}"></label><label>Theme ID <input name="theme_id" value="{{.Filter.ThemeID}}"></label><label>状态 <select name="status"><option value="">全部</option><option value="inbox" {{if eq .Filter.Status "inbox"}}selected{{end}}>Inbox</option><option value="shortlisted" {{if eq .Filter.Status "shortlisted"}}selected{{end}}>Shortlisted</option><option value="used" {{if eq .Filter.Status "used"}}selected{{end}}>Used</option><option value="dismissed" {{if eq .Filter.Status "dismissed"}}selected{{end}}>Dismissed</option></select></label><label>学习质量 <select name="quality_status"><option value="">全部</option><option value="needs_review" {{if eq .Filter.QualityStatus "needs_review"}}selected{{end}}>待审</option><option value="ready" {{if eq .Filter.QualityStatus "ready"}}selected{{end}}>可发现</option><option value="owner_confirmed" {{if eq .Filter.QualityStatus "owner_confirmed"}}selected{{end}}>Owner 确认</option><option value="dismissed" {{if eq .Filter.QualityStatus "dismissed"}}selected{{end}}>不采用</option></select></label><label>从 <input type="date" name="from" value="{{.Filter.From}}"></label><label>至 <input type="date" name="to" value="{{.Filter.To}}"></label><button class="btn" type="submit">应用筛选</button> <a class="btn btn-secondary" href="/keypoints">清除</a></form>
 
@@ -40,6 +40,7 @@
       <option value="dismissed" {{if eq .QualityStatus "dismissed"}}selected{{end}}>不采用</option>
     </select>
     {{if .StaleAt}}<span class="meta" title="{{.StaleReason}}">已陈旧</span>{{end}}
+    {{if and (not .StaleAt) (or (eq .QualityStatus "ready") (eq .QualityStatus "owner_confirmed"))}}<a class="btn btn-secondary" href="/themes?keypoint={{.ID}}#theme-materials">加入主题集合</a>{{end}}
     <button class="btn btn-secondary kp-annotate" data-source-type="{{.SourceType}}" data-source-id="{{.SourceID}}" data-segment-ids="{{.CitationsJSON}}" data-start="{{.TimeStart}}" data-end="{{.TimeEnd}}" data-title="{{.SourceTitle}}">标注</button>
     <button class="btn btn-secondary kp-pin" data-source-type="{{.SourceType}}" data-source-id="{{.SourceID}}" data-segment-ids="{{.CitationsJSON}}" data-start="{{.TimeStart}}" data-end="{{.TimeEnd}}" data-title="{{.SourceTitle}}">收藏</button>
   </div>
@@ -226,7 +227,15 @@
         : '/sources/' + encodeURIComponent(kp.source_type) + '/' + encodeURIComponent(kp.source_id) + '?t=' + encodeURIComponent(kp.time_start);
       link.textContent = kp.source_title;
       meta.append(link, document.createTextNode(' · ' + fmtTime(kp.time_start) + '–' + fmtTime(kp.time_end)));
-      info.append(title, description, meta); row.append(info); resultsDiv.append(row);
+      info.append(title, description, meta);
+      if (!kp.stale_at && (kp.quality_status === 'ready' || kp.quality_status === 'owner_confirmed')) {
+        const add = document.createElement('a');
+        add.className = 'btn btn-secondary';
+        add.href = '/themes?keypoint=' + encodeURIComponent(kp.id) + '#theme-materials';
+        add.textContent = '加入主题集合';
+        info.append(add);
+      }
+      row.append(info); resultsDiv.append(row);
     });
     if (!(data.results || []).length) { const empty = document.createElement('p'); empty.className = 'empty'; empty.textContent = '无匹配结果。'; resultsDiv.append(empty); }
   }

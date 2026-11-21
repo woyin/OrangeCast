@@ -1,55 +1,239 @@
 {{define "title"}}结构导图 · OrangeCast{{end}}
 {{define "content"}}
-<div class="page-head"><h1>结构导图</h1><a class="btn btn-secondary" href="/sources/{{.SourceType}}/{{.SourceID}}">返回来源</a></div>
-<p class="hint">节点来自已通过门禁的知识卡片：章节为骨架、要点为分支，时间范围由程序按 Citation 解析。导图<strong>不新增</strong>原文以外的内容。</p>
-<ul id="mindmap" class="keypoints" data-endpoint="/api/mindmap/{{.SourceType}}/{{.SourceID}}"></ul>
+<div class="page-head">
+  <h1>结构导图</h1>
+  <a class="btn btn-secondary" id="mindmap-back" href="/sources/{{.SourceType}}/{{.SourceID}}">返回来源</a>
+</div>
+<p class="hint">节点来自已通过门禁的知识卡片：章节为骨架、要点为分支，位置由程序按 Citation 解析。点击章节圆点折叠或展开分支；点击章节或要点把原音定位到该处：同一来源已在底部播放器打开时直接跳播，不离开本页；否则打开来源并带上定位。导图<strong>不新增</strong>原文以外的内容，也不缓存服务器数据。</p>
+<div class="mindmap-toolbar" role="group" aria-label="导图操作">
+  <button type="button" id="mindmap-expand">展开全部章节</button>
+  <button type="button" id="mindmap-collapse">折叠全部章节</button>
+  <span class="meta">键盘：Tab 选中节点，Enter 或空格折叠 / 定位。</span>
+</div>
+<div class="mindmap-stage panel" id="mindmap-stage" data-source-type="{{.SourceType}}" data-source-id="{{.SourceID}}">
+  <svg id="mindmap-svg" class="mindmap-svg" role="group" aria-label="知识卡片结构导图"></svg>
+  <ul id="mindmap" class="keypoints" data-endpoint="/api/mindmap/{{.SourceType}}/{{.SourceID}}" hidden></ul>
+</div>
 <p id="mindmap-feedback" class="meta" aria-live="polite"></p>
 <script>
 (function () {
+  'use strict';
   const list = document.getElementById('mindmap');
-  if (!list) return;
+  const svg = document.getElementById('mindmap-svg');
+  const stage = document.getElementById('mindmap-stage');
+  if (!list || !svg || !stage) return;
   const feedback = document.getElementById('mindmap-feedback');
-  const link = (type, id, sec) => '/sources/' + encodeURIComponent(type) + '/' + encodeURIComponent(id) + '?t=' + sec.toFixed(3);
-  fetch(list.dataset.endpoint, { credentials: 'same-origin' })
-    .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
-    .then(data => {
-      const root = data.root;
-      list.innerHTML = '';
-      const rootItem = document.createElement('li');
-      rootItem.innerHTML = '<strong></strong>';
-      rootItem.querySelector('strong').textContent = root.label || '(无标题)';
-      const children = document.createElement('ul');
-      (root.children || []).forEach(node => {
-        const li = document.createElement('li');
-        const head = document.createElement('a');
-        head.href = link(data.source_type, data.source_id, node.start || 0);
-        head.textContent = node.label;
-        li.appendChild(head);
-        if (node.detail) {
-          const p = document.createElement('p');
-          p.className = 'meta';
-          p.textContent = node.detail;
-          li.appendChild(p);
-        }
-        if (node.children && node.children.length) {
-          const sub = document.createElement('ul');
-          node.children.forEach(child => {
-            const cli = document.createElement('li');
-            const a = document.createElement('a');
-            a.href = link(data.source_type, data.source_id, child.start || 0);
-            a.textContent = child.label;
-            cli.appendChild(a);
-            sub.appendChild(cli);
-          });
-          li.appendChild(sub);
-        }
-        children.appendChild(li);
+  const NS = 'http://www.w3.org/2000/svg';
+  const sourceType = stage.dataset.sourceType || '';
+  const sourceId = stage.dataset.sourceId || '';
+  const isDocument = sourceType === 'document';
+  const sourceURL = isDocument
+    ? '/documents/' + encodeURIComponent(sourceId)
+    : '/sources/' + encodeURIComponent(sourceType) + '/' + encodeURIComponent(sourceId);
+  const storageKey = 'cwp-mindmap:' + sourceType + ':' + sourceId;
+  const rowH = 44;
+  const width = 960;
+
+  const fmtTime = sec => { const t = Math.max(0, Math.floor(sec || 0)), m = Math.floor(t / 60), s = t % 60; return m + ':' + String(s).padStart(2, '0'); };
+  const paragraph = sec => Math.max(1, Math.round(sec || 0));
+  const positionText = sec => isDocument ? '段落 ' + paragraph(sec) : fmtTime(sec);
+  const nodeHref = sec => isDocument
+    ? sourceURL + '#' + sourceId + '-p' + String(paragraph(sec)).padStart(4, '0')
+    : sourceURL + '?t=' + Number(sec || 0).toFixed(1);
+  function say(text) { if (feedback) feedback.textContent = text; }
+
+  // 返回来源：回到来路（同来源的 /dj 或详情页）保留模式；来路不明时回到来源本身。
+  const back = document.getElementById('mindmap-back');
+  if (back) {
+    let target = sourceURL;
+    try {
+      const ref = new URL(document.referrer);
+      if (ref.origin === location.origin && (ref.pathname === sourceURL || ref.pathname === sourceURL + '/dj')) target = ref.href;
+    } catch (_) { target = sourceURL; }
+    back.href = target;
+  }
+
+  // 折叠状态按来源保存在本会话：离开再回来仍保留阅读上下文。
+  let collapsed = new Set();
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(storageKey) || '[]');
+    if (Array.isArray(saved)) saved.forEach(id => { if (typeof id === 'string') collapsed.add(id); });
+  } catch (_) { collapsed = new Set(); }
+  function saveCollapsed() {
+    try { sessionStorage.setItem(storageKey, JSON.stringify(Array.from(collapsed))); } catch (_) { /* 存储不可用时仅丢失本次上下文 */ }
+  }
+
+  const el = (tag, attrs) => {
+    const node = document.createElementNS(NS, tag);
+    if (attrs) Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, String(v)));
+    return node;
+  };
+  function focusable(node, label) {
+    node.setAttribute('tabindex', '0');
+    node.setAttribute('role', 'button');
+    node.setAttribute('aria-label', label);
+    return node;
+  }
+  function onActivate(node, action) {
+    node.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') { event.preventDefault(); action(); }
+    });
+  }
+
+  function openTarget(startSec, label) {
+    if (isDocument) {
+      say('打开文档段落 ' + paragraph(startSec) + '：' + label);
+      window.location.href = nodeHref(startSec);
+      return;
+    }
+    const st = window.CWPListening && typeof window.CWPListening.state === 'function' ? window.CWPListening.state() : null;
+    if (st && st.spec && st.spec.sourceType === sourceType && st.spec.sourceId === sourceId && st.transport) {
+      st.transport.seek(startSec || 0);
+      st.transport.play();
+      say('底部播放器已定位到 ' + fmtTime(startSec) + '：' + label);
+      return;
+    }
+    window.location.href = nodeHref(startSec);
+  }
+
+  let data = null;
+  function toggle(chapterId) {
+    if (collapsed.has(chapterId)) collapsed.delete(chapterId); else collapsed.add(chapterId);
+    saveCollapsed();
+    renderTree();
+  }
+
+  function renderTree() {
+    svg.replaceChildren();
+    if (!data) return;
+    const root = data.root || { label: '(无标题)', children: [] };
+    const chapters = Array.isArray(root.children) ? root.children : [];
+    if (chapters.length === 0) {
+      const empty = el('text', { x: width / 2, y: 120, 'text-anchor': 'middle', 'font-size': '13px', fill: '#64748b' });
+      empty.textContent = isDocument ? '该来源的卡片还没有可解析位置的段落节点。' : '该来源的卡片还没有可解析位置的章节。';
+      svg.setAttribute('viewBox', '0 0 ' + width + ' 240');
+      svg.style.height = '240px';
+      svg.appendChild(empty);
+      say(isDocument ? '没有可定位的段落节点；请回到来源核对卡片。' : '没有可定位的章节节点；请回到来源核对卡片与转录。');
+      return;
+    }
+
+    const rows = [];
+    const centers = new Map();
+    let cursorY = 48;
+    chapters.forEach((ch, ci) => {
+      const chapterId = ch.id || ('chapter-' + ci);
+      const kids = collapsed.has(chapterId) ? [] : (ch.children || []);
+      const span = Math.max(1, kids.length);
+      centers.set(ci, { y: cursorY + ((span - 1) * rowH) / 2, startY: cursorY, kids: kids, chapterId: chapterId, collapsible: (ch.children || []).length > 0 });
+      rows.push({ ch: ch, ci: ci });
+      cursorY += span * rowH;
+    });
+
+    const height = Math.max(240, cursorY + 48);
+    svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+    svg.style.height = height + 'px';
+
+    const rootX = 40, rootY = Math.max(60, height / 2), chX = 280, kpX = 580;
+    const rootLabel = root.label || '(无标题)';
+    const rootG = el('g', { transform: 'translate(' + rootX + ',' + (rootY - 18) + ')' });
+    rootG.appendChild(el('rect', { width: 140, height: 36, rx: 8, fill: '#4f46e5' }));
+    const rt = el('text', { x: 70, y: 22, 'text-anchor': 'middle', 'font-size': '12px', 'font-weight': '600', fill: '#ffffff' });
+    rt.textContent = rootLabel.length > 10 ? rootLabel.slice(0, 9) + '…' : rootLabel;
+    const rTip = el('title');
+    rTip.textContent = rootLabel;
+    rootG.append(rt, rTip);
+    svg.appendChild(rootG);
+
+    chapters.forEach((ch, ci) => {
+      const info = centers.get(ci);
+      const cy = info.y;
+      const start = ch.start || 0;
+      const chLabel = ch.label || '';
+      svg.appendChild(el('path', {
+        d: 'M ' + (rootX + 140) + ' ' + rootY + ' C ' + ((rootX + 140 + chX) / 2) + ' ' + rootY + ', ' + ((rootX + 140 + chX) / 2) + ' ' + cy + ', ' + chX + ' ' + cy,
+        fill: 'none', stroke: '#cbd5e1', 'stroke-width': 2,
+      }));
+
+      const chG = el('g', { transform: 'translate(' + chX + ',' + cy + ')' });
+      const toggleG = el('g', { 'data-node-id': info.chapterId, 'data-role': 'toggle', style: 'cursor:pointer' });
+      if (info.collapsible) toggleG.setAttribute('aria-expanded', String(!collapsed.has(info.chapterId)));
+      focusable(toggleG, (info.collapsible ? (collapsed.has(info.chapterId) ? '展开' : '折叠') : '没有分支') + '章节：' + chLabel);
+      toggleG.appendChild(el('circle', { cx: 0, cy: 0, r: 7, fill: collapsed.has(info.chapterId) ? '#f97316' : '#4f46e5' }));
+      toggleG.addEventListener('click', () => { if (info.collapsible) toggle(info.chapterId); });
+      onActivate(toggleG, () => { if (info.collapsible) toggle(info.chapterId); });
+
+      const labelG = el('g', { 'data-node-id': info.chapterId, 'data-role': 'chapter', style: 'cursor:pointer' });
+      focusable(labelG, '定位原音：' + positionText(start) + ' ' + chLabel);
+      const textNode = el('text', { x: 14, y: 4, 'font-size': '13px', 'font-weight': '600', fill: '#1e293b' });
+      const shortLabel = chLabel.length > 22 ? chLabel.slice(0, 21) + '…' : chLabel;
+      textNode.textContent = '[' + positionText(start) + '] ' + shortLabel + (collapsed.has(info.chapterId) && info.collapsible ? ' (+' + (ch.children || []).length + ')' : '');
+      labelG.appendChild(textNode);
+      if (ch.detail) {
+        const tip = el('title');
+        tip.textContent = chLabel + '\n' + ch.detail;
+        labelG.appendChild(tip);
+      }
+      labelG.addEventListener('click', () => openTarget(start, chLabel));
+      onActivate(labelG, () => openTarget(start, chLabel));
+
+      chG.append(toggleG, labelG);
+      svg.appendChild(chG);
+
+      info.kids.forEach((kp, ki) => {
+        const ky = info.startY + ki * rowH;
+        svg.appendChild(el('path', {
+          d: 'M ' + (chX + 230) + ' ' + cy + ' C ' + ((chX + 230 + kpX) / 2) + ' ' + cy + ', ' + ((chX + 230 + kpX) / 2) + ' ' + ky + ', ' + kpX + ' ' + ky,
+          fill: 'none', stroke: '#e2e8f0', 'stroke-width': 1.5,
+        }));
+        const kpStart = kp.start || 0;
+        const kpLabel = kp.label || '';
+        const kpG = el('g', { transform: 'translate(' + kpX + ',' + ky + ')', style: 'cursor:pointer', 'data-node-id': kp.id || ('keypoint-' + ci + '-' + ki), 'data-role': 'keypoint' });
+        focusable(kpG, '定位原音：' + positionText(kpStart) + ' ' + kpLabel);
+        kpG.appendChild(el('circle', { cx: 0, cy: 0, r: 4.5, fill: '#0891b2' }));
+        const kpText = el('text', { x: 10, y: 4, 'font-size': '12px', fill: '#334155' });
+        kpText.textContent = positionText(kpStart) + ' · ' + (kpLabel.length > 28 ? kpLabel.slice(0, 27) + '…' : kpLabel);
+        const tip = el('title');
+        tip.textContent = kpLabel + (kp.detail ? '\n' + kp.detail : '');
+        kpG.append(kpText, tip);
+        kpG.addEventListener('click', () => openTarget(kpStart, kpLabel));
+        onActivate(kpG, () => openTarget(kpStart, kpLabel));
+        svg.appendChild(kpG);
       });
-      rootItem.appendChild(children);
-      list.appendChild(rootItem);
-      if (feedback) feedback.textContent = '共 ' + (root.children || []).length + ' 个章节节点。';
+    });
+
+    const total = chapters.reduce((sum, ch) => sum + (ch.children || []).length, 0);
+    say('共 ' + chapters.length + ' 个章节节点、' + total + ' 个要点；折叠状态只保存在本会话。');
+  }
+
+  const expand = document.getElementById('mindmap-expand');
+  const collapse = document.getElementById('mindmap-collapse');
+  if (expand) expand.addEventListener('click', () => { collapsed.clear(); saveCollapsed(); renderTree(); });
+  if (collapse) collapse.addEventListener('click', () => {
+    (data && data.root && data.root.children ? data.root.children : []).forEach((ch, ci) => {
+      if ((ch.children || []).length > 0) collapsed.add(ch.id || ('chapter-' + ci));
+    });
+    saveCollapsed();
+    renderTree();
+  });
+
+  fetch(list.dataset.endpoint, { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+    .then(response => {
+      if (response.ok) return response.json();
+      if (response.status === 404) throw new Error('该来源还没有知识卡片');
+      throw new Error('HTTP ' + response.status);
     })
-    .catch(err => { if (feedback) feedback.textContent = '导图加载失败：' + err.message; });
+    .then(payload => { data = payload; renderTree(); })
+    .catch(error => {
+      say('导图加载失败：' + error.message + '。可重试；导图数据不会离线缓存。');
+      if (feedback) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.textContent = '重试';
+        retry.addEventListener('click', () => window.location.reload());
+        feedback.append(' ', retry);
+      }
+    });
 })();
 </script>
 {{end}}

@@ -3,8 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#4f46e5">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>{{block "title" .}}OrangeCast{{end}}</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png">
 <link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/player-extras.css">
 <script src="/static/private-state.js"></script>
 <script src="/static/view-lifecycle.js"></script>
 <script src="/static/form-actions.js"></script>
@@ -20,56 +28,70 @@
 <div class="app">
 <nav class="sidebar" id="site-nav" aria-label="主导航">
   <a href="/dashboard" class="brand">OrangeCast</a>
+  <div class="nav-quick" aria-label="常用入口">
+    <a class="nav-quick-link" href="/review/daily">每日回顾</a>
+    <a class="nav-quick-link" href="/snips">随听片段</a>
+    <a class="nav-quick-link" href="/notes">笔记</a>
+    <a class="nav-quick-link" href="/search">搜索</a>
+  </div>
   <div class="nav-links">
     <a class="nav-primary" href="/dashboard">首页</a>
     <details class="nav-menu">
-      <summary>资料</summary>
+      <summary>资料库</summary>
       <div class="nav-menu-panel">
         <a href="/podcasts">播客订阅</a>
-        <a href="/uploads">上传音频</a>
+        <a href="/uploads">上传与链接导入</a>
         <a href="/documents">文档来源</a>
-        <a href="/podcasts/opml">导入 OPML</a>
+        <a href="/listening-queue">稍后听队列</a>
+        <details class="nav-sub"><summary>迁移与离线</summary>
+          <a href="/podcasts/opml">导入 OPML</a>
+          <a href="/offline">离线学习</a>
+        </details>
       </div>
     </details>
     <details class="nav-menu">
-      <summary>学习</summary>
+      <summary>听学与回顾</summary>
       <div class="nav-menu-panel">
+        <a href="/review/daily">每日回顾</a>
         <a href="/practice">练习问题</a>
         <a href="/questions">学习问题</a>
-        <a href="/review">每周回顾</a>
-        <a href="/review/daily">每日回顾</a>
-        <a href="/listening-queue">稍后听</a>
-        <a href="/listening-reflections">听后整理</a>
-        <a href="/voice-notes">语音笔记</a>
-        <a href="/offline">离线学习</a>
-        <a href="/learning-exports">学习成果导出</a>
+        <details class="nav-sub"><summary>更多输入与排期</summary>
+          <a href="/review">每周回顾</a>
+          <a href="/listening-reflections">听后整理</a>
+          <a href="/voice-notes">语音笔记</a>
+          <a href="/learning-exports">学习成果导出</a>
+        </details>
       </div>
     </details>
     <details class="nav-menu">
-      <summary>整理</summary>
+      <summary>笔记、Snip 与检索</summary>
       <div class="nav-menu-panel">
-        <a href="/snips">片段</a>
+        <a href="/snips">随听片段 (Snip)</a>
         <a href="/notes">笔记与重点</a>
-        <a href="/keypoints">要点</a>
-        <a href="/search">搜索</a>
+        <a href="/keypoints">全局要点</a>
+        <a href="/search">全库搜索</a>
         <a href="/ask">问我的库</a>
-        <a href="/themes">主题</a>
-        <a href="/graph">知识图谱</a>
+        <details class="nav-sub"><summary>结构与主题</summary>
+          <a href="/themes">主题集合</a>
+          <a href="/graph">知识图谱</a>
+        </details>
       </div>
     </details>
     <details class="nav-menu">
-      <summary>创作</summary>
+      <summary>创作工作台</summary>
       <div class="nav-menu-panel">
         <a href="/knowledge-articles">知识文章</a>
-        <a href="/knowledge-updates">文章更新</a>
         <a href="/digests">单集精读</a>
         <a href="/workbench">创作工作空间</a>
-        <a href="/attention">注意力队列</a>
-        <a href="/quality-cases">质量案例</a>
+        <details class="nav-sub"><summary>增量与门禁治理</summary>
+          <a href="/knowledge-updates">文章更新</a>
+          <a href="/attention">注意力队列</a>
+          <a href="/quality-cases">质量案例</a>
+        </details>
       </div>
     </details>
     <details class="nav-menu">
-      <summary>系统</summary>
+      <summary>系统与设置</summary>
       <div class="nav-menu-panel">
         <a href="/progress">处理进度</a>
         <a href="/automation">任务与成本</a>
@@ -94,7 +116,7 @@
 <div class="dock-queue"><button id="listening-snip" class="player-chip" type="button" title="保存当前这一句前后的片段（快捷键 S）">✂ Snip</button><button id="listening-prev" class="player-chip" type="button">上一项</button><button id="listening-next" class="player-chip" type="button">下一项</button><button id="listening-stop" class="dock-close" type="button" title="停止并清空播放会话" aria-label="停止并清空播放会话">停止</button></div>
 </div>
 <details class="dock-more"><summary>更多：睡眠定时、区间循环、笔记与录音</summary><div class="dock-more-body">
-<label>睡眠<select id="listening-sleep"><option value="0">关闭</option><option value="15">15分钟</option><option value="30">30分钟</option><option value="60">60分钟</option></select></label><label>循环起点（秒）<input id="listening-loop-start" type="number" min="0" step="0.1"></label><label>循环终点（秒）<input id="listening-loop-end" type="number" min="0" step="0.1"></label><button id="listening-loop-set" type="button">循环原音区间</button><button id="listening-loop-clear" type="button">关闭循环</button><button id="listening-note" type="button">记录当前播放</button><button id="reflection-start" data-reflection-start type="button">听后整理</button><button id="voice-start" type="button">录音笔记</button>
+<label>睡眠<select id="listening-sleep"><option value="0">关闭</option><option value="15">15分钟</option><option value="30">30分钟</option><option value="60">60分钟</option></select></label><label>循环起点（秒）<input id="listening-loop-start" type="number" min="0" step="0.1"></label><label>循环终点（秒）<input id="listening-loop-end" type="number" min="0" step="0.1"></label><button id="listening-loop-set" type="button">循环原音区间</button><button id="listening-loop-clear" type="button">关闭循环</button><label class="player-check"><input id="listening-vocal-boost" type="checkbox">人声增强</label><label class="player-check"><input id="listening-skip-silence" type="checkbox">跳过空白</label><label class="player-check" title="开启后手机锁屏或蓝牙耳机双击下一曲直接保存 Snip"><input id="listening-headphone-snip" type="checkbox">锁屏耳机键存 Snip</label><button id="listening-note" type="button">记录当前播放</button><button id="reflection-start" data-reflection-start type="button">听后整理</button><button id="voice-start" type="button">录音笔记</button>
 </div></details>
 <p id="listening-feedback" aria-live="polite"></p>
 <form id="listening-note-form" hidden><p id="listening-note-anchor"></p><label>我的理解<textarea id="listening-note-content" rows="3" required></textarea></label><button type="submit">保存当前播放的笔记</button><button id="listening-note-cancel" type="button">收起</button><span id="listening-note-feedback" aria-live="polite"></span></form>

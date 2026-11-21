@@ -76,6 +76,30 @@ func TestThemeBoardCreateConfirmAndLinkKeyPoint(t *testing.T) {
 	if !strings.Contains(checkRec.Body.String(), "选择一条素材") || !strings.Contains(checkRec.Body.String(), "审查成本") {
 		t.Fatalf("theme board should show material selector and visible member: %s", checkRec.Body.String())
 	}
+	pointID := keyPoints[0].ID
+	pointPage := doWithCookie(srv, session, http.MethodGet, "/keypoints")
+	if pointPage.Code != http.StatusOK || !strings.Contains(pointPage.Body.String(), "/themes?keypoint="+pointID) {
+		t.Errorf("keypoint page should link to the selected material: %d", pointPage.Code)
+	}
+	picked := doWithCookie(srv, session, http.MethodGet, "/themes?profile="+profile.ID+"&keypoint="+pointID)
+	if picked.Code != http.StatusOK || !strings.Contains(picked.Body.String(), `<option value="`+pointID+`" selected>`) {
+		t.Errorf("theme board should select the linked keypoint: %d", picked.Code)
+	}
+	missing := doWithCookie(srv, session, http.MethodGet, "/themes?profile="+profile.ID+"&keypoint=missing")
+	if missing.Code != http.StatusOK || !strings.Contains(missing.Body.String(), "所选要点当前不可用于主题") {
+		t.Errorf("unavailable material should be reported: %d", missing.Code)
+	}
+	notes := doWithCookie(srv, session, http.MethodGet, "/notes")
+	start := strings.Index(notes.Body.String(), `<nav aria-label="整理笔记与片段">`)
+	if start < 0 {
+		t.Fatal("notes workspace is missing its navigation")
+	}
+	navigation, _, _ := strings.Cut(notes.Body.String()[start:], "</nav>")
+	for _, path := range []string{"/snips", "/keypoints", "/themes"} {
+		if !strings.Contains(navigation, `href="`+path+`"`) {
+			t.Errorf("notes workspace is missing link to %s", path)
+		}
+	}
 	if rec := post("/themes/keypoints", "profile_id="+profile.ID+"&theme_id="+themes[0].ID+"&keypoint_id="+keyPoints[0].ID+"&relationship=conflicts"); rec.Code != http.StatusSeeOther {
 		t.Fatalf("keypoint relation should persist: %d", rec.Code)
 	}

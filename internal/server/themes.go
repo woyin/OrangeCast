@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -55,7 +56,8 @@ func (srv *Server) handleThemes(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "加载编辑画像失败", http.StatusInternalServerError)
 		return
 	}
-	data := map[string]any{"Profiles": profiles, "CSRF": auth.CSRFValue(r)}
+	requestedPoint := strings.TrimSpace(r.URL.Query().Get("keypoint"))
+	data := map[string]any{"Profiles": profiles, "CSRF": auth.CSRFValue(r), "RequestedKeyPoint": requestedPoint}
 	profileID := strings.TrimSpace(r.URL.Query().Get("profile"))
 	if profileID == "" && len(profiles) > 0 {
 		profileID = profiles[0].ID
@@ -116,10 +118,22 @@ func (srv *Server) handleThemes(w http.ResponseWriter, r *http.Request) {
 			view.Ready = theme.Status == "confirmed" && view.SourceCount >= 2
 			views = append(views, view)
 		}
-		keyPoints, _, err := srv.store.ListKeyPointsFiltered(r.Context(), store.KeyPointFilter{}, 1, 500)
-		if err != nil {
-			http.Error(w, "加载 KeyPoint 选项失败", http.StatusInternalServerError)
-			return
+		var keyPoints []*store.KeyPointRow
+		if requestedPoint != "" {
+			point, err := srv.store.GetKeyPoint(r.Context(), requestedPoint)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				http.Error(w, "加载所选素材失败", http.StatusInternalServerError)
+				return
+			}
+			if point != nil {
+				keyPoints = []*store.KeyPointRow{point}
+			}
+		} else {
+			keyPoints, _, err = srv.store.ListKeyPointsFiltered(r.Context(), store.KeyPointFilter{}, 1, 500)
+			if err != nil {
+				http.Error(w, "加载 KeyPoint 选项失败", http.StatusInternalServerError)
+				return
+			}
 		}
 		// SourceScope is no longer a creative-use gate. Archived Sources are
 		// still rejected by AddKeyPointToTheme when the Owner chooses one.

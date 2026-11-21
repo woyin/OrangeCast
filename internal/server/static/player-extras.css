@@ -1,0 +1,23 @@
+/* 来源页播放器与素材证据选择的补充样式（player 角色新增，独立文件）。
+   基础类（.player-marker、.player-marker.snip、.seg-trans）仍在 app.css；这里只放新增规则，
+   避免同一规则出现两套。layout.html 已引入：<link rel="stylesheet" href="/static/player-extras.css"> */
+
+/* 本页来源与正在播放的来源分开显示：本页来源在标题旁，当前播放显示在状态行。 */
+.player-source { display: block; margin-top: .15rem; font-size: .8rem; color: var(--muted); }
+
+/* 进度轨道刻度：AI 章节、节目原厂章节、已存笔记各用不同颜色（Snip 沿用 app.css 的橙色）。 */
+.player-marker.chapter-tick { background: var(--accent); }
+.player-marker.shownotes-tick { background: #0ea5e9; }
+.player-marker.note { background: #16a34a; height: 12px; top: -3px; }
+
+/* 缺少当前版本译文时保留原文并明确说明。 */
+.transcript .seg-trans.missing { color: var(--muted); font-style: italic; }
+
+/* 可写素材候选的证据选择：勾选原文即可自动产生 Citation。 */
+.evidence-picker { display: grid; gap: .3rem; margin: .4rem 0; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: 8px; }
+.evidence-picker legend { font-size: .82rem; color: var(--muted); }
+.evidence-option { display: flex; gap: .45rem; align-items: flex-start; font-size: .88rem; line-height: 1.5; }
+.evidence-option input { margin-top: .25rem; }
+
+/* 来源页封面（来自播客元数据）。 */
+.source-cover { width: 96px; height: 96px; border-radius: 10px; object-fit: cover; float: left; margin: 0 .9rem .6rem 0; }

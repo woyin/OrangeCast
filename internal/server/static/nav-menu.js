@@ -3,7 +3,8 @@
 (function (root) {
   'use strict';
   const menus = Array.from(document.querySelectorAll('.nav-menu'));
-  const primary = Array.from(document.querySelectorAll('.nav-primary'));
+  // 常用入口（.nav-quick-link）与「首页」都算一级入口，跟随当前页面标记。
+  const primary = Array.from(document.querySelectorAll('.nav-primary, .nav-quick-link'));
   const toggle = document.querySelector('.nav-toggle');
 
   function setDrawer(open) {
@@ -31,7 +32,10 @@
       });
       if (hit) {
         menu.classList.add('current');
-        menu.open = true;
+        // 命中的链接可能嵌在 .nav-sub 里：一起展开祖先分组，保证次级入口可见。
+        for (let node = hit.link.parentElement; node; node = node.parentElement) {
+          if (node.tagName === 'DETAILS') node.open = true;
+        }
         hit.link.setAttribute('aria-current', 'page');
       } else {
         menu.classList.remove('current');

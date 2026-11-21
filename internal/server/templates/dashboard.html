@@ -8,7 +8,7 @@
 
 <div class="home-grid">
 <section class="panel"><h2>继续听</h2>{{range .Listening}}<p><a href="/sources/{{.SourceType}}/{{.SourceID}}{{if eq .Mode "dj"}}/dj{{end}}">{{.Title}} · {{if eq .Mode "dj"}}DJ{{else}}原音{{end}} · {{formatTime .Position}}</a></p>{{else}}<p class="empty">还没有收听记录。</p><a class="btn" href="/podcasts">选择播客开始听</a>{{end}}</section>
-<section class="panel"><h2>最近笔记</h2>{{range .Notes}}<p><a href="{{.Href}}">{{.Hit.Snippet}}</a> <span class="meta">{{.Label}}</span></p>{{else}}<p class="empty">收听时记录当前位置或选中的原文。</p>{{end}}<a href="/notes">全部笔记与重点 →</a></section>
+<section class="panel"><h2>最近笔记</h2>{{range .Notes}}<p><a href="{{.Href}}">{{.Hit.Snippet}}</a> <span class="meta">{{.Label}}</span></p>{{else}}<p class="empty">收听时记录当前位置或选中的原文。</p>{{end}}<p><a href="/notes">全部笔记与重点 →</a> · <a href="/snips">随听片段（Snip）→</a></p></section>
 <section class="panel"><h2>每日短回顾</h2><p>今日到期 {{.DueReviews}} 题。{{if .ActiveReview}}有未完成的会话。{{end}}</p><a class="btn" href="/review/daily">{{if .ActiveReview}}继续短会话{{else}}打开到期题目{{end}}</a></section>
 <section class="panel"><h2>本周回顾</h2><p>先尝试用自己的话解释，再查看冻结依据。</p><a class="btn btn-secondary" href="/review">打开学习回顾</a></section>
 <section class="panel"><h2>新生成文章</h2>{{range .ReadyArticles}}<p><a href="/knowledge-articles/{{.ID}}">{{.Title}}</a></p>{{else}}<p class="empty">已有重点和笔记后，<a href="/knowledge-articles">发现值得写的问题</a>。</p>{{end}}</section>
@@ -21,6 +21,7 @@
   <a class="card" href="/podcasts"><h3>播客订阅</h3><p>管理与处理订阅的播客</p></a>
   <a class="card" href="/uploads"><h3>音频上传</h3><p>上传本地音频进行转录分析</p></a>
   <a class="card" href="/search"><h3>全库搜索</h3><p>检索所有转录与分析内容</p></a>
+  <a class="card" href="/graph"><h3>知识图谱</h3><p>按集合与相似度查看要点关系</p></a>
   <a class="card" href="/settings"><h3>设置</h3><p>模型、预算、TTS 与安全配置</p></a>
 </div>
 

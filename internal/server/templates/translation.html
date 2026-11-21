@@ -38,9 +38,9 @@
   {{range .Rows}}
     <div class="list-item">
       <div class="grow">
-        <p class="meta">{{formatTime .Start}} · 第 {{.Index}} 段</p>
+        <p class="meta">{{formatTime .Start}} · 第 {{.Index}} 段 · <a href="/sources/{{$.SourceType}}/{{$.SourceID}}?t={{.Start}}">回原音核对</a></p>
         <p>{{.Original}}</p>
-        {{if .TranslatedOK}}<p><strong>译文：</strong>{{.Translated}}</p>{{else}}<p class="meta">尚未翻译</p>{{end}}
+        {{if .TranslatedOK}}<p><strong>译文：</strong>{{.Translated}}</p>{{else}}<p class="meta">本段尚无译文：以上为原文，可回原音核对。</p>{{end}}
       </div>
     </div>
   {{end}}

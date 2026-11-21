@@ -34,7 +34,7 @@ func TestTranslationPage_ShowsAlignedRows(t *testing.T) {
 		t.Fatalf("状态码 %d", rec.Code)
 	}
 	body := rec.Body.String()
-	for _, want := range []string{"通胀是物价上升", "通胀就是物价上涨", "尚未翻译", "带证衍生"} {
+	for _, want := range []string{"通胀是物价上升", "通胀就是物价上涨", "本段尚无译文", "带证衍生"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("译文页缺少 %q", want)
 		}

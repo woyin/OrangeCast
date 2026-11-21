@@ -51,6 +51,7 @@ func (srv *Server) registerStaticRoutes(mux *http.ServeMux) {
 }
 
 func (srv *Server) registerPublicRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/manifest.webmanifest", srv.handleWebManifest)
 	mux.HandleFunc("/offline", srv.handleOfflineShell)
 	mux.HandleFunc("/sw.js", srv.handleOfflineWorker)
 	mux.Handle("/login", auth.CSRFProtect(http.HandlerFunc(srv.handleLogin)))
