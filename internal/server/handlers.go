@@ -154,7 +154,17 @@ func cardView(c provider.KnowledgeCard, segments []provider.Segment) map[string]
 	}
 	keyPointView := make([]map[string]any, 0, len(c.KeyPoints))
 	for _, kp := range c.KeyPoints {
-		keyPointView = append(keyPointView, map[string]any{"content": kp.Content, "description": kp.Description})
+		keyPointView = append(keyPointView, map[string]any{"content": kp.Content, "description": kp.Description, "citations": kp.Citations})
+	}
+	mentionView := make([]map[string]any, 0, len(c.Mentions))
+	for _, m := range c.Mentions {
+		start, end, ok := provider.ResolveCitationSpan(m.Citations, segments)
+		item := map[string]any{"name": m.Name, "kind": m.Kind, "note": m.Note}
+		if ok {
+			// hasTime 与 startTime 分开：0 秒是合法起点，模板不能用真假值判断有没有位置。
+			item["hasTime"], item["startTime"], item["endTime"] = true, start, end
+		}
+		mentionView = append(mentionView, item)
 	}
 	return map[string]any{
 		"title":     c.Title,
@@ -162,6 +172,7 @@ func cardView(c provider.KnowledgeCard, segments []provider.Segment) map[string]
 		"chapters":  chapterView,
 		"keyPoints": keyPointView,
 		"quotes":    quoteView,
+		"mentions":  mentionView,
 		"tags":      c.Tags,
 	}
 }
@@ -170,6 +181,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
+}
+
+// uploadFilePath 返回上传音频的落盘路径（<tempDir>/uploads/<uploadID>）。
+func uploadFilePath(tempDir, uploadID string) string {
+	return filepath.Join(tempDir, "uploads", uploadID)
 }
 
 // saveUploadFile 将上传的音频保存到临时目录，供 worker 后续读取。

@@ -37,6 +37,30 @@ window.CWPViews.define(function(view,scope){
   if(!nodes.length){preview.textContent='请选择转录稿或文档正文。';return;}
   capture(nodes.map(n=>n.dataset.id||n.dataset.noteSegment),Number(nodes[0].dataset.start||nodes[0].dataset.position)||0,selection.toString().slice(0,500),'source_note');
  });
+ // 可写素材候选：主界面不再要求手填引用 JSON。勾选证据片段/段落即写入隐藏字段；
+ // 没有任何证据时阻止提交，避免把个人理解当成原证据。
+ const candidateForm=view.querySelector('#material-candidate-form');
+ if(candidateForm){
+  const citeInput=candidateForm.querySelector('[name=citations_json]');
+  const boxes=Array.from(candidateForm.querySelectorAll('[data-candidate-citation]'));
+  const picker=candidateForm.querySelector('#candidate-segment-picker');
+  const summary=candidateForm.querySelector('#candidate-citation-summary');
+  const sync=()=>{
+   const chosen=boxes.filter(b=>b.checked).map(b=>b.value).filter(Boolean);
+   if(citeInput)citeInput.value=JSON.stringify(chosen);
+   if(summary)summary.textContent=chosen.length?'已选 '+chosen.length+' 段证据：'+chosen.join('、'):'尚未选择证据片段；先勾选原文句子或段落。';
+  };
+  boxes.forEach(b=>scope.on(b,'change',sync));
+  if(picker)scope.on(picker,'change',()=>{
+   const chosen=new Set(Array.from(picker.selectedOptions).map(o=>o.value).filter(Boolean));
+   boxes.forEach(b=>{b.checked=chosen.has(b.value);});sync();
+  });
+  scope.on(candidateForm,'submit',event=>{
+   sync();
+   if(!boxes.some(b=>b.checked)){event.preventDefault();if(summary)summary.textContent='请先选择至少一段原文作为 Citation，再记录候选观点。';}
+  });
+  sync();
+ }
  scope.on(field('kind'),'change',()=>{field('citations_json').value=JSON.stringify(field('kind').value==='source_note'?selected:[]);field('references_json').value=JSON.stringify(field('kind').value==='owner_reflection'?selected:[]);});
  function key(f){return 'cwp-note-draft:'+panel.dataset.sourceType+':'+panel.dataset.sourceId+':'+(f.elements.namedItem('note_id')?.value||'new');}
  function saveDraft(f){if(!f.elements.namedItem('content'))return;const data={};for(const name of ['content','kind','citations_json','references_json','anchor_json','expected_revision']){const el=f.elements.namedItem(name);if(el)data[name]=el.value;}try{sessionStorage.setItem(key(f),JSON.stringify(data));}catch(_){} }

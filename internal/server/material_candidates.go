@@ -14,6 +14,12 @@ func (srv *Server) handleMaterialCandidateCreate(w http.ResponseWriter, r *http.
 	}
 	sourceType := models.SourceType(strings.TrimSpace(r.FormValue("source_type")))
 	sourceID := strings.TrimSpace(r.FormValue("source_id"))
+	// 学习候选必须挂原文证据：没有 Segment 的个人理解不能伪装成来源表达。
+	citations := parseSegmentIDs(r.FormValue("citations_json"))
+	if len(citations) == 0 {
+		http.Error(w, "学习候选需要至少一段原文证据；请先勾选引用片段。", http.StatusBadRequest)
+		return
+	}
 	if _, err := srv.store.CreateMaterialCandidate(r.Context(), models.MaterialCandidate{SourceType: string(sourceType), SourceID: sourceID, OriginKind: "owner_note", Content: strings.TrimSpace(r.FormValue("content")), CitationsJSON: strings.TrimSpace(r.FormValue("citations_json"))}); err != nil {
 		http.Error(w, "创建学习候选失败："+err.Error(), http.StatusBadRequest)
 		return
