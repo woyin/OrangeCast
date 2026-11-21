@@ -121,3 +121,15 @@ func TestServeStopsOnCancelAndWriteError(t *testing.T) {
 type failWriter struct{}
 
 func (failWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+
+// 通知（无 id）即使方法本身有结果也不得回复，符合 JSON-RPC 通知语义。
+func TestNotificationWithResultIsNotAnswered(t *testing.T) {
+	res := run(t, testServer(),
+		`{"jsonrpc":"2.0","method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"initialize"}`,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}`,
+	)
+	if len(res) != 0 {
+		t.Errorf("通知不应产生响应: %+v", res)
+	}
+}
