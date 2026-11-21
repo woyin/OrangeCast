@@ -17,7 +17,7 @@ import (
 )
 
 // ReviewRuleVersion names the personal calendar-day self-assessment policy.
-const ReviewRuleVersion = "review-calendar-v1"
+const ReviewRuleVersion = "review-calendar-v2"
 
 // ReviewSchedule records an Owner-controlled reminder, not a mastery score.
 type ReviewSchedule struct {
@@ -57,9 +57,17 @@ func NextReviewDue(now time.Time, zone, assessment string, previousStreak int) (
 		days = 3
 	case "explain":
 		streak = previousStreak + 1
-		days = 7
-		if streak >= 2 {
+		switch {
+		case streak <= 1:
+			days = 7
+		case streak == 2:
 			days = 14
+		case streak == 3:
+			days = 30
+		case streak == 4:
+			days = 60
+		default:
+			days = 120
 		}
 	default:
 		return time.Time{}, 0, ErrInvalidEditorialState
@@ -109,6 +117,44 @@ func reviewEvidence(ctx context.Context, q reviewReader, input, ids string) (str
 			}
 			if version != m.Version || content != m.Content {
 				warning = "题目基于历史材料；当前版本已变化，请核对原依据。"
+			}
+		} else if m.Kind == "excerpt" {
+			// 片段必须仍指向同一个冻结快照与同一份证据原音；来源撤回或原音
+			// 被替换后，片段不能继续作为当前有效回顾的依据。
+			var audioSHA, excerptSnap string
+			err = q.QueryRowContext(ctx, `SELECT audio_sha256,snapshot_id FROM learning_excerpts WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&audioSHA, &excerptSnap)
+			if errors.Is(err, sql.ErrNoRows) {
+				return "原片段已删除", false, nil
+			}
+			if err != nil {
+				return "", false, err
+			}
+			var currentSHA, currentStatus string
+			err = q.QueryRowContext(ctx, `SELECT sha256,status FROM evidence_audio WHERE source_type=? AND source_id=?`, m.SourceType, m.SourceID).Scan(&currentSHA, &currentStatus)
+			if errors.Is(err, sql.ErrNoRows) {
+				return "原片段原音已不可用", false, nil
+			}
+			if err != nil {
+				return "", false, err
+			}
+			if currentStatus != "ready" || currentSHA != audioSHA {
+				return "原片段原音已变更，不能继续采用", false, nil
+			}
+			if m.SnapshotID != "" && excerptSnap != m.SnapshotID {
+				return "原片段冻结版本已变化", false, nil
+			}
+		} else if m.Kind == "practice_question" {
+			var trVer int
+			var prompt string
+			err = q.QueryRowContext(ctx, `SELECT transcript_version,prompt FROM review_questions WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&trVer, &prompt)
+			if errors.Is(err, sql.ErrNoRows) {
+				return "原练习问题已删除", false, nil
+			}
+			if err != nil {
+				return "", false, err
+			}
+			if trVer != m.Version {
+				warning = "题目基于历史转录版本；当前版本已变化，请核对原依据。"
 			}
 		} else {
 			var revision int
@@ -247,7 +293,7 @@ func (s *Store) ActiveReviewSession(ctx context.Context) (*ReviewSession, error)
 func dueReviewCandidates(ctx context.Context, q interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, now time.Time) ([]ReviewSessionItem, error) {
-	rows, err := q.QueryContext(ctx, `SELECT i.id,i.question,i.answer_basis,b.input_json,i.material_ids_json,i.revision FROM review_schedules s JOIN learning_review_items i ON i.id=s.item_id JOIN learning_review_batches b ON b.id=i.batch_id WHERE s.status='active' AND s.due_utc<=? AND b.status='ready' AND NOT EXISTS(SELECT 1 FROM learning_questions l WHERE l.id=s.question_id AND l.status IN('paused','archived')) ORDER BY s.last_presented_utc,s.due_utc,s.last_answered_utc,s.item_id`, reviewTime(now))
+	rows, err := q.QueryContext(ctx, `SELECT i.id,i.question,i.answer_basis,b.input_json,i.material_ids_json,i.revision FROM review_schedules s JOIN learning_review_items i ON i.id=s.item_id JOIN learning_review_batches b ON b.id=i.batch_id WHERE s.status='active' AND s.due_utc<=? AND b.status IN('ready','enrolled') AND NOT EXISTS(SELECT 1 FROM learning_questions l WHERE l.id=s.question_id AND l.status IN('paused','archived')) ORDER BY s.last_presented_utc,s.due_utc,s.last_answered_utc,s.item_id`, reviewTime(now))
 	if err != nil {
 		return nil, err
 	}
@@ -673,4 +719,178 @@ func (s *Store) ReviewActivityCounts(ctx context.Context) (int, int, error) {
 	var batches, answers int
 	err := s.DB.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM learning_review_batches WHERE status='ready'),(SELECT count(*) FROM review_owner_actions WHERE target_type='session_item' AND action='answer')`).Scan(&batches, &answers)
 	return batches, answers, err
+}
+
+// EnrollPracticeQuestionInReview 将单集练习问题免模型调用纳入每日短回顾排期（幂等）。
+func (s *Store) EnrollPracticeQuestionInReview(ctx context.Context, questionID string, now time.Time) (string, error) {
+	if strings.TrimSpace(questionID) == "" {
+		return "", ErrInvalidEditorialState
+	}
+	question, err := s.GetReviewQuestion(ctx, questionID)
+	if err != nil {
+		return "", err
+	}
+	snap, err := s.getSourceSnapshotByUniqueKey(ctx, question.SourceType, question.SourceID, models.SnapshotKindAudio, question.TranscriptVersion)
+	if errors.Is(err, ErrNotFound) {
+		snap, err = s.FreezeSourceSnapshot(ctx, question.SourceType, question.SourceID)
+	}
+	if err != nil {
+		return "", err
+	}
+	if snap.ContentVersion != question.TranscriptVersion {
+		return "", fmt.Errorf("%w: 此练习题的原转录没有冻结快照，请使用当前转录生成的练习题", ErrConflict)
+	}
+	_, segments, _, err := s.SnapshotContent(ctx, snap.ID)
+	if err != nil {
+		return "", err
+	}
+	byID := segmentMap(segments)
+	var evidence []string
+	for _, id := range question.Citations {
+		segment, ok := byID[id]
+		if !ok {
+			return "", ErrSnapshotInvalidated
+		}
+		evidence = append(evidence, segment.Text)
+	}
+	if len(evidence) == 0 {
+		return "", ErrSnapshotInvalidated
+	}
+	mat := provider.KnowledgeMaterial{
+		ID: question.ID, Kind: "practice_question", SourceType: string(question.SourceType), SourceID: question.SourceID,
+		SourceTitle: question.SourceTitle, SnapshotID: snap.ID, Version: snap.ContentVersion,
+		Position: question.TimeStart, Content: strings.Join(evidence, " "), Citations: question.Citations,
+	}
+	return s.enrollLocalReviewItem(ctx, "enrolled:practice:"+question.ID, question.Prompt, strings.TrimSpace(question.AnswerHint), mat, now)
+}
+
+// EnrollExcerptInReview 将随听保存的片段（Snip）免模型调用纳入每日短回顾排期（幂等）。
+func (s *Store) EnrollExcerptInReview(ctx context.Context, excerptID string, now time.Time) (string, error) {
+	e, err := s.GetLearningExcerpt(ctx, excerptID)
+	if err != nil {
+		return "", err
+	}
+	snap, segs, _, err := s.SnapshotContent(ctx, e.SnapshotID)
+	if err != nil {
+		return "", err
+	}
+	segText := map[string]string{}
+	for _, sg := range segs {
+		segText[sg.ID] = sg.Text
+	}
+	var parts []string
+	for _, id := range e.SegmentIDs {
+		if t := strings.TrimSpace(segText[id]); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	verbatim := strings.Join(parts, " ")
+	if verbatim == "" {
+		return "", ErrInvalidEditorialState
+	}
+	title := snap.Title
+	if title == "" {
+		title = string(e.SourceType) + ":" + e.SourceID
+	}
+	question := fmt.Sprintf("回忆《%s》（%d:%02d）的核心观点：", title, int(e.StartSeconds)/60, int(e.StartSeconds)%60)
+	if strings.TrimSpace(e.Note) != "" {
+		question = fmt.Sprintf("围绕《%s》片段（备注：%s），你能复述原文论据吗？", title, strings.TrimSpace(e.Note))
+	}
+	basis := "逐字原文片段：" + verbatim
+	mat := provider.KnowledgeMaterial{
+		ID:          e.ID,
+		Kind:        "excerpt",
+		SourceType:  string(e.SourceType),
+		SourceID:    e.SourceID,
+		SourceTitle: title,
+		SnapshotID:  e.SnapshotID,
+		Version:     snap.ContentVersion,
+		Position:    e.StartSeconds,
+		Content:     verbatim,
+		Citations:   e.SegmentIDs,
+	}
+	return s.enrollLocalReviewItem(ctx, "enrolled:snip:"+e.ID, question, basis, mat, now)
+}
+
+// enrollLocalReviewItem 把一条 Owner 主动加入的材料纳入每日短回顾排期。
+//
+// 三条约束：
+//  1. 幂等：同一 week_key（"enrolled:snip:<id>" 或 "enrolled:practice:<id>"）只建一条
+//     批次与题目，重复点击返回同一 item id，不产生重复列表项。
+//  2. 已有安排继续使用原状态、到期时间及连胜记录。
+//  3. 不混入每周生成：本地入榜批次用独立的 week_key 与 prompt_version，
+//     每周回顾按自己的 week_key 生成，二者互不覆盖。
+func (s *Store) enrollLocalReviewItem(ctx context.Context, weekKey, question, basis string, mat provider.KnowledgeMaterial, now time.Time) (string, error) {
+	profile, err := s.EnsureDefaultEditorialProfile(ctx)
+	if err != nil {
+		// 并发入榜时两个请求可能同时创建默认画像，其中一个命中 name 唯一约束。
+		// 这属于可重试的竞争，不是配置错误：再读一次即可拿到对方创建的那条。
+		if !isUniqueConstraintErr(err) {
+			return "", err
+		}
+		if profile, err = s.EnsureDefaultEditorialProfile(ctx); err != nil {
+			return "", err
+		}
+	}
+	prefs, err := s.GetLearningReviewSettings(ctx)
+	if err != nil {
+		return "", err
+	}
+	zone := prefs.Timezone
+	if zone == "" {
+		zone = "UTC"
+	}
+	var existingItem string
+	err = s.DB.QueryRowContext(ctx, `SELECT i.id FROM learning_review_batches b JOIN learning_review_items i ON i.batch_id=b.id WHERE b.profile_id=? AND b.week_key=?`, profile.ID, weekKey).Scan(&existingItem)
+	if err == nil && existingItem != "" {
+		return existingItem, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	req := provider.KnowledgeArticleRequest{
+		PromptVersion: "local-enrolled-v1",
+		Materials:     []provider.KnowledgeMaterial{mat},
+	}
+	inputBytes, _ := json.Marshal(req)
+	matIDsBytes, _ := json.Marshal([]string{mat.ID})
+	batchID := uuid.NewString()
+	itemID := uuid.NewString()
+	ts := reviewTime(now)
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, available, err := reviewEvidence(ctx, tx, string(inputBytes), string(matIDsBytes)); err != nil {
+		return "", err
+	} else if !available {
+		return "", ErrSnapshotInvalidated
+	}
+	// 并发点击时唯一索引 (profile_id, week_key) 决定胜者；败者读回已有题目。
+	if _, err = tx.ExecContext(ctx, `INSERT INTO learning_review_batches(id,profile_id,week_key,timezone,start_utc,end_utc,input_json,provider,model,prompt_version,status,reason,job_id,automated)
+		VALUES(?,?,?,?,?,?,?,'local','owner-enrolled','local-enrolled-v1','enrolled','Owner 主动加入每日回顾','',0)`,
+		batchID, profile.ID, weekKey, zone, ts, ts, string(inputBytes)); err != nil {
+		if !isUniqueConstraintErr(err) {
+			return "", err
+		}
+		// 在同一个事务里读回胜者的题目：Store 只有一条连接，事务未结束时
+		// 用 s.DB 再取连接会自锁。
+		var winner string
+		if e := tx.QueryRowContext(ctx, `SELECT i.id FROM learning_review_batches b JOIN learning_review_items i ON i.batch_id=b.id WHERE b.profile_id=? AND b.week_key=?`, profile.ID, weekKey).Scan(&winner); e != nil {
+			return "", e
+		}
+		return winner, nil
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO learning_review_items(id,batch_id,position,question,answer_basis,material_ids_json)VALUES(?,?,1,?,?,?)`,
+		itemID, batchID, question, basis, string(matIDsBytes)); err != nil {
+		return "", err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE review_schedules SET due_utc=?,timezone=? WHERE item_id=?`, ts, zone, itemID); err != nil {
+		return "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	return itemID, nil
 }

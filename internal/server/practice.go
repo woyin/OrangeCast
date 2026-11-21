@@ -64,6 +64,7 @@ func (srv *Server) handlePracticeQuestions(w http.ResponseWriter, r *http.Reques
 	srv.tmpl.Render(w, "practice.html", map[string]any{
 		"Questions": views, "Sources": sources, "FilterID": filterID, "FilterType": string(filterType),
 		"Generated": r.URL.Query().Get("generated"), "Skipped": r.URL.Query().Get("skipped"),
+		"Enrolled": r.URL.Query().Get("enrolled"),
 		"CSRF": auth.CSRFValue(r),
 	})
 }
@@ -77,11 +78,14 @@ func (srv *Server) handlePracticeAction(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "方法不允许", http.StatusMethodNotAllowed)
 		return
 	}
-	if strings.TrimSpace(r.FormValue("action")) != "generate" {
+	switch strings.TrimSpace(r.FormValue("action")) {
+	case "generate":
+		srv.practiceGenerate(w, r)
+	case "enroll_review":
+		srv.handleReviewEnroll(w, r)
+	default:
 		http.Error(w, "未知动作", http.StatusBadRequest)
-		return
 	}
-	srv.practiceGenerate(w, r)
 }
 
 func (srv *Server) practiceGenerate(w http.ResponseWriter, r *http.Request) {

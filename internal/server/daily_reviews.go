@@ -38,10 +38,11 @@ func (srv *Server) reviewNow() time.Time {
 }
 
 type dailyReviewView struct {
-	Item      store.ReviewSessionItem
-	Links     []knowledgeMaterialLink
-	History   []store.LearningReviewAnswer
-	ActionKey string
+	Item       store.ReviewSessionItem
+	Links      []knowledgeMaterialLink
+	AnswerHint string
+	History    []store.LearningReviewAnswer
+	ActionKey  string
 }
 
 func (srv *Server) handleDailyReview(w http.ResponseWriter, r *http.Request) {
@@ -80,7 +81,7 @@ func (srv *Server) handleDailyReview(w http.ResponseWriter, r *http.Request) {
 		dailyReadError(w, err)
 		return
 	}
-	data := map[string]any{"CSRF": auth.CSRFValue(r), "Timezone": prefs.Timezone, "Size": size, "Due": due, "GeneratedBatches": batches, "DailyAnswers": answers, "Session": session, "StartKey": uuid.NewString(), "EndKey": uuid.NewString()}
+	data := map[string]any{"CSRF": auth.CSRFValue(r), "Timezone": prefs.Timezone, "Size": size, "Due": due, "ReviewRuleVersion": store.ReviewRuleVersion, "GeneratedBatches": batches, "DailyAnswers": answers, "Session": session, "StartKey": uuid.NewString(), "EndKey": uuid.NewString()}
 	if session != nil {
 		items, e := srv.store.ListReviewSessionItems(ctx, session.ID)
 		if e != nil {
@@ -100,6 +101,18 @@ func (srv *Server) handleDailyReview(w http.ResponseWriter, r *http.Request) {
 				blocks := knowledgeArticleViews(req, []provider.KnowledgeBlock{{Kind: "synthesis", MaterialIDs: ids}})
 				if len(blocks) > 0 {
 					v.Links = blocks[0].Links
+				}
+				v.AnswerHint = item.AnswerBasis
+				for _, link := range v.Links {
+					switch link.Kind {
+					case "excerpt":
+						v.AnswerHint = ""
+					case "practice_question":
+						// Older local enrollments prefixed the optional hint with citation IDs.
+						if strings.HasPrefix(v.AnswerHint, "原文依据片段：") {
+							_, v.AnswerHint, _ = strings.Cut(v.AnswerHint, "；AI 回忆提示（非原文）：")
+						}
+					}
 				}
 				v.History, e = srv.store.LearningReviewAnswerHistory(ctx, item.ItemID)
 				if e != nil {

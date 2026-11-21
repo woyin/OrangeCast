@@ -1,10 +1,11 @@
 {{define "title"}}练习问题 · OrangeCast{{end}}
 {{define "content"}}
-<div class="page-head"><h1>练习问题</h1></div>
+<div class="page-head"><h1>练习问题</h1><a class="btn btn-secondary" href="/review/daily">前往每日回顾</a></div>
 
-<p class="hint">先自己想，再展开提示与原文位置。问题来自真实转录片段；提示是 AI 生成的回忆线索，<strong>不是原文</strong>。</p>
+<p class="hint">先自己想，再展开提示与原文位置。问题来自真实转录片段；提示是 AI 生成的回忆线索，<strong>不是原文</strong>。值得长期巩固的题目可一键加入每日回顾排期。</p>
 
 {{if .Generated}}<p class="status-bar">已提交 {{.Generated}} 个来源生成问题{{if .Skipped}}，{{.Skipped}} 个跳过（无转录、重复或已在队列中）{{end}}。</p>{{end}}
+{{if .Enrolled}}<p class="status-bar">已将该题加入<a href="/review/daily">每日短回顾</a>排期（免模型调用）。</p>{{end}}
 
 <section class="panel">
   <h2>生成练习问题</h2>
@@ -40,12 +41,17 @@
         <p class="meta">引用片段：{{join .Citations "、"}}</p>
         <p><a class="btn btn-secondary" href="{{sourceHref .SourceType .SourceID .TimeStart}}">播放这一段原音</a></p>
       </details>
+      <div class="snip-actions">
+        <form method="post" action="/review/enroll" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+          <input type="hidden" name="question_id" value="{{.ID}}">
+          <button class="btn btn-secondary" type="submit">加入每日回顾</button>
+        </form>
+      </div>
     </div>
   </article>
   {{else}}
   <p class="empty">还没有练习问题。选择来源生成一次即可。</p>
   {{end}}
 </section>
-
-<p class="meta">需要记录掌握程度时，用<a href="/review">回顾</a>或<a href="/review/daily">每日回顾</a>；它们记录你自己的判断，不改变这些问题。</p>
 {{end}}

@@ -514,7 +514,7 @@ func TestDailyReviewUpgradePreservesOldQuestionAndAnswer(t *testing.T) {
 		t.Fatal("old answer changed", history, err)
 	}
 	schedules, err := upgraded.ListReviewSchedules(ctx, "", 0)
-	if err != nil || len(schedules) != 1 || schedules[0].RuleVersion != ReviewRuleVersion {
+	if err != nil || len(schedules) != 1 || schedules[0].RuleVersion != "review-calendar-v1" {
 		t.Fatal(schedules, err)
 	}
 }

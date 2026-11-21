@@ -267,7 +267,7 @@ func (s *Store) GetLearningReviewBatch(ctx context.Context, id string) (*Learnin
 
 // ListLearningReviewBatches returns the recent weekly history.
 func (s *Store) ListLearningReviewBatches(ctx context.Context) ([]*LearningReviewBatch, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+learningReviewColumns+` FROM learning_review_batches ORDER BY created_at DESC LIMIT 52`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+learningReviewColumns+` FROM learning_review_batches WHERE status!='enrolled' ORDER BY created_at DESC LIMIT 52`)
 	if err != nil {
 		return nil, err
 	}

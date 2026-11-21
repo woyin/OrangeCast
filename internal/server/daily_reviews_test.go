@@ -76,6 +76,9 @@ func TestDailyReviewHTTPDoesNotGenerateAndKeepsUnsubmittedExplanation(t *testing
 	if !strings.Contains(page.Body.String(), fields.Get("answer")) || !strings.Contains(page.Body.String(), "隐藏依据标记") {
 		t.Fatal("reveal lost draft or basis", page.Body.String())
 	}
+	if body := page.Body.String(); !strings.Contains(body, "<h3>AI 补充提示（非原文）</h3>") || !strings.Contains(body, "<h3>原冻结依据</h3>") {
+		t.Fatal("the reminder and frozen evidence must have separate labels")
+	}
 	history, _ := srv.store.LearningReviewAnswerHistory(t.Context(), item.ItemID)
 	if len(history) != 0 {
 		t.Fatal("reveal became answer")
