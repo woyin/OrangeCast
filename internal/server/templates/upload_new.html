@@ -13,7 +13,7 @@
   {{if .LinkError}}<p class="error">{{.LinkError}}</p>{{end}}
   <form method="post" action="/uploads/link">
     <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <label>链接<input type="url" name="url" placeholder="https://www.youtube.com/watch?v=…" required></label>
+    <label>链接<input type="url" name="url" value="{{.LinkURL}}" placeholder="https://www.youtube.com/watch?v=…" required></label>
     <button type="submit">导入并处理</button>
   </form>
 </section>

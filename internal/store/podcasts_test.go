@@ -409,6 +409,91 @@ func TestListEpisodesPaginated_QueryError(t *testing.T) {
 	}
 }
 
+// TestMergeEpisodes_GUIDDedupeWithChapters 验证带章节的新单集不破坏按 GUID 去重：
+// 重复刷新同一 GUID 不新增行、不覆盖已有章节；不同 GUID 正常新增。
+func TestMergeEpisodes_GUIDDedupeWithChapters(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	p, err := s.CreatePodcast(ctx, "https://feed.example.com/dedupe.xml", "去重播客", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := 120.0
+	first := []models.Episode{{
+		GUID: "dup-1", Title: "第一版标题", AudioURL: "https://cdn.example.com/1.mp3",
+		Chapters:    []models.ShownotesChapter{{Title: "开场", StartSeconds: 0, EndSeconds: &end, Source: "shownotes"}},
+		ChaptersURL: "https://cdn.example.com/1-chapters.json",
+	}}
+	if n, err := s.MergeEpisodes(ctx, p.ID, first); err != nil || n != 1 {
+		t.Fatalf("首次写入: n=%d err=%v", n, err)
+	}
+	second := []models.Episode{{
+		GUID: "dup-1", Title: "改过的标题", AudioURL: "https://cdn.example.com/1b.mp3",
+	}, {
+		GUID: "dup-2", Title: "新单集", AudioURL: "https://cdn.example.com/2.mp3",
+	}}
+	if n, err := s.MergeEpisodes(ctx, p.ID, second); err != nil || n != 1 {
+		t.Fatalf("重复 GUID 应被忽略: n=%d err=%v", n, err)
+	}
+	eps, err := s.ListEpisodes(ctx, p.ID)
+	if err != nil || len(eps) != 2 {
+		t.Fatalf("应有 2 集: %+v %v", eps, err)
+	}
+	var kept *models.Episode
+	for _, ep := range eps {
+		if ep.GUID == "dup-1" {
+			kept = ep
+		}
+	}
+	if kept == nil || kept.Title != "第一版标题" || len(kept.Chapters) != 1 || kept.ChaptersURL == "" {
+		t.Fatalf("已存在的 GUID 不应被覆盖: %+v", kept)
+	}
+}
+
+// TestPodcastsLegacySchemaWithoutChapterColumns 验证 0095 之前的旧 schema 仍可读写：
+// 读取不应因缺少章节列失败，写入也不应丢单集；不靠生产 SQL 吞错误实现兼容。
+func TestPodcastsLegacySchemaWithoutChapterColumns(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.DB.ExecContext(ctx, `DROP TABLE episodes`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `CREATE TABLE episodes (
+		id TEXT PRIMARY KEY, podcast_id TEXT NOT NULL, guid TEXT NOT NULL,
+		title TEXT NOT NULL, description TEXT, audio_url TEXT NOT NULL,
+		duration_seconds INTEGER, published_at TEXT,
+		processing_status TEXT NOT NULL DEFAULT 'unprocessed',
+		created_at TEXT NOT NULL DEFAULT (datetime('now')),
+		UNIQUE(podcast_id, guid))`); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.CreatePodcast(ctx, "https://legacy.example/f.xml", "旧库播客", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inserted, err := s.MergeEpisodes(ctx, p.ID, []models.Episode{{GUID: "g-legacy", Title: "旧集", AudioURL: "https://a.mp3"}})
+	if err != nil || inserted != 1 {
+		t.Fatalf("旧 schema 应仍能写入单集: inserted=%d err=%v", inserted, err)
+	}
+	eps, err := s.ListEpisodes(ctx, p.ID)
+	if err != nil || len(eps) != 1 || eps[0].GUID != "g-legacy" {
+		t.Fatalf("旧 schema 读取单集: %+v %v", eps, err)
+	}
+	if len(eps[0].Chapters) != 0 || eps[0].ChaptersURL != "" {
+		t.Errorf("旧 schema 不应凭空产生章节: %+v", eps[0])
+	}
+	if _, err := s.GetEpisodeByID(ctx, eps[0].ID); err != nil {
+		t.Errorf("旧 schema GetEpisodeByID: %v", err)
+	}
+	// 旧 schema 没有章节列：回补与写入都是空操作，不是错误。
+	if missing, err := s.ListEpisodesMissingChapters(ctx, p.ID, 5); err != nil || len(missing) != 0 {
+		t.Errorf("旧 schema 章节回补: %+v %v", missing, err)
+	}
+	if err := s.UpdateEpisodeChapters(ctx, eps[0].ID, []models.ShownotesChapter{{Title: "x", StartSeconds: 0}}); err != nil {
+		t.Errorf("旧 schema 写章节应无操作: %v", err)
+	}
+}
+
 // TestGetEpisodeByID_ScanError 验证 episode 行数据异常时 Scan 失败。
 // 覆盖 GetEpisodeByID 中 Scan 失败分支（duration_seconds 非整数）。
 func TestGetEpisodeByID_ScanError(t *testing.T) {

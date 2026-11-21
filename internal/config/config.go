@@ -57,6 +57,8 @@ type Config struct {
 	TelegramBotToken, TelegramChatID         string   // 处理完成时发 Telegram 消息（两项都填才启用）
 	ReadwiseToken                            string   // Readwise API token（空则不显示“推送到 Readwise”）
 	ObsidianExportDir                        string   // Obsidian vault 内的导出目录（空则不显示“写入 Obsidian”）
+	NotionToken                              string   // Notion Integration Secret（与 NotionDatabaseID 同填启用推送）
+	NotionDatabaseID                         string   // Notion 目标数据库 ID
 	YtDlpBinary                              string   // yt-dlp 路径（链接导入 YouTube/小宇宙等，默认 PATH 查找）
 	KokoroVoice                              string   // Kokoro 默认音色（默认 af_heart）
 	KokoroModel                              string   // Kokoro 模型文件路径（可选，某些发行版需要）
@@ -109,6 +111,8 @@ func Load() (*Config, error) {
 	c.TelegramBotToken = strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN"))
 	c.TelegramChatID = strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID"))
 	c.ObsidianExportDir = strings.TrimSpace(os.Getenv("OBSIDIAN_EXPORT_DIR"))
+	c.NotionToken = strings.TrimSpace(os.Getenv("NOTION_TOKEN"))
+	c.NotionDatabaseID = strings.TrimSpace(os.Getenv("NOTION_DATABASE_ID"))
 	c.KokoroVoice = envOrDefault("KOKORO_VOICE", "af_heart")
 	c.KokoroModel = os.Getenv("KOKORO_MODEL")
 	c.KokoroLanguage = envOrDefault("KOKORO_LANGUAGE", "en")
@@ -165,7 +169,22 @@ func Load() (*Config, error) {
 	if c.VoiceASRBaseURL != "" && (c.VoiceASRProvider == "" || c.VoiceASRModel == "") {
 		return nil, fmt.Errorf("自定义语音连接须明确设置 provider 和 model")
 	}
+	if err := c.ValidateNoteExport(); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+// ValidateNoteExport 校验外部笔记同步配置：
+// Obsidian 目录必须是绝对路径（否则会写入进程工作目录）；Notion 令牌与数据库 ID 必须成组配置。
+func (c *Config) ValidateNoteExport() error {
+	if c.ObsidianExportDir != "" && !filepath.IsAbs(c.ObsidianExportDir) {
+		return fmt.Errorf("OBSIDIAN_EXPORT_DIR 必须是绝对路径")
+	}
+	if (strings.TrimSpace(c.NotionToken) == "") != (strings.TrimSpace(c.NotionDatabaseID) == "") {
+		return fmt.Errorf("NOTION_TOKEN 与 NOTION_DATABASE_ID 必须成组配置")
+	}
+	return nil
 }
 
 // PublicSchemeIsHTTPS 返回 PUBLIC_URL 是否使用 https（用于 Secure Cookie 判定）。

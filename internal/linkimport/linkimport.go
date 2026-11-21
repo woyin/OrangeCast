@@ -5,6 +5,7 @@ package linkimport
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,12 +33,18 @@ var ytdlpHosts = []string{"youtube.com", "youtu.be", "xiaoyuzhoufm.com", "bilibi
 var audioExts = map[string]string{".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav"}
 
 // Result 是一次导入的产物。调用方负责删除 Path。
+// Author、Description、ThumbnailURL 来自原始来源（例如 yt-dlp 的 info.json），
+// 缺失时留空；调用方不得据此推断作者或封面。
 type Result struct {
-	Path        string
-	Title       string
-	Filename    string // 含扩展名，用作上传记录的文件名
-	ContentType string
-	Size        int64
+	Path         string
+	Title        string
+	Description  string
+	Author       string
+	ThumbnailURL string
+	SourceURL    string
+	Filename     string // 含扩展名，用作上传记录的文件名
+	ContentType  string
+	Size         int64
 }
 
 // Importer 下载链接指向的音频。
@@ -124,7 +131,7 @@ func (im *Importer) direct(ctx context.Context, u *url.URL, ext string) (*Result
 		return nil, err
 	}
 	name := path.Base(u.Path)
-	return &Result{Path: f.Name(), Title: strings.TrimSuffix(name, ext), Filename: name, ContentType: audioExts[ext], Size: n}, nil
+	return &Result{Path: f.Name(), Title: strings.TrimSuffix(name, ext), SourceURL: u.String(), Filename: name, ContentType: audioExts[ext], Size: n}, nil
 }
 
 func (im *Importer) ytdlp(ctx context.Context, rawURL string) (*Result, error) {
@@ -140,7 +147,7 @@ func (im *Importer) ytdlp(ctx context.Context, rawURL string) (*Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	// `--` 之后的参数一律当作 URL，避免以 - 开头的输入被解析成选项。
-	cmd := exec.CommandContext(ctx, bin, "--no-playlist", "--no-progress", "--max-filesize", "200M",
+	cmd := exec.CommandContext(ctx, bin, "--no-playlist", "--no-progress", "--write-info-json", "--max-filesize", "200M",
 		"-f", "bestaudio[ext=m4a]/bestaudio", "-o", filepath.Join(dir, "%(id)s.%(ext)s"),
 		"--print", "title", "--print", "after_move:filepath", "--", rawURL)
 	out, err := cmd.Output()
@@ -175,10 +182,67 @@ func (im *Importer) ytdlp(ctx context.Context, rawURL string) (*Result, error) {
 	if title == "" {
 		title = strings.TrimSuffix(filepath.Base(file), ext)
 	}
-	return &Result{Path: dst, Title: title, Filename: title + ext, ContentType: ct, Size: info.Size()}, nil
+	meta := readYtDlpMeta(dir)
+	return &Result{
+		Path: dst, Title: title, Description: meta.Description, Author: meta.Author,
+		ThumbnailURL: meta.ThumbnailURL, SourceURL: rawURL, Filename: title + ext,
+		ContentType: ct, Size: info.Size(),
+	}, nil
 }
 
 func lastLine(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return strings.TrimSpace(lines[len(lines)-1])
+}
+
+// ytDlpMeta 是 yt-dlp info.json 中本程序保留的原始来源元数据。
+type ytDlpMeta struct {
+	Description  string
+	Author       string
+	ThumbnailURL string
+}
+
+// readYtDlpMeta 读取 yt-dlp 写出的 info.json。字段缺失或 JSON 损坏时返回空元数据，
+// 不猜测作者与封面。
+func readYtDlpMeta(dir string) ytDlpMeta {
+	matches, _ := filepath.Glob(filepath.Join(dir, "*.info.json"))
+	if len(matches) == 0 {
+		return ytDlpMeta{}
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		return ytDlpMeta{}
+	}
+	var info struct {
+		Description  string `json:"description"`
+		Uploader     string `json:"uploader"`
+		Channel      string `json:"channel"`
+		ThumbnailURL string `json:"thumbnail"`
+	}
+	if json.Unmarshal(raw, &info) != nil {
+		return ytDlpMeta{}
+	}
+	author := strings.TrimSpace(info.Uploader)
+	if author == "" {
+		author = strings.TrimSpace(info.Channel)
+	}
+	thumb := strings.TrimSpace(info.ThumbnailURL)
+	if thumb != "" {
+		if err := safehttp.ValidateURL(thumb); err != nil {
+			thumb = ""
+		}
+	}
+	return ytDlpMeta{Description: strings.TrimSpace(info.Description), Author: author, ThumbnailURL: thumb}
+}
+
+// readYtDlpDescription 返回兼容旧调用方的"发布者 + 说明"文本。
+func readYtDlpDescription(dir string) string {
+	meta := readYtDlpMeta(dir)
+	if meta.Author != "" && meta.Description != "" {
+		return "发布者：" + meta.Author + "\n\n" + meta.Description
+	}
+	if meta.Author != "" {
+		return "发布者：" + meta.Author
+	}
+	return meta.Description
 }

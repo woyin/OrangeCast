@@ -2,6 +2,7 @@ package rss
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -302,5 +303,70 @@ func TestRefreshAll_SnapshotsProcessingDepth(t *testing.T) {
 	pod, _ := s.GetPodcastByID(ctx, p.ID)
 	if pod.ProcessingDepth != string(models.DepthKnowledge) {
 		t.Fatalf("订阅深度应已更新: %+v", pod)
+	}
+}
+
+// TestBackfillChapters_FillsMissingAndSkipsFailures 覆盖旧单集章节回补：
+// 章节为空的单集被回补；外部章节不可用时保持空值，不写占位章节。
+func TestBackfillChapters_FillsMissingAndSkipsFailures(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	p, err := s.CreatePodcast(ctx, "https://feed.example.com/backfill.xml", "回补播客", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := 60.0
+	eps := []models.Episode{
+		{GUID: "bf-1", Title: "缺章节", AudioURL: "https://cdn.example.com/1.mp3",
+			ChaptersURL: "https://cdn.example.com/1-chapters.json"},
+		{GUID: "bf-2", Title: "章节不可用", AudioURL: "https://cdn.example.com/2.mp3",
+			ChaptersURL: "https://cdn.example.com/broken.json"},
+		{GUID: "bf-4", Title: "章节 JSON 失败但有简介", AudioURL: "https://cdn.example.com/4.mp3",
+			ChaptersURL: "https://cdn.example.com/with-fallback.json", Description: "00:00 原作者简介章节"},
+		{GUID: "bf-3", Title: "已有章节", AudioURL: "https://cdn.example.com/3.mp3",
+			Chapters: []models.ShownotesChapter{{Title: "已有", StartSeconds: 0, EndSeconds: &end, Source: "shownotes"}}},
+	}
+	if _, err := s.MergeEpisodes(ctx, p.ID, eps); err != nil {
+		t.Fatal(err)
+	}
+
+	r := NewRefresher(s)
+	var asked []string
+	r.fetchChapters = func(ctx context.Context, chaptersURL, description string, duration float64) ([]models.ShownotesChapter, string, error) {
+		asked = append(asked, chaptersURL)
+		if chaptersURL == "https://cdn.example.com/with-fallback.json" {
+			return shownotesWithBounds(description, duration), chapterSourceNote, errors.New("章节 JSON 不可用")
+		}
+		if chaptersURL != "https://cdn.example.com/1-chapters.json" {
+			return nil, "", errors.New("章节 JSON 不可用")
+		}
+		return []models.ShownotesChapter{{Title: "回补章节", StartSeconds: 0, EndSeconds: &end, Source: "podcast_chapters_json"}}, "podcast_chapters_json", nil
+	}
+	if err := r.backfillChapters(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	// 已有章节的单集不应再次抓取。
+	if len(asked) != 3 {
+		t.Fatalf("应只请求缺章节的单集，实际 %v", asked)
+	}
+	got, err := s.ListEpisodes(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byGUID := map[string]*models.Episode{}
+	for _, ep := range got {
+		byGUID[ep.GUID] = ep
+	}
+	if len(byGUID["bf-1"].Chapters) != 1 || byGUID["bf-1"].Chapters[0].Title != "回补章节" {
+		t.Errorf("缺章节单集应被回补: %+v", byGUID["bf-1"].Chapters)
+	}
+	if len(byGUID["bf-2"].Chapters) != 0 {
+		t.Errorf("章节不可用时应保持空值，不写占位: %+v", byGUID["bf-2"].Chapters)
+	}
+	if len(byGUID["bf-4"].Chapters) != 1 || byGUID["bf-4"].Chapters[0].Source != chapterSourceNote {
+		t.Errorf("章节 JSON 失败时应保留原作者简介章节: %+v", byGUID["bf-4"].Chapters)
+	}
+	if len(byGUID["bf-3"].Chapters) != 1 || byGUID["bf-3"].Chapters[0].Title != "已有" {
+		t.Errorf("已有章节不应被覆盖: %+v", byGUID["bf-3"].Chapters)
 	}
 }

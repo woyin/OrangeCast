@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -197,5 +198,27 @@ func TestQuestionStudyProviderModelFallback(t *testing.T) {
 		if generation != item.wantGeneration || review != item.wantReview {
 			t.Fatal(generation, review)
 		}
+	}
+}
+
+// 外部笔记同步配置在启动时校验：Obsidian 目录必须绝对，Notion 凭证必须成组。
+func TestLoad_NoteExportValidation(t *testing.T) {
+	t.Setenv("SESSION_SECRET", "test-secret")
+	t.Setenv("OBSIDIAN_EXPORT_DIR", "./relative-vault")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "绝对路径") {
+		t.Fatalf("相对 Obsidian 目录应报错：%v", err)
+	}
+	t.Setenv("OBSIDIAN_EXPORT_DIR", filepath.Join(t.TempDir(), "vault"))
+	if _, err := Load(); err != nil {
+		t.Fatalf("绝对路径应通过：%v", err)
+	}
+	t.Setenv("OBSIDIAN_EXPORT_DIR", "")
+	t.Setenv("NOTION_TOKEN", "only-token")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "NOTION_DATABASE_ID") {
+		t.Fatalf("Notion 半配置应报错：%v", err)
+	}
+	t.Setenv("NOTION_DATABASE_ID", "db")
+	if _, err := Load(); err != nil {
+		t.Fatalf("成组配置应通过：%v", err)
 	}
 }

@@ -56,17 +56,33 @@
   <button type="button" class="btn btn-secondary" id="clear-all-btn">取消选择</button>
 </div>
 
-{{range .Episodes}}
-<div class="list-item episode-row" id="row-{{.ID}}">
-  <input type="checkbox" name="source_id" value="{{.ID}}" class="batch-check" aria-label="选择单集">
+{{range .EpisodePreviews}}
+<div class="list-item episode-row" id="row-{{.Episode.ID}}">
+  <input type="checkbox" name="source_id" value="{{.Episode.ID}}" class="batch-check" aria-label="选择单集">
   <div class="ep-info grow">
-    <h3>{{.Title}}</h3>
-    <p class="meta">{{if .PublishedAt}}{{.PublishedAt}}{{end}} · 状态：<span class="status-text" data-source-id="{{.ID}}" data-status="{{.ProcessingStatus}}">{{.ProcessingStatus}}</span></p>
+    <h3>{{.Episode.Title}}</h3>
+    <p class="meta">{{if .Episode.PublishedAt}}{{.Episode.PublishedAt}}{{end}} · 状态：<span class="status-text" data-source-id="{{.Episode.ID}}" data-status="{{.Episode.ProcessingStatus}}">{{.Episode.ProcessingStatus}}</span></p>
+    {{if .ShownotesPreview}}
+    <details class="ep-shownotes">
+      <summary>节目原始简介</summary>
+      <div class="shownotes-body">{{.ShownotesPreview}}</div>
+    </details>
+    {{end}}
+    {{with .Chapters}}
+    <ul class="chapter-list ep-chapters">
+      {{range .}}
+      <li class="chapter" data-start="{{.StartSeconds}}">
+        <span class="ts">{{formatTime .StartSeconds}}</span> {{.Title}}
+      </li>
+      {{end}}
+    </ul>
+    {{end}}
+    <p class="meta"><a href="{{.Episode.AudioURL}}" target="_blank" rel="noopener noreferrer">原始音频地址 ↗</a></p>
   </div>
   <div class="ep-actions" data-source-id="{{.ID}}">
-    {{if eq (printf "%s" .ProcessingStatus) "processed"}}<a href="/sources/episode/{{.ID}}" class="btn">查看</a>{{end}}
-    {{if or (eq (printf "%s" .ProcessingStatus) "unprocessed") (eq (printf "%s" .ProcessingStatus) "failed")}}
-    <button class="btn process-one" data-source-type="episode" data-source-id="{{.ID}}" data-csrf="{{$.CSRF}}" type="button">处理</button>
+    {{if eq (printf "%s" .Episode.ProcessingStatus) "processed"}}<a href="/sources/episode/{{.Episode.ID}}" class="btn">查看</a>{{end}}
+    {{if or (eq (printf "%s" .Episode.ProcessingStatus) "unprocessed") (eq (printf "%s" .Episode.ProcessingStatus) "failed")}}
+    <button class="btn process-one" data-source-type="episode" data-source-id="{{.Episode.ID}}" data-csrf="{{$.CSRF}}" type="button">处理</button>
     {{end}}
   </div>
 </div>

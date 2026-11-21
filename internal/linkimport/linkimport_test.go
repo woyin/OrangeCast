@@ -183,3 +183,28 @@ d=$(dirname "$out"); printf x > "$d/a.m4a"; chmod 555 "$(dirname "$d")"; echo T;
 		t.Error("rename into read-only dir should fail")
 	}
 }
+
+func TestFetchYtDlpReadsInfoJSONDescription(t *testing.T) {
+	bin := fakeYtDlp(t, `while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
+d=$(dirname "$out"); printf audio > "$d/abc.m4a"
+printf '{"description":"本期书单与链接","uploader":"知行小酒馆"}' > "$d/abc.info.json"
+echo "深度对谈"; echo "$d/abc.m4a"`)
+	res, err := (&Importer{YtDlp: bin, TempDir: t.TempDir()}).Fetch(context.Background(), "https://www.xiaoyuzhoufm.com/episode/xyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 作者与节目说明分开保存：作者不再混进说明文本，界面可分别呈现。
+	if res.SourceURL != "https://www.xiaoyuzhoufm.com/episode/xyz" || res.Author != "知行小酒馆" || res.Description != "本期书单与链接" {
+		t.Fatalf("metadata not preserved: %+v", res)
+	}
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "x.info.json"), []byte(`{"channel":"频道名"}`), 0o644)
+	if got := readYtDlpDescription(dir); got != "发布者：频道名" {
+		t.Errorf("channel only: %q", got)
+	}
+	dir2 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir2, "x.info.json"), []byte(`bad-json`), 0o644)
+	if got := readYtDlpDescription(dir2); got != "" {
+		t.Errorf("bad json: %q", got)
+	}
+}

@@ -1,9 +1,12 @@
 package rss
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -331,5 +334,194 @@ func TestFetchFeed_ParseError(t *testing.T) {
 
 	if _, _, err := FetchFeed(srv.URL); err == nil {
 		t.Fatal("非 XML 响应应解析失败返回错误")
+	}
+}
+
+func TestParseShownotesChapters(t *testing.T) {
+	desc := "<p>本期看点：<br/>00:00 开场介绍<br/>- [12:30] 核心架构演进<br/>01:05:15 总结与书单推荐<br/>99:99 非法时间</p>"
+	chapters := ParseShownotesChapters(desc)
+	if len(chapters) != 3 {
+		t.Fatalf("期望提取 3 个章节，实际 %d: %+v", len(chapters), chapters)
+	}
+	if chapters[0].StartSeconds != 0 || chapters[1].StartSeconds != 750 || chapters[2].StartSeconds != 3915 || chapters[1].Title != "核心架构演进" {
+		t.Errorf("章节解析不匹配: %+v", chapters)
+	}
+	if ParseShownotesChapters("") != nil {
+		t.Error("空简介应返回 nil")
+	}
+}
+
+const podcastChaptersFeed = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+  <channel>
+    <title>章节测试</title>
+    <item>
+      <guid>ep-ch-1</guid>
+      <title>带章节 JSON 的一集</title>
+      <description>00:00 简介时间轴</description>
+      <enclosure url="https://cdn.example.com/ch1.mp3" type="audio/mpeg" length="10"/>
+      <podcast:chapters url="https://cdn.example.com/ch1-chapters.json" type="application/json+chapters"/>
+    </item>
+    <item>
+      <guid>ep-ch-2</guid>
+      <title>只有简介时间轴的一集</title>
+      <description>&lt;p&gt;00:00 开场&lt;br/&gt;05:00 正题&lt;/p&gt;</description>
+      <enclosure url="https://cdn.example.com/ch2.mp3" type="audio/mpeg" length="10"/>
+    </item>
+  </channel>
+</rss>`
+
+func TestParseFeed_ChaptersURLAndShownotesFallback(t *testing.T) {
+	feed, err := gofeed.NewParser().ParseString(podcastChaptersFeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, episodes, err := parseFeed(feed, "https://feed.example.com/ch.xml")
+	if err != nil || len(episodes) != 2 {
+		t.Fatalf("parseFeed: %v %d", err, len(episodes))
+	}
+	if episodes[0].ChaptersURL != "https://cdn.example.com/ch1-chapters.json" {
+		t.Errorf("应记录 Podcasting 2.0 章节地址，got %q", episodes[0].ChaptersURL)
+	}
+	if len(episodes[0].Chapters) != 0 {
+		t.Errorf("声明的节目章节地址应优先进入回补: %+v", episodes[0].Chapters)
+	}
+	// 未声明章节 JSON 时，订阅阶段先用简介时间轴回退，章节立即可见。
+	if episodes[1].ChaptersURL != "" || len(episodes[1].Chapters) != 2 {
+		t.Errorf("简介回退章节: url=%q chapters=%+v", episodes[1].ChaptersURL, episodes[1].Chapters)
+	}
+	if episodes[1].Chapters[0].Source != "shownotes" {
+		t.Errorf("回退章节应标注来源 shownotes: %+v", episodes[1].Chapters[0])
+	}
+	for _, tag := range []string{`<podcast:chapters url=""/>`, `<podcast:chapters url="ftp://example.com/chapters"/>`} {
+		feed, err := gofeed.NewParser().ParseString(strings.Replace(podcastChaptersFeed, `<podcast:chapters url="https://cdn.example.com/ch1-chapters.json" type="application/json+chapters"/>`, tag, 1))
+		if err != nil || chaptersURL(feed.Items[0]) != "" {
+			t.Fatalf("应忽略无效章节声明 %q: %v", tag, err)
+		}
+	}
+}
+
+func TestParseChaptersJSON(t *testing.T) {
+	raw := []byte(`{"version":"1.2.0","chapters":[
+		{"startTime":0,"title":"开场"},
+		{"startTime":90.5,"endTime":120,"title":"嘉宾"},
+		{"startTime":120,"title":"总结"}
+	]}`)
+	got, err := ParseChaptersJSON(raw, 300)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("ParseChaptersJSON: %+v %v", got, err)
+	}
+	if got[0].StartSeconds != 0 || got[0].EndSeconds == nil || *got[0].EndSeconds != 90.5 {
+		t.Errorf("第一章结束时间应取下章起点: %+v", got[0])
+	}
+	if got[1].EndSeconds == nil || *got[1].EndSeconds != 120 {
+		t.Errorf("显式 endTime 应保留: %+v", got[1])
+	}
+	if got[2].EndSeconds == nil || *got[2].EndSeconds != 300 {
+		t.Errorf("最后一章应补齐到音频时长: %+v", got[2])
+	}
+	if got[0].Version != "1.2.0" || got[0].Source != "podcast_chapters_json" {
+		t.Errorf("版本与来源应保留: %+v", got[0])
+	}
+
+	// 时长未知时，最后一章不能凭空造出结束时间。
+	noDuration, err := ParseChaptersJSON(raw, 0)
+	if err != nil || len(noDuration) != 3 || noDuration[1].EndSeconds == nil || noDuration[2].EndSeconds != nil {
+		t.Fatalf("时长未知: %+v %v", noDuration, err)
+	}
+
+	bounded, err := ParseChaptersJSON([]byte(`{"chapters":[{"title":"缺起点"},{"startTime":12,"endTime":90,"title":"保留"},{"startTime":60,"title":"越界"}]}`), 60)
+	if err != nil || len(bounded) != 1 || bounded[0].Title != "保留" || bounded[0].EndSeconds == nil || *bounded[0].EndSeconds != 60 {
+		t.Fatalf("章节边界不符: %+v %v", bounded, err)
+	}
+	oversize := []byte(`{"chapters":[` + strings.Repeat(`{"startTime":0,"title":"重复"},`, maxChaptersCount) + `{"startTime":1,"title":"终章"}]}`)
+	if _, err := ParseChaptersJSON(oversize, 60); err == nil {
+		t.Error("超过章节数量上限应失败")
+	}
+
+	for name, bad := range map[string][]byte{
+		"空":       nil,
+		"非法 JSON": []byte("{not json"),
+		"无章节":     []byte(`{"chapters":[]}`),
+		"全无标题":    []byte(`{"chapters":[{"startTime":0}]}`),
+		"负起点":     []byte(`{"chapters":[{"startTime":-5,"title":"x"}]}`),
+	} {
+		if _, err := ParseChaptersJSON(bad, 100); err == nil {
+			t.Errorf("%s 应报错", name)
+		}
+	}
+}
+
+func TestRefreshEpisodeChapters_PrefersRSSThenFallsBack(t *testing.T) {
+	var chaptersHits int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.json":
+			chaptersHits++
+			_, _ = w.Write([]byte(`{"version":"1.0","chapters":[{"startTime":0,"title":"节目方章节"}]}`))
+		case "/broken.json":
+			_, _ = w.Write([]byte(`<html>not json</html>`))
+		case "/too-large.json":
+			_, _ = w.Write([]byte(strings.Repeat(" ", maxChaptersSize+1)))
+		case "/truncated.json":
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte("{"))
+		case "/missing.json":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	// 与 TestFetchFeed 一致：替换共享客户端指向测试服务器（真实生产客户端会拦截私有地址）。
+	origClient := feedClient
+	feedClient = &http.Client{Timeout: 5 * time.Second}
+	defer func() { feedClient = origClient }()
+
+	chapters, source, err := RefreshEpisodeChapters(t.Context(), ts.URL+"/ok.json", "00:00 简介章节", 120)
+	if err != nil || source != "podcast_chapters_json" || len(chapters) != 1 || chapters[0].Title != "节目方章节" {
+		t.Fatalf("章节 JSON 优先: %+v %s %v", chapters, source, err)
+	}
+	if chaptersHits != 1 {
+		t.Errorf("章节 JSON 应只抓取一次，got %d", chaptersHits)
+	}
+
+	// 章节 JSON 损坏或缺失时回退简介时间轴，并返回回退原因（不谎称命中）。
+	for _, path := range []string{"/broken.json", "/missing.json"} {
+		chapters, source, err := RefreshEpisodeChapters(t.Context(), ts.URL+path, "00:00 开场\n05:00 正题", 600)
+		if source != "shownotes" || len(chapters) != 2 {
+			t.Fatalf("%s 应回退简介时间轴: %+v %s", path, chapters, source)
+		}
+		if err == nil {
+			t.Errorf("%s 应同时报告章节 JSON 失败原因", path)
+		}
+		if chapters[0].EndSeconds == nil || *chapters[0].EndSeconds != 300 {
+			t.Errorf("回退章节应有边界: %+v", chapters[0])
+		}
+	}
+
+	for _, target := range []string{"ftp://example.com/chapters", ts.URL + "/too-large.json", ts.URL + "/truncated.json"} {
+		if _, err := FetchChaptersJSON(t.Context(), target); err == nil {
+			t.Errorf("不应接受章节响应: %s", target)
+		}
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := FetchChaptersJSON(canceled, ts.URL+"/ok.json"); !errors.Is(err, context.Canceled) {
+		t.Errorf("取消应结束 HTTP 请求: %v", err)
+	}
+	fallback, source, err := RefreshEpisodeChapters(t.Context(), "", "00:00 只有简介", 120)
+	if len(fallback) != 1 || source != chapterSourceNote || err != nil {
+		t.Fatalf("仅简介的回退结果: %+v %q %v", fallback, source, err)
+	}
+	// 未声明章节地址且简介无时间轴：不产生章节，也不报错。
+	empty, source, err := RefreshEpisodeChapters(t.Context(), "", "本期没有时间轴", 0)
+	if len(empty) != 0 || source != "" || err != nil {
+		t.Fatalf("无章节: %+v %q %v", empty, source, err)
+	}
+
+	// 章节地址不可达且简介也没有时间轴：明确失败，不返回空章节冒充成功。
+	if _, _, err := RefreshEpisodeChapters(t.Context(), ts.URL+"/missing.json", "", 0); err == nil {
+		t.Error("章节 JSON 失败且无回退时应报错")
 	}
 }

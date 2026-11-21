@@ -9,6 +9,7 @@ import (
 
 	"github.com/woyin/orangecast/internal/auth"
 	"github.com/woyin/orangecast/internal/models"
+	"github.com/woyin/orangecast/internal/safehttp"
 )
 
 func (srv *Server) handlePodcasts(w http.ResponseWriter, r *http.Request) {
@@ -42,6 +43,15 @@ func (srv *Server) handlePodcastNew(w http.ResponseWriter, r *http.Request) {
 	_ = srv.store.UpdatePodcastFetched(r.Context(), p.ID)
 	http.Redirect(w, r, "/podcasts/"+p.ID, http.StatusSeeOther)
 }
+
+// episodePreview 是播客详情页里单集的元数据预览。
+// 简介只保留纯文本（模板自动转义），章节与原始音频地址原样给出，便于订阅前判断内容。
+type episodePreview struct {
+	Episode          *models.Episode
+	ShownotesPreview string
+	Chapters         []models.ShownotesChapter
+}
+
 func (srv *Server) handlePodcastDetail(w http.ResponseWriter, r *http.Request) {
 	// /podcasts/{id} 或 /podcasts/new
 	path := strings.TrimPrefix(r.URL.Path, "/podcasts/")
@@ -56,7 +66,19 @@ func (srv *Server) handlePodcastDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	page := pageParam(r)
 	const perPage = 10
-	eps, total, _ := srv.store.ListEpisodesPaginated(r.Context(), path, page, perPage)
+	eps, total, err := srv.store.ListEpisodesPaginated(r.Context(), path, page, perPage)
+	if err != nil {
+		http.Error(w, "加载单集失败", http.StatusInternalServerError)
+		return
+	}
+	previews := make([]episodePreview, 0, len(eps))
+	for _, ep := range eps {
+		previews = append(previews, episodePreview{
+			Episode:          ep,
+			ShownotesPreview: truncateRunes(cleanShownotesText(ep.Description), 600),
+			Chapters:         ep.Chapters,
+		})
+	}
 	batchEnqueued := r.URL.Query().Get("enqueued")
 	batchSkipped := r.URL.Query().Get("skipped")
 	batchDone := ""
@@ -64,7 +86,7 @@ func (srv *Server) handlePodcastDetail(w http.ResponseWriter, r *http.Request) {
 		batchDone = "1"
 	}
 	srv.tmpl.Render(w, "podcast_detail.html", map[string]any{
-		"Podcast": p, "Episodes": eps, "CSRF": auth.CSRFValue(r),
+		"Podcast": p, "Episodes": eps, "EpisodePreviews": previews, "CSRF": auth.CSRFValue(r),
 		"BatchDone": batchDone, "BatchEnqueued": batchEnqueued, "BatchSkipped": batchSkipped,
 		"Page": page, "TotalPages": totalPages(total, perPage), "Total": total,
 		"PrevPage": page - 1, "NextPage": page + 1,
@@ -98,7 +120,12 @@ func (srv *Server) handleUploads(w http.ResponseWriter, r *http.Request) {
 }
 func (srv *Server) handleUploadNew(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
-		srv.tmpl.Render(w, "upload_new.html", map[string]any{"CSRF": auth.CSRFValue(r)})
+		// 从发现页跳转过来的单集链接自动带入链接导入入口，避免重复粘贴。
+		linkURL := strings.TrimSpace(r.URL.Query().Get("url"))
+		if safehttp.ValidateURL(linkURL) != nil {
+			linkURL = ""
+		}
+		srv.tmpl.Render(w, "upload_new.html", map[string]any{"CSRF": auth.CSRFValue(r), "LinkURL": linkURL})
 		return
 	}
 	// 限制大小 200MB
@@ -156,9 +183,25 @@ func (srv *Server) handleUploadLink(w http.ResponseWriter, r *http.Request) {
 		fail("保存失败")
 		return
 	}
+	// 音频落盘失败时删除刚创建的 upload 记录，避免留下指向不存在文件的空记录。
 	if err := saveUploadFile(srv.cfg.TempDir, up.ID, src); err != nil {
+		if derr := srv.store.DeleteUpload(r.Context(), up.ID); derr != nil {
+			fail("存储音频失败，且清理上传记录失败：" + derr.Error())
+			return
+		}
 		fail("存储音频失败")
 		return
+	}
+	if res.Description != "" || res.Author != "" || res.ThumbnailURL != "" || res.SourceURL != "" {
+		if err := srv.store.UpdateUploadImportMeta(r.Context(), up.ID, models.UploadImportMeta{
+			Description: res.Description, Author: res.Author, ThumbnailURL: res.ThumbnailURL, SourceURL: res.SourceURL,
+		}); err != nil {
+			// 元数据保存失败时回滚记录与已落盘文件，避免留下状态不一致的半成品。
+			_ = srv.store.DeleteUpload(r.Context(), up.ID)
+			_ = os.Remove(uploadFilePath(srv.cfg.TempDir, up.ID))
+			fail("保存来源信息失败：" + err.Error())
+			return
+		}
 	}
 	http.Redirect(w, r, "/sources/upload/"+up.ID, http.StatusSeeOther)
 }

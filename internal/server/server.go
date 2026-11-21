@@ -22,20 +22,22 @@ import (
 
 // Server 装配所有依赖与路由。
 type Server struct {
-	cfg           *config.Config
-	store         *store.Store
-	worker        *queue.Worker
-	refresher     *rss.Refresher
-	selector      *provider.Selector
-	bundleFor     func(provider.TaskConfig) (*provider.ProviderBundle, error) // 可注入（测试用），默认走 selector
-	fetchFeed     func(string) (*models.Podcast, []models.Episode, error)     // 可注入（测试用），默认走 rss.FetchFeed
-	fetchDocument func(context.Context, string) (string, string, error)
-	readwise      *notesync.Readwise                                        // 可注入（测试用）；Token 为空时视为未配置
-	importLink    func(context.Context, string) (*linkimport.Result, error) // 可注入（测试用），默认走 linkimport
-	tmpl          *Templates
-	loginLimiter  *auth.RateLimiter
-	discoveryMu   sync.Mutex
-	reviewClock   func() time.Time
+	cfg              *config.Config
+	store            *store.Store
+	worker           *queue.Worker
+	refresher        *rss.Refresher
+	selector         *provider.Selector
+	bundleFor        func(provider.TaskConfig) (*provider.ProviderBundle, error) // 可注入（测试用），默认走 selector
+	fetchFeed        func(string) (*models.Podcast, []models.Episode, error)     // 可注入（测试用），默认走 rss.FetchFeed
+	fetchDocument    func(context.Context, string) (string, string, error)
+	readwise         *notesync.Readwise                                            // 可注入（测试用）；Token 为空时视为未配置
+	notion           *notesync.Notion                                              // 可注入（测试用）；Token/DatabaseID 为空时视为未配置
+	importLink       func(context.Context, string) (*linkimport.Result, error)     // 可注入（测试用），默认走 linkimport
+	discoverPodcasts func(context.Context, string) ([]PodcastDiscoveryItem, error) // 可注入（测试用），默认走 iTunes/小宇宙发现
+	tmpl             *Templates
+	loginLimiter     *auth.RateLimiter
+	discoveryMu      sync.Mutex
+	reviewClock      func() time.Time
 }
 
 // New 装配 Server 全部依赖：模板、登录限流、默认 bundleFor/fetchFeed。
@@ -62,6 +64,8 @@ func New(cfg *config.Config, s *store.Store, worker *queue.Worker, refresher *rs
 	importer := &linkimport.Importer{YtDlp: cfg.YtDlpBinary, TempDir: filepath.Join(cfg.TempDir, "link-import")}
 	srv.importLink = importer.Fetch
 	srv.readwise = &notesync.Readwise{Token: cfg.ReadwiseToken}
+	srv.notion = &notesync.Notion{Token: cfg.NotionToken, DatabaseID: cfg.NotionDatabaseID}
+	srv.discoverPodcasts = defaultDiscoverPodcasts
 	return srv, nil
 }
 

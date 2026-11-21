@@ -1,10 +1,98 @@
 {{define "title"}}添加播客 · OrangeCast{{end}}
 {{define "content"}}
-<h1>添加播客</h1>
+<div class="page-head">
+  <h1>添加播客</h1>
+  <a href="/podcasts/opml" class="btn btn-secondary">导入 OPML</a>
+</div>
 {{if .Error}}<p class="error">{{.Error}}</p>{{end}}
-<form method="post" action="/podcasts/new">
-  <input type="hidden" name="_csrf" value="{{.CSRF}}">
-  <label>RSS Feed URL<input type="url" name="feed_url" placeholder="https://example.com/feed.xml" required></label>
-  <button type="submit">订阅</button>
-</form>
+
+<section class="panel">
+  <h2>搜索播客或解析主页</h2>
+  <p class="meta">支持输入节目名称（检索公开播客目录）或粘贴小宇宙播客主页链接自动提取 RSS。</p>
+  <div class="inline-form">
+    <input type="search" id="discover-query" placeholder="例如：知行小酒馆 / Lex Fridman / 小宇宙播客链接">
+    <button type="button" class="btn btn-secondary" id="discover-btn">查找订阅源</button>
+  </div>
+  <p id="discover-status" class="meta" aria-live="polite"></p>
+  <div id="discover-results" class="discover-results"></div>
+</section>
+
+<section class="panel">
+  <h2>通过 RSS 地址订阅</h2>
+  <form method="post" action="/podcasts/new" id="subscribe-form">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <label>RSS Feed URL<input type="url" name="feed_url" id="feed-url-input" placeholder="https://example.com/feed.xml" required></label>
+    <button type="submit" class="btn">订阅</button>
+  </form>
+</section>
+
+<script>
+(function () {
+  const input = document.getElementById('discover-query');
+  const btn = document.getElementById('discover-btn');
+  const status = document.getElementById('discover-status');
+  const results = document.getElementById('discover-results');
+  const feedInput = document.getElementById('feed-url-input');
+  const subForm = document.getElementById('subscribe-form');
+  if (!btn || !input) return;
+
+  async function search() {
+    const q = input.value.trim();
+    if (!q) return;
+    status.textContent = '正在查找…';
+    results.innerHTML = '';
+    try {
+      const resp = await fetch('/api/podcasts/discover?q=' + encodeURIComponent(q), { credentials: 'same-origin' });
+      const data = await resp.json();
+      if (!resp.ok || data.error) {
+        status.textContent = data.error || '查找失败';
+        return;
+      }
+      const items = data.items || [];
+      if (!items.length) {
+        status.textContent = '未找到匹配的公开 RSS 源，请直接粘贴 RSS 地址。';
+        return;
+      }
+      status.textContent = '找到 ' + items.length + ' 个结果：';
+      items.forEach(item => {
+        const row = document.createElement('div');
+        row.className = 'discover-item';
+        const info = document.createElement('div');
+        const strong = document.createElement('strong');
+        strong.textContent = item.title || '未命名播客';
+        info.appendChild(strong);
+        if (item.author || item.source_hint) {
+          const meta = document.createElement('p');
+          meta.className = 'meta';
+          meta.textContent = [item.author, item.source_hint].filter(Boolean).join(' · ');
+          info.appendChild(meta);
+        }
+        row.appendChild(info);
+        if (item.episode_link) {
+          const link = document.createElement('a');
+          link.className = 'btn btn-secondary';
+          link.href = '/uploads/new?url=' + encodeURIComponent(item.episode_link);
+          link.textContent = '前往单集链接导入';
+          row.appendChild(link);
+        } else if (item.feed_url) {
+          const pick = document.createElement('button');
+          pick.type = 'button';
+          pick.className = 'btn';
+          pick.textContent = '一键填入并订阅';
+          pick.addEventListener('click', () => {
+            feedInput.value = item.feed_url;
+            subForm.submit();
+          });
+          row.appendChild(pick);
+        }
+        results.appendChild(row);
+      });
+    } catch (e) {
+      status.textContent = '网络请求失败，请稍后重试。';
+    }
+  }
+  btn.addEventListener('click', search);
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
+})();
+</script>
 {{end}}

@@ -19,11 +19,14 @@ type Refresher struct {
 	cron      *cron.Cron
 	store     *store.Store
 	fetchFeed func(string) (*models.Podcast, []models.Episode, error) // 可注入（测试用），默认走 FetchFeed
+	// fetchChapters 可注入（测试用），默认走 RefreshEpisodeChapters：
+	// 先读 Podcasting 2.0 章节 JSON，失败或未声明时回退简介时间轴。
+	fetchChapters func(ctx context.Context, chaptersURL, description string, durationSeconds float64) ([]models.ShownotesChapter, string, error)
 }
 
 // NewRefresher 创建刷新器，每 30 分钟跑一次。
 func NewRefresher(s *store.Store) *Refresher {
-	r := &Refresher{cron: cron.New(), store: s, fetchFeed: FetchFeed}
+	r := &Refresher{cron: cron.New(), store: s, fetchFeed: FetchFeed, fetchChapters: RefreshEpisodeChapters}
 	r.cron.AddFunc("*/30 * * * *", r.runScheduled)
 	return r
 }
@@ -75,6 +78,10 @@ func (r *Refresher) refreshOne(ctx context.Context, p *models.Podcast) error {
 	}
 	if _, err := r.store.MergeEpisodes(ctx, p.ID, eps); err != nil {
 		return err
+	}
+	// 章节回补：只处理章节仍为空的单集，避免每轮重复抓取外部章节 JSON。
+	if err := r.backfillChapters(ctx, p); err != nil {
+		log.Printf("回补播客 %s 章节失败: %v", p.ID, err)
 	}
 	if automatic {
 		candidates, err := r.store.ListUnprocessedEpisodes(ctx, p.ID)
@@ -131,4 +138,37 @@ func matchesIngestionFilter(episode *models.Episode, includeCSV, excludeCSV stri
 		}
 	}
 	return false
+}
+
+// chapterBackfillBatch 是每轮刷新回补章节的单集数量上限。
+const chapterBackfillBatch = 10
+
+// backfillChapters 为章节为空的单集补齐章节。单集失败只记录日志，不中断整轮刷新，
+// 也不写入占位章节——没有可用章节时保持空值，界面不显示伪造时间轴。
+func (r *Refresher) backfillChapters(ctx context.Context, p *models.Podcast) error {
+	episodes, err := r.store.ListEpisodesMissingChapters(ctx, p.ID, chapterBackfillBatch)
+	if err != nil {
+		return err
+	}
+	fetch := r.fetchChapters
+	if fetch == nil {
+		fetch = RefreshEpisodeChapters
+	}
+	for _, ep := range episodes {
+		duration := 0.0
+		if ep.DurationSeconds != nil {
+			duration = float64(*ep.DurationSeconds)
+		}
+		chapters, _, err := fetch(ctx, ep.ChaptersURL, ep.Description, duration)
+		if err != nil {
+			log.Printf("单集 %s 节目方章节不可用: %v", ep.ID, err)
+		}
+		if len(chapters) == 0 {
+			continue
+		}
+		if err := r.store.UpdateEpisodeChapters(ctx, ep.ID, chapters); err != nil {
+			log.Printf("写入单集 %s 章节失败: %v", ep.ID, err)
+		}
+	}
+	return nil
 }
