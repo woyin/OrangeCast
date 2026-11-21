@@ -40,14 +40,15 @@
 
 ### 个人听学与回顾
 
-- **连续收听**：主要学习页面切换保留播放；持久队列支持排序、续听和显式连播。原音与 DJ 分别保存进度，支持倍速、±15秒、睡眠定时和媒体控制。
+- **连续收听**。主要学习页面切换保留播放。原音与 DJ 分别保存进度。播放器支持倍速、±15 秒、睡眠定时和媒体控制。原音进度条显示节目章节、AI 章节、片段和笔记。
+- **随听片段（Snip）**。从来源页或底部播放器保存当前附近的整句，也可以选中连续转录句后保存。在「片段」页调整边界、编辑备注与标签、试听或下载原音，或加入每日短回顾。底部播放器可以开启系统下一曲键保存片段。
 - **随听笔记**：自动捕获来源快照与位置，区分来源笔记和我的理解，保留修订与冲突草稿。
 - **统一搜索与首页**：优先继续听、最近笔记、新文章和待处理，统一找回原文、文档、重点与文章段落。
 - **多方向文章**：从新材料召回历史笔记，分别保存候选、选材、修订与审校；工作稿保留旧通过版。
 - **学习问题**：明确记录问题、目标与进展，确认材料关联，围绕当时的问题版本生成文章。
 - **文章增量更新**：新材料形成更新提案，接受后修订同一篇文章，旧通过版继续可读。
 - **私有语音笔记**：冻结实际播放位置，录音转成独立建议；编辑不会被转写覆盖，明确保存才成为笔记。
-- **每日与每周回顾**：每周生成最多5题；日常短会话复用已有题目，个人自评安排1/3/7/14个日历日后再看。
+- **每日与每周回顾**。每周生成最多 5 道题。将片段或练习题加入每日短回顾时复用已有内容，无需重新生成。连续自评为「能解释」时，间隔依次为 7、14、30、60、120 个日历日。「需要再看」安排在 1 日后，「部分理解」安排在 3 日后。
 - **任务与成本**：查看冻结模型、材料和费用状态，持久暂停类别/方向、停止任务及调整排队优先级。
 
 详见[第三轮使用说明](docs/personal-learning-v3.md)、[开发与验证记录](docs/superpowers/plans/2026-10-01-personal-learning-and-knowledge-articles-v3-validation.md)和[综合验收报告](docs/acceptance/2026-10-personal-learning-v3.md)。真实个人笔记质量与手机后台体验仍待验证。
@@ -66,13 +67,20 @@
 ### 检索与播放
 
 - **分段级全文搜索**：FTS5 命中返回实际 Transcript Segment 与时间范围，直接跳转到 EvidenceAudio 对应位置
-- **播放器联动**：转录稿/章节/金句三层时间戳联动；`?t=` / `#seg-` 深链跳转
+- **播放器联动**。点击转录句、章节、金句或导图节点可定位原音。`?t=` 和 `#seg-` 支持直接跳转。来源页可切换原文、译文、双语对照。当前版本缺译的段落会显示原文并标注。
 - **问我的库**：跨所有来源提问（`/ask`）。先召回相关原文片段，只让问答模型依据这些片段作答，并附带可跳转的原文依据；来源标记为“仅本地/限定供应商”时不会外发，模型没引用可核验片段时明确拒答
 - **证据问答（EvidenceQA）**：查证型，只使用模型实际引用的 Segment；无可靠引用明确拒答（CitedDerivative，挂 Citation）
 - **复述讲解（Paraphrase）**：在任意片段上触发"重讲"，AI 用别的话重新讲解（GeneratedDerivative，挂 Reference，标为非原文）；同锚点保留最近 3 次
 - **学习对话（StudyChat）**：围绕本期内容多轮自由提问；硬约束一"无 Reference 不生成"+ 硬约束二"ReferenceCheck 主题锚定校验"防止脱稿；按会话（StudySession）保存
-- **同步到笔记工具**：来源页一键把金句和要点推送到 Readwise（金句为逐字原文，要点标注“AI 要点”），或把 Markdown 写入本地 Obsidian vault
+- **同步到笔记工具**。在来源页「更多操作」先预览具体目标的内容，再推送高光和个人笔记到 Readwise、写入 Obsidian vault，或在 Notion 数据库新建页面。
 - **Markdown 下载**：确定性 Obsidian Markdown；证据块（CitedDerivative）带 Citation 链接（?t=），AI 讲解块（GeneratedDerivative）带 Reference 链接（?ref=），视觉区分；可一键下载"仅证据"或"含 AI 讲解"
+
+- **播客发现与原始信息**。从订阅页按关键词查找公开目录，或填写 RSS、小宇宙链接。来源页可查看保留的节目简介、原始链接和封面。
+- **安装到设备**。在支持安装的浏览器使用 HTTPS 或本机地址打开 OrangeCast，即可从浏览器菜单安装。离线内容仍由设备上的离线设置管理。
+
+### 本地语义向量维护
+
+新写入的语义向量使用紧凑格式。升级后的程序可读取旧向量。要为已有索引转换存储格式，可对配置指向的本地数据库运行 `orangecast reencode-embeddings --limit 500`。每次处理一批并显示剩余条数。该命令无需重新请求模型。质量报告绑定当前向量格式和索引状态。报告失效时，应用继续使用全文检索，直到新版索引重新通过准入。
 
 ### 可靠性与安全
 
@@ -88,7 +96,7 @@
 ### 前置依赖
 
 - Go 1.25+
-- ffmpeg（音频转码，适配 Groq Whisper 上传限制）
+- ffmpeg 和 ffprobe（原音处理、长音频分块转录和片段导出）
 - Groq API key（https://console.groq.com/keys）
 - Kokoro TTS（可选，仅 Narration 解说音轨需要；未安装时 Narration 自动跳过、不影响其他功能）
 
@@ -101,8 +109,11 @@
 | 工具 | 作用 |
 |---|---|
 | `search_library` | 全文检索资料库，返回命中的原文片段、所属来源与可跳转链接 |
-| `get_source` | 读取一个来源的知识卡片（摘要、要点、金句、标签） |
-| `list_snips` | 列出你在收听时保存的片段 |
+| `get_source` | 读取一个来源的知识卡片（摘要、要点、金句、提及物与标签） |
+| `list_snips` | 列出你在收听时保存的片段（Snip） |
+| `get_transcript_segments` | 按可选时间范围读取来源的逐字转录片段与说话人标签 |
+| `list_notes` | 列出个人笔记（区分忠实原文的来源笔记与个人理解） |
+| `list_questions` | 列出正在探索的学习问题及目标与状态 |
 
 以只读方式打开数据库，可与运行中的服务同时使用。以 Claude Desktop 为例，Docker 部署写入配置：
 
@@ -121,7 +132,9 @@
 2. 在“设置 → Provider 配置”里把 Groq 的 Base URL 改成该服务地址（如 `http://host.docker.internal:8000/v1`），API Key 留空。
 3. 在“任务模型”里把“转录”的 Model 改成该服务的模型名。
 
-如果服务在分段里返回 `speaker`（带说话人分离的实现），转录稿会按说话人变化显示标签。OrangeCast 本身不做说话人分离，也不推断说话人；没有该字段时界面与之前完全一致。
+节目转录需要带起止时间的分段。使用 OpenAI 时，默认模型为 `whisper-1`。个人语音笔记可使用只返回文本的模型。
+
+如果转录服务提供 `speaker` 标签，可在来源页确认说话人姓名。姓名只用于该转录版本。长音频独立保留播放用原音。分块中断后复用已保存的结果。供应商响应未知时，来源页会提示显式重试，已确认的分块继续复用。
 
 自托管端点不产生远端费用；但任务与成本页仍按 Groq 的规则记账，费用状态显示为“未知”而不是 0。**未验证：** 本项目的测试用模拟服务器覆盖了请求与解析，没有对接过真实的本地 Whisper 服务；不同实现对 `segments` 字段的支持程度不一，换服务后请先处理一集短音频确认。
 
@@ -190,8 +203,9 @@ docker compose up -d
 | `CLIP_DIR` | 否 | 高光片段音频目录（按源音频 SHA256 缓存，可用 ffmpeg 重建） | `$DATA_DIR/clips` |
 | `NOTIFY_WEBHOOK_URL` | 否 | 来源处理完成后向该地址 POST JSON：`{event:"source.processed", title, summary, url}` | — |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | 否 | 两项都填时，处理完成后发一条 Telegram 消息（标题、摘要、链接） | — |
-| `READWISE_TOKEN` | 否 | Readwise API token；填写后来源页出现“推送高光到 Readwise”（金句与要点，带时间位置与回链） | — |
+| `READWISE_TOKEN` | 否 | Readwise API token；填写后来源页可推送金句、要点、Snip 与个人笔记到 Readwise | — |
 | `OBSIDIAN_EXPORT_DIR` | 否 | Obsidian vault 内的导出目录；填写后来源页出现“写入 Obsidian vault”（Docker 需挂载 vault，见 docker-compose.yml） | — |
+| `NOTION_TOKEN` / `NOTION_DATABASE_ID` | 否 | 两项都填时，来源页支持将摘要、要点、金句、Snip 与个人笔记推送到 Notion 数据库 | — |
 | `YTDLP_BINARY` | 否 | 链接导入用的 yt-dlp 路径（YouTube、小宇宙、B 站、SoundCloud；Docker 镜像已内置） | `yt-dlp`（PATH 查找） |
 | `KOKORO_BINARY` | 否 | 解说 TTS 可执行文件（推荐 `scripts/kokoro` 包装，见 [生产部署「解说音轨」](docs/production-deployment.md)） | `kokoro`（PATH 查找） |
 | `KOKORO_VOICE` | 否 | Narration 默认音色（中文 `zf_xiaobei`/`zm_yunyang`；英文 `af_heart`） | `af_heart` |
