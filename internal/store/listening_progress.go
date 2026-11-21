@@ -89,7 +89,7 @@ func (s *Store) SaveListeningProgressCAS(ctx context.Context, p *models.Listenin
 	}
 	if p == nil || p.SourceID == "" || !validSourceType(p.SourceType) || (p.Mode != "original" && p.Mode != "dj") || expected < 0 ||
 		math.IsNaN(p.ItemOffsetSeconds) || math.IsInf(p.ItemOffsetSeconds, 0) || p.ItemOffsetSeconds < 0 || p.ItemPosition < 0 ||
-		math.IsNaN(p.Speed) || math.IsInf(p.Speed, 0) || p.Speed < 0.75 || p.Speed > 2 {
+		math.IsNaN(p.Speed) || math.IsInf(p.Speed, 0) || p.Speed < 0.5 || p.Speed > 3 {
 		return nil, ErrInvalidEditorialState
 	}
 	exists, err := s.sourceExists(ctx, p.SourceType, p.SourceID)

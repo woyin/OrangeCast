@@ -16,8 +16,8 @@
     }
     if (i < 0) return [];
     var a = i, b = i;
-    while (a > 0 && i - a < MAX_SIDE && segments[i].start - segments[a].start < BEFORE) a--;
-    while (b < segments.length - 1 && b - i < MAX_SIDE && segments[b].end - segments[i].end < AFTER) b++;
+    while (a > 0 && i - a < MAX_SIDE && segments[i].start - segments[a - 1].start <= BEFORE) a--;
+    while (b < segments.length - 1 && b - i < MAX_SIDE && segments[b + 1].end - segments[i].end <= AFTER) b++;
     return segments.slice(a, b + 1).map(function (s) { return s.id; });
   }
 

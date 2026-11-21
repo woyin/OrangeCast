@@ -5,7 +5,7 @@ function media(){const a={id:'',paused:true,currentTime:0,duration:100,events:{}
 const localStorage={getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)};
 let deadline=0,sleepExpired=false;
 const root={navigator:{},addEventListener(){},setInterval(){},dispatchEvent(){throw Error('excerpt must not emit whole-recording reflection')},CWPPlayback:{create(options){root.options=options;return {play:()=>options.adapter.play(),pause:()=>options.adapter.pause(),destroy(){},changed(){},save(){},status:()=>({revision:0,deadline,sleepExpired}),tick(){sleepExpired=true;deadline=0;options.adapter.pause()}}},canOfferReflection:()=>false}};
-const context={window:root,navigator:root.navigator,document:{getElementById:node,createElement:tag=>tag==='audio'?media():node(tag),querySelector(){return null},addEventListener(){}},localStorage,sessionStorage:localStorage,structuredClone,URLSearchParams,Number,Date,JSON,WeakMap,Set,TypeError,fetch:async(url)=>{requests.push(url);return {ok:true,json:async()=>({available:true})}},CustomEvent:class{}};
+const context={window:root,navigator:root.navigator,location:{href:'http://127.0.0.1:18095/'},document:{getElementById:node,createElement:tag=>tag==='audio'?media():node(tag),querySelector(){return null},addEventListener(){}},localStorage,sessionStorage:localStorage,structuredClone,URLSearchParams,URL,Number,Date,JSON,WeakMap,Set,TypeError,fetch:async(url)=>{requests.push(url);return {ok:true,json:async()=>({available:true})}},CustomEvent:class{}};
 vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../static/listening-session.js'),'utf8'),context);
 (async()=>{
  await root.CWPListening.restored;
@@ -47,5 +47,46 @@ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../stati
  await assert.rejects(root.CWPListening.startOffline({file:offlineFile,grant}),/新登录会话/);assert.equal(locked,2);
  context.fetch=async()=>{throw new TypeError('Network unavailable')};await root.CWPListening.startOffline({file:offlineFile,grant,paused:true});assert(root.CWPListening.state().paused,'real network failure permits bounded paused offline playback');
  grant={...grant,epoch:'changed'};await assert.rejects(root.options.fetch('/api/listening-progress'),/授权已变化/);
+ // Web Audio 只在用户手势内创建，且只对同源证据音频接入：跨域原音绝不被静音。
+ let audioCtxCalls=0;
+ root.AudioContext=class{constructor(){audioCtxCalls++;this.state='running';this.destination={};}createMediaElementSource(){return {connect(){}};}createBiquadFilter(){return {frequency:{},gain:{},Q:{},connect(){}};}createDynamicsCompressor(){return {threshold:{},ratio:{},connect(){}};}createAnalyser(){return {fftSize:512,connect(){},getFloatTimeDomainData(){}};}resume(){}};
+ root.location={href:'http://127.0.0.1:18095/sources/episode/source'};
+ context.location=root.location;
+ vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../static/listening-session.js'),'utf8'),context);
+ await root.CWPListening.restored;
+ root.CWPListening.setVocalBoost(true);
+ assert.equal(audioCtxCalls,0,'no AudioContext before a user gesture');
+ const remote={...base,audioURL:'https://cdn.example/ep.mp3'};
+ root.CWPListening.install(remote);
+ const remoteAudio=root.CWPListening.state().audio;
+ remoteAudio.src='https://cdn.example/ep.mp3';remoteAudio.currentSrc=remoteAudio.src;
+ root.CWPListening.unlockAudio();
+ assert.equal(audioCtxCalls,0,'cross-origin source is never routed through Web Audio');
+ assert.match(node('listening-feedback').textContent,/跳过 Web Audio 增强/);
+ const localSpec={...base,audioURL:'/api/audio/episode/source'};
+ root.CWPListening.install(localSpec);
+ const localAudio=root.CWPListening.state().audio;
+ localAudio.src='http://127.0.0.1:18095/api/audio/episode/source';
+ localAudio.currentSrc=localAudio.src;
+ root.CWPListening.unlockAudio();
+ assert.equal(audioCtxCalls,1,'same-origin evidence audio can be enhanced inside the gesture');
+ const enhancedAudio=root.CWPListening.state().audio;
+ assert(root.CWPListening.install(remote));
+ const directAudio=root.CWPListening.state().audio;
+ assert.notEqual(directAudio,enhancedAudio,'remote must not reuse the media element permanently attached to Web Audio');
+ await root.options.adapter.play();assert(!directAudio.paused);
+ enhancedAudio.emit('loadedmetadata');assert.equal(root.CWPListening.state().ready,false,'inactive media events do not update the listening session');
+ root.CWPListening.unlockAudio();assert.equal(audioCtxCalls,1);
+ assert(root.CWPListening.install(localSpec));assert.equal(root.CWPListening.state().audio,enhancedAudio);
+ // 无转录时不静默：给出明确反馈（换快照身份才会真正重装会话）。
+ root.CWPSnip={window:()=>[]};
+ root.CWPListening.install({...localSpec,segments:[],snapshot:'snap-empty'});
+ await root.CWPListening.snip();
+ assert.match(node('listening-feedback').textContent,/还没有转录稿/);
+ // 有转录但位置落在句子之前：同样给出明确反馈，不静默。
+ root.CWPListening.install({...localSpec,snapshot:'snap-seg'});
+ await root.CWPListening.snip();
+ assert.match(node('listening-feedback').textContent,/没有转录文字/);
  console.log('excerpt absolute anchors, seek bounds, interval end, independent identity and sleep/loop precedence passed');
+ console.log('web audio gesture gating, cross-origin silence guard and empty-transcript feedback passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -11,7 +11,53 @@ import (
 // Explicit creation freezes a real interval; reads never create queue entries.
 func (srv *Server) handleLearningExcerpts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodPost {
+	switch r.Method {
+	case http.MethodDelete:
+		id := r.URL.Query().Get("id")
+		if err := srv.store.DeleteLearningExcerpt(r.Context(), id); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				http.Error(w, "片段不存在", 404)
+				return
+			}
+			http.Error(w, "删除片段失败", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = w.Write([]byte(`{"deleted":true}`))
+		return
+	case http.MethodPatch:
+		var patch struct {
+			ID     string   `json:"id"`
+			Action string   `json:"action"`
+			Note   string   `json:"note"`
+			Tags   []string `json:"tags"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&patch) != nil || patch.ID == "" {
+			http.Error(w, "请求参数非法", 400)
+			return
+		}
+		var updated any
+		var err error
+		if patch.Action != "" {
+			updated, err = srv.store.AdjustLearningExcerptWindow(r.Context(), patch.ID, patch.Action)
+		} else {
+			updated, err = srv.store.UpdateLearningExcerptMeta(r.Context(), patch.ID, patch.Note, patch.Tags)
+		}
+		if err != nil {
+			status := 400
+			if errors.Is(err, store.ErrNotFound) {
+				status = 404
+			} else if errors.Is(err, store.ErrConflict) {
+				status = 409
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(updated)
+		return
+	case http.MethodPost:
+	default:
 		http.Error(w, "方法不允许", 405)
 		return
 	}

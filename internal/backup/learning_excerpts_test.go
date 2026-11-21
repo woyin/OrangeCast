@@ -54,12 +54,15 @@ func TestLearningExcerptsV2RestorePreservesFrozenLearningAndPaidFacts(t *testing
 	if err = s.MarkJobRemoteCallStarted(ctx, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	payload := `{"language":"zh","text":"真实区间","segments":[{"id":"a","start":5,"end":10,"text":"第一区间"},{"id":"b","start":10,"end":15,"text":"第二段"},{"id":"c","start":20,"end":25,"text":"第二个区间"}]}`
+	payload := `{"language":"zh","text":"真实区间","segments":[{"id":"a","start":5,"end":10,"text":"第一区间","speaker":"SPEAKER_01"},{"id":"b","start":10,"end":15,"text":"第二段"},{"id":"c","start":20,"end":25,"text":"第二个区间"}]}`
 	version, err := s.CreateArtifactVersion(ctx, models.SourceEpisode, ep, store.KindTranscript, "fixture-provider", "frozen-transcriber", "v1", job.ID, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = s.SetCurrentVersion(ctx, models.SourceEpisode, ep, store.KindTranscript, version); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.UpsertSpeakerMapping(ctx, models.SourceEpisode, ep, version, "SPEAKER_01", "主持人"); err != nil {
 		t.Fatal(err)
 	}
 	if err = s.RecordUsageReceipt(ctx, models.UsageReceipt{ReceiptID: job.ID + ":remote", AttemptID: job.ID, Operation: "transcribe", Provider: "fixture-provider", Model: "frozen-transcriber", InputUnits: 30, OutputUnits: 3, CostKnown: true, CostCents: 37}); err != nil {
@@ -105,6 +108,16 @@ func TestLearningExcerptsV2RestorePreservesFrozenLearningAndPaidFacts(t *testing
 		t.Fatal(err)
 	}
 	two, err := s.CreateLearningExcerpt(ctx, snap.ID, []string{"c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err = s.UpdateLearningExcerptMeta(ctx, one.ID, "复核这条原话", []string{"回顾"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calibration, err := s.CreateBoundaryCalibration(ctx, store.BoundaryCalibrationCommand{
+		ExcerptID: one.ID, ProposedSegments: []string{"b"}, Provider: "fixture-provider", Model: "frozen-transcriber",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +217,14 @@ func TestLearningExcerptsV2RestorePreservesFrozenLearningAndPaidFacts(t *testing
 		if _, err = restored.CheckLearningExcerpt(ctx, actual); err != nil {
 			t.Fatal(err)
 		}
+	}
+	restoredCalibration, err := restored.GetBoundaryCalibration(ctx, calibration.ID)
+	if err != nil || !reflect.DeepEqual(calibration, restoredCalibration) || restoredCalibration.Status != "proposed" {
+		t.Fatal("pending interval suggestion changed", restoredCalibration, err)
+	}
+	confirmed, err := restored.ListSpeakerMappings(ctx, models.SourceEpisode, ep, version)
+	if err != nil || len(confirmed) != 1 || confirmed["SPEAKER_01"] != "主持人" {
+		t.Fatal("confirmed speaker mapping changed", confirmed, err)
 	}
 	for _, check := range []struct {
 		mode, id        string

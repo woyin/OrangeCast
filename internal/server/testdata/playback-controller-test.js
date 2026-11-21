@@ -65,6 +65,30 @@ const fetcher=async(url,opts)=>{
  const inherited=CWPPlayback.create({sourceType:'episode',sourceId:'sleep-next',mode:'original',sleepDeadline:deadline,now:()=>clock,
   fetch:async()=>({ok:true,json:async()=>({})}),adapter:{play:()=>{inheritedPaused=false;},pause:()=>{inheritedPaused=true;},paused:()=>inheritedPaused,time:()=>0,seek:()=>{},setRate:()=>{},getRate:()=>1,snapshot:()=>null,restore:()=>{}}});
  await flush();assert.equal(inherited.status().deadline,deadline);clock=deadline;await inherited.play();assert.equal(inheritedPaused,true);assert.equal(inherited.status().sleepExpired,true);assert.equal(inherited.status().deadline,0);inherited.destroy();
+ // 持久倍速与“跳过空白”的临时加速分开：status().rate 只反映用户选择的倍速。
+ let silentRate=1,mediaRate=1;
+ const rateState=CWPPlayback.create({sourceType:'episode',sourceId:'rate',mode:'original',fetch:async()=>({ok:true,json:async()=>({})}),
+  adapter:{play:async()=>{},pause:()=>{},paused:()=>true,time:()=>0,seek:()=>{},setRate:n=>{silentRate=n;},getRate:()=>silentRate,snapshot:()=>null,restore:()=>{}}});
+ await flush();rateState.setRate(1.5);mediaRate=2.7;assert.equal(rateState.status().rate,1.5,'skip-silence temp speed must not become the persistent rate');rateState.destroy();
+ // 持久倍速对 DJ 清单与离线（补听）模式同样生效：倍速不因模式或临时加速而丢失。
+ for(const mode of ['dj','excerpt']){
+  let modeRate=1;
+  // 每个用例从同一份本机偏好开始：前一个用例会写入 localStorage，必须复位。
+  localValues.set('cwp-playback-rate','1.75');
+  const modeC=CWPPlayback.create({sourceType:'episode',sourceId:'mode-'+mode,mode,excerptId:mode==='excerpt'?'ex':undefined,audioSHA:'sha',fetch:async()=>({ok:true,json:async()=>({})}),
+   adapter:{play:async()=>{},pause:()=>{},paused:()=>true,time:()=>0,seek:()=>{},setRate:n=>{modeRate=n;},getRate:()=>modeRate,snapshot:()=>null,restore:()=>{}}});
+  await flush();assert.equal(modeRate,1.75,mode+' keeps the stored rate');
+  modeC.setRate(2);assert.equal(modeC.status().rate,2,mode+' exposes the chosen rate');modeC.destroy();
+ }
+ // 系统“下一曲”键：默认走适配器；提供 nextTrack 时按事件时的选择执行。
+ let nextCalls=0,trackCalls=0;
+ const nextC=CWPPlayback.create({sourceType:'episode',sourceId:'next',mode:'original',fetch:async()=>({ok:true,json:async()=>({})}),
+  nextTrack:()=>{nextCalls++;},
+  adapter:{play:async()=>{},pause:()=>{},paused:()=>true,time:()=>0,seek:()=>{},setRate:()=>{},getRate:()=>1,next:()=>{trackCalls++;},snapshot:()=>null,restore:()=>{}}});
+ await flush();events.nexttrack();assert.equal(nextCalls,1);assert.equal(trackCalls,0,'mapping wins over queue skip');nextC.destroy();
+ const queueC=CWPPlayback.create({sourceType:'episode',sourceId:'next2',mode:'original',fetch:async()=>({ok:true,json:async()=>({})}),
+  adapter:{play:async()=>{},pause:()=>{},paused:()=>true,time:()=>0,seek:()=>{},setRate:()=>{},getRate:()=>1,next:()=>{trackCalls++;},snapshot:()=>null,restore:()=>{}}});
+ await flush();events.nexttrack();assert.equal(trackCalls,1,'without mapping the queue keeps the next-track key');queueC.destroy();
  const endState={spec:{mode:'original'},audio:{ended:true,error:null,currentTime:100,duration:100},transport:{status:()=>({})},player:null,loop:null};
  assert.equal(CWPPlayback.canOfferReflection(endState,1000),true);
  for(const value of [{...endState,spec:{mode:'dj'}},{...endState,spec:{mode:'original',excerptId:'excerpt'}},{...endState,player:{}},{...endState,loop:{start:1,end:2}},{...endState,audio:{...endState.audio,error:{code:4}}},{...endState,audio:{...endState.audio,ended:false}},{...endState,audio:{...endState.audio,currentTime:10}},{...endState,audio:{...endState.audio,duration:NaN}},{...endState,transport:{status:()=>({sleepExpired:true})}},{...endState,transport:{status:()=>({deadline:999})}}])assert.equal(CWPPlayback.canOfferReflection(value,1000),false,'partial/error/sleep end cannot prompt');

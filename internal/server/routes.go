@@ -80,6 +80,7 @@ func (srv *Server) protectedRoutes() *http.ServeMux {
 	mux.HandleFunc("/questions/", srv.handleLearningQuestionDetail)
 	mux.HandleFunc("/api/learning-excerpts", srv.handleLearningExcerpts)
 	mux.HandleFunc("/snips", srv.handleSnips)
+	mux.HandleFunc("/snips/action", srv.handleSnipAction)
 	mux.HandleFunc("/review/enroll", srv.handleReviewEnroll)
 	mux.HandleFunc("/ask", srv.handleAskLibrary)
 	mux.HandleFunc("/api/offline/", srv.handleOfflineLearning)

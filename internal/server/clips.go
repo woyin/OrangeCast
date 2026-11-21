@@ -27,13 +27,6 @@ func (srv *Server) handleHighlightClip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "方法不允许", http.StatusMethodNotAllowed)
 		return
 	}
-	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/clip/"), "/")
-	if len(parts) < 3 {
-		http.NotFound(w, r)
-		return
-	}
-	sourceType := models.SourceType(parts[0])
-	sourceID, highlightID := parts[1], parts[2]
 	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
 	if format == "" {
 		format = "mp3"
@@ -42,6 +35,17 @@ func (srv *Server) handleHighlightClip(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "仅支持 mp3 或 wav", http.StatusBadRequest)
 		return
 	}
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/clip/"), "/")
+	if len(parts) == 2 && parts[0] == "excerpt" && parts[1] != "" {
+		srv.handleExcerptClip(w, r, parts[1], format)
+		return
+	}
+	if len(parts) < 3 {
+		http.NotFound(w, r)
+		return
+	}
+	sourceType := models.SourceType(parts[0])
+	sourceID, highlightID := parts[1], parts[2]
 
 	version, err := srv.store.GetCurrentVersion(r.Context(), sourceType, sourceID, store.KindHighlight)
 	if err != nil {
@@ -122,6 +126,61 @@ func (srv *Server) handleHighlightClip(w http.ResponseWriter, r *http.Request) {
 	serveClipFile(w, r, dest, format)
 }
 
+func (srv *Server) handleExcerptClip(w http.ResponseWriter, r *http.Request, excerptID, format string) {
+	ex, err := srv.store.GetLearningExcerpt(r.Context(), excerptID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if _, err := srv.store.CheckLearningExcerpt(r.Context(), ex); err != nil {
+		http.Error(w, "片段原音频已变更或不可用", http.StatusConflict)
+		return
+	}
+	audio, err := srv.store.GetEvidenceAudio(r.Context(), ex.SourceType, ex.SourceID)
+	if err != nil || audio.Status != "ready" {
+		http.Error(w, "该来源没有可用的证据音频", http.StatusNotFound)
+		return
+	}
+	// 片段冻结的原音身份必须与当前证据音频一致，否则缓存键会指向另一段音频。
+	if audio.SHA256 != ex.AudioSHA256 {
+		http.Error(w, "片段原音频已变更或不可用", http.StatusConflict)
+		return
+	}
+	srcPath := filepath.Join(srv.cfg.EvidenceDir, audio.RelPath)
+	clipDir := srv.clipDir()
+	if clip, cerr := srv.store.GetHighlightClip(r.Context(), audio.SHA256, ex.StartSeconds, ex.EndSeconds, format); cerr == nil {
+		// 缓存记录存在但文件被清理时重新生成，而不是返回 404。
+		if _, statErr := os.Stat(filepath.Join(clipDir, clip.RelPath)); statErr == nil {
+			serveClipFile(w, r, filepath.Join(clipDir, clip.RelPath), format)
+			return
+		}
+	}
+	if _, statErr := os.Stat(srcPath); statErr != nil {
+		http.Error(w, "证据音频文件缺失", http.StatusNotFound)
+		return
+	}
+	prefix := audio.SHA256
+	if len(prefix) > 16 {
+		prefix = prefix[:16]
+	}
+	rel := fmt.Sprintf("%s_s%d_%d.%s", prefix, int(ex.StartSeconds*1000), int(ex.EndSeconds*1000), format)
+	dest := filepath.Join(clipDir, rel)
+	if err := os.MkdirAll(clipDir, 0o755); err != nil {
+		http.Error(w, "创建片段目录失败", http.StatusInternalServerError)
+		return
+	}
+	if err := cutAudioClip(srcPath, dest, ex.StartSeconds, ex.EndSeconds, format); err != nil {
+		http.Error(w, "切出片段失败："+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	var size int64
+	if info, statErr := os.Stat(dest); statErr == nil {
+		size = info.Size()
+	}
+	_, _ = srv.store.CreateHighlightClip(r.Context(), audio.SHA256, ex.StartSeconds, ex.EndSeconds, format, rel, size)
+	serveClipFile(w, r, dest, format)
+}
+
 // clipDir 返回片段缓存目录；未显式配置时按数据目录推导（测试与旧配置兼容）。
 func (srv *Server) clipDir() string {
 	if srv.cfg.ClipDir != "" {
@@ -156,7 +215,9 @@ func serveClipFile(w http.ResponseWriter, r *http.Request, path, format string) 
 }
 
 // cutAudioClip 用 ffmpeg 从证据音频切出 [start, end) 片段。
-// 只做本地转码，不访问网络；失败时删除半成品，避免留下损坏缓存。
+// 只做本地转码，不访问网络。生成是原子的：先写同目录临时文件，成功后
+// rename 到目标路径。这样并发请求或中途失败都不会留下半截缓存文件，
+// 也不会让另一个请求读到正在写入的文件。
 func cutAudioClip(src, dest string, start, end float64, format string) error {
 	duration := end - start
 	if duration <= 0 {
@@ -169,13 +230,25 @@ func cutAudioClip(src, dest string, start, end float64, format string) error {
 	} else {
 		args = append(args, "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k")
 	}
-	args = append(args, dest)
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".clip-*."+format)
+	if err != nil {
+		return fmt.Errorf("创建片段临时文件失败: %w", err)
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	// 片段缓存按音频身份与区间寻址，临时文件名不影响缓存键。
+	args = append(args, tmpPath)
 	if out, err := exec.Command("ffmpeg", args...).CombinedOutput(); err != nil {
-		_ = os.Remove(dest)
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("ffmpeg: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	if _, err := os.Stat(dest); err != nil {
+	if _, err := os.Stat(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return fmt.Errorf("片段未生成: %w", err)
+	}
+	if err := os.Rename(tmpPath, dest); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("片段落盘失败: %w", err)
 	}
 	return nil
 }

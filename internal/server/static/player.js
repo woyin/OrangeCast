@@ -5,11 +5,12 @@
 window.CWPViews.define(function(view,scope) {
   const unavailable=view.querySelector('[data-listening-unavailable]');if(unavailable){const active=window.CWPListening.state().spec;if(active?.sourceType===unavailable.dataset.sourceType&&active?.sourceId===unavailable.dataset.sourceId){window.CWPListening.stop();window.CWPListening.notify(unavailable.textContent);}}
   const declared=view.querySelector('#source-audio');if(!declared)return;
-  const spec=window.CWPListening.specFrom(view),audio=window.CWPListening.state().audio;
+  const spec=window.CWPListening.specFrom(view);
+  let audio=window.CWPListening.state().audio;
   declared.pause();declared.removeAttribute('src');declared.remove();
   const on=(node,event,fn,options)=>scope.on(node,event,fn,options);
   const activate=fn=>window.CWPListening.act(spec,fn);
-  const transport={toggle:()=>activate(s=>s.transport.toggle()),play:()=>activate(s=>s.transport.play()),seek:t=>activate(s=>s.transport.seek(t)),
+  const transport={toggle:()=>activate(s=>{window.CWPListening.unlockAudio?.();s.transport.toggle();}),play:()=>activate(s=>{window.CWPListening.unlockAudio?.();s.transport.play();}),seek:t=>activate(s=>s.transport.seek(t)),
    skip:t=>activate(s=>s.transport.skip(t)),setRate:v=>activate(s=>s.transport.setRate(v)),setSleep:v=>activate(s=>s.transport.setSleep(v))};
   const playBtn = view.querySelector('#' + 'play-btn');
   const seekBar = view.querySelector('#' + 'seek-bar');
@@ -28,9 +29,14 @@ window.CWPViews.define(function(view,scope) {
     if (volumeEl) volumeEl.value = String(v);
     try { localStorage.setItem(volumeKey, String(v)); } catch (_) {}
   }
+  // 首次打开时 localStorage 没有音量键：Number(null) 是 0，会静音。只有真实存过值才采用。
   let storedVolume = 1;
-  try { storedVolume = Number(localStorage.getItem(volumeKey)); } catch (_) {}
-  applyVolume(Number.isFinite(storedVolume) ? storedVolume : 1);
+  try {
+    const raw = localStorage.getItem(volumeKey);
+    const parsed = raw === null ? NaN : Number(raw);
+    if (Number.isFinite(parsed)) storedVolume = parsed;
+  } catch (_) {}
+  applyVolume(storedVolume);
   if (volumeEl) on(volumeEl, 'input', () => applyVolume(volumeEl.value));
 
   // 缓冲进度：在进度条下方画一条更浅的轨道，长音频加载时用户能看出已缓存到哪里。
@@ -43,8 +49,6 @@ window.CWPViews.define(function(view,scope) {
     }
     bufferedEl.style.width = Math.round(Math.min(1, Math.max(0, ratio)) * 100) + '%';
   }
-  ['progress', 'loadedmetadata', 'durationchange', 'timeupdate'].forEach(event => on(audio, event, paintBuffered));
-  paintBuffered();
 
   const segs = Array.from(view.querySelectorAll('.transcript .seg'));
   const chapters = Array.from(view.querySelectorAll('.chapter'));
@@ -62,7 +66,7 @@ window.CWPViews.define(function(view,scope) {
   const hasDeepTime = new URLSearchParams(location.search).has('t') && Number.isFinite(deepTime) && deepTime >= 0;
   const hashSeg = segs.find(el => '#' + el.dataset.id === location.hash);
   const deepPosition = hasDeepTime ? deepTime : hashSeg ? Number(hashSeg.dataset.start) : null;
-  if(playBtn)on(playBtn,'click',()=>transport.toggle());
+  if(playBtn)on(playBtn,'click',transport.toggle);
   if(rate)on(rate,'change',()=>transport.setRate(Number(rate.value)));
   on(view.querySelector('#playback-back'),'click',()=>transport.skip(-15));
   on(view.querySelector('#playback-forward'),'click',()=>transport.skip(15));
@@ -72,8 +76,9 @@ window.CWPViews.define(function(view,scope) {
   const follow = view.querySelector('#' + 'playback-follow');
   on(view.querySelector('#' + 'transcript'),'wheel',()=>{if(follow)follow.checked=false;},{passive:true});
   on(view.querySelector('#' + 'transcript'),'touchmove',()=>{if(follow)follow.checked=false;},{passive:true});
-  let activeIdx = -1;
+  let activeIdx = -1, lastPosition = null;
   scope.cleanup(window.CWPListening.subscribe(state=>{
+   audio=state.audio;
    const owns=window.CWPListening.same(state.spec,spec);
    if(playBtn){const playing=owns&&!state.paused;playBtn.dataset.state=playing?'playing':'paused';playBtn.setAttribute('aria-label',playing?'暂停':'播放');}
    if(stateEl)stateEl.textContent=!owns?'未开始':(state.paused?'已暂停':'播放中');
@@ -82,9 +87,13 @@ window.CWPViews.define(function(view,scope) {
    if(durationEl)durationEl.textContent=fmt(owns?state.duration:0);
    if(seekBar){seekBar.max=owns&&Number.isFinite(state.duration)?state.duration:100;seekBar.value=owns?state.time:0;}
    if(!owns&&bufferedEl)bufferedEl.style.width='0%';
-   if(rate&&owns)rate.value=String(audio.playbackRate);
+   const transportStatus=state.transport?state.transport.status():null;
+   // 倍速显示取持久倍速，不取被"跳过空白"临时加速过的 media.playbackRate。
+   if(rate&&owns&&transportStatus&&Number.isFinite(transportStatus.rate))rate.value=String(transportStatus.rate);
+   const playingLabel=view.querySelector('#player-playing-source');
+   if(playingLabel)playingLabel.textContent=!state.spec?'正在播放：无':(owns?'正在播放：本页来源':'正在播放：'+state.spec.title+'（其他来源，点播放切换）');
    const resume=view.querySelector('#playback-resume');if(resume){resume.hidden=!owns||!state.resume;resume.textContent='从 '+fmt(state.resume?.saved.item_offset_seconds)+' 继续';}
-   if(owns)highlightCurrentSeg();
+   if(owns){lastPosition=audio.currentTime;highlightCurrentSeg();paintBuffered();}
   }));
   on(view.querySelector('#playback-resume'),'click',()=>{const state=window.CWPListening.state();if(window.CWPListening.same(state.spec,spec))state.resume?.run();});
   on(seekBar,'input',()=>transport.seek(parseFloat(seekBar.value)));
@@ -92,6 +101,7 @@ window.CWPViews.define(function(view,scope) {
   function jumpTo(el) {
     const start = parseFloat(el.dataset.start);
     if (isFinite(start)) {
+      lastPosition = start;
       transport.seek(start);
       transport.play();
     }
@@ -231,6 +241,158 @@ window.CWPViews.define(function(view,scope) {
   function escapeHtml(s) { return window.CWPSafe.escapeHTML(s); }
 
 
+  // ---- Snip：一键保存真实区间（选区优先，其次当前播放位置）----
+  const snipFeedback = view.querySelector('#playback-feedback');
+  const pageSegments = segs.map(el => ({ id: el.dataset.id, start: parseFloat(el.dataset.start), end: parseFloat(el.dataset.end) }));
+  function snipNotice(text) { if (snipFeedback) snipFeedback.textContent = text; }
+  // 保存成功的听觉提示：只在用户手势之后可用，失败时静默（不影响保存结果）。
+  function snipBeep() {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx(), osc = ctx.createOscillator(), gain = ctx.createGain();
+      gain.gain.value = 0.05;
+      osc.frequency.value = 880;
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime + 0.08);
+      osc.onended = () => { try { ctx.close(); } catch (_) {} };
+    } catch (_) {}
+  }
+  // 转录稿里的连续多句选区：按文档顺序返回 segment id，去重。
+  function selectionSegmentIDs() {
+    const selection = window.getSelection && window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return [];
+    const range = selection.getRangeAt(0);
+    const ids = [];
+    segs.forEach(el => {
+      if (!range.intersectsNode(el)) return;
+      if (el.dataset.id && ids.indexOf(el.dataset.id) < 0) ids.push(el.dataset.id);
+    });
+    return ids;
+  }
+  async function saveExcerpt(ids) {
+    if (!spec.snapshot) { snipNotice('本页没有可确认的来源快照，无法保存片段。'); return false; }
+    if (!ids.length) { snipNotice('没有可保存的转录句子。'); return false; }
+    try {
+      const response = await scope.fetch('/api/learning-excerpts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': spec.csrf || '' },
+        body: JSON.stringify({ snapshot_id: spec.snapshot, segment_ids: ids }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const excerpt = await response.json();
+      snipNotice('已保存片段 ' + fmt(excerpt.start_seconds) + '–' + fmt(excerpt.end_seconds) + '，可在“片段”页回看。');
+      snipBeep();
+      window.dispatchEvent(new CustomEvent('cwp-snip-saved', { detail: { snapshot_id: spec.snapshot, start_seconds: Number(excerpt.start_seconds), end_seconds: Number(excerpt.end_seconds), segment_ids: ids } }));
+      return true;
+    } catch (error) {
+      snipNotice('保存片段失败：' + ((error && error.message) || '请稍后重试'));
+      return false;
+    }
+  }
+  // 来源页按钮使用本页选区或已知位置。底部按钮始终对应实际播放来源。
+  function pageSnip() {
+    const selected = selectionSegmentIDs();
+    if (selected.length) { saveExcerpt(selected); return; }
+    if (window.CWPListening.same(window.CWPListening.state().spec, spec)) {
+      window.CWPListening.snip();
+      return;
+    }
+    if (lastPosition === null) { snipNotice('请先播放本页来源，或选择要保存的转录句子。'); return; }
+    const ids = window.CWPSnip.window(pageSegments, lastPosition);
+    if (!ids.length) { snipNotice('这个位置没有转录文字，无法保存片段。'); return; }
+    saveExcerpt(ids);
+  }
+  if (window.CWPListening.registerSnipHandler) scope.cleanup(window.CWPListening.registerSnipHandler(() => {
+    if (window.CWPListening.state().spec && !selectionSegmentIDs().length) return false;
+    pageSnip();
+    return true;
+  }));
+  const snipBtn = view.querySelector('#player-snip');
+  if (snipBtn) on(snipBtn, 'click', pageSnip);
+  const snipSelectionBtn = view.querySelector('#player-snip-selection');
+  if (snipSelectionBtn) {
+    on(snipSelectionBtn, 'click', () => {
+      const ids = selectionSegmentIDs();
+      if (!ids.length) { snipNotice('请先在转录稿里选中一段或多段连续原文。'); return; }
+      saveExcerpt(ids);
+    });
+  }
+  const vbCheck = view.querySelector('#player-vocal-boost');
+  const ssCheck = view.querySelector('#player-skip-silence');
+  const fxState = window.CWPListening.audioFX ? window.CWPListening.audioFX() : { vocalBoost: false, skipSilence: false };
+  if (vbCheck) {
+    vbCheck.checked = !!fxState.vocalBoost;
+    on(vbCheck, 'change', () => window.CWPListening.setVocalBoost && window.CWPListening.setVocalBoost(vbCheck.checked));
+  }
+  if (ssCheck) {
+    ssCheck.checked = !!fxState.skipSilence;
+    on(ssCheck, 'change', () => window.CWPListening.setSkipSilence && window.CWPListening.setSkipSilence(ssCheck.checked));
+  }
+
+  // 在进度条上绘制真实位置刻度：节目原厂章节、AI 章节、已存 Snip、已存笔记。
+  // 位置全部来自服务端数据或 Citation 解析结果，脚本不估算。
+  const markersEl = view.querySelector('#player-markers');
+  const notesEl = view.querySelector('#player-card');
+  function addMarker(total, start, cls, label) {
+    if (!Number.isFinite(start) || start < 0 || start > total) return;
+    const dot = document.createElement('span');
+    dot.className = 'player-marker ' + cls;
+    dot.style.left = Math.min(99.5, (start / total) * 100).toFixed(2) + '%';
+    if (label) dot.title = label;
+    markersEl.appendChild(dot);
+  }
+  function paintMarkers(total) {
+    if (!markersEl) return;
+    markersEl.replaceChildren();
+    if (total <= 0) return;
+    chapters.forEach(ch => {
+      const start = parseFloat(ch.dataset.start);
+      const kind = ch.dataset.chapterKind === 'shownotes' ? 'shownotes-tick' : 'chapter-tick';
+      addMarker(total, start, kind, (kind === 'shownotes-tick' ? '节目章节 ' : 'AI 章节 ') + (ch.textContent || '').trim().slice(0, 40));
+    });
+    const parse = (raw) => { try { return JSON.parse(raw || 'null') || []; } catch (_) { return []; } };
+    parse(markersEl.dataset.snips).forEach(sn => addMarker(total, Number(sn.start_seconds), 'snip', '已保存片段'));
+    parse(notesEl && notesEl.dataset.notes).forEach(note => addMarker(total, Number(note.position), 'note', '笔记：' + (note.label || '')));
+  }
+  let markerDuration = 0;
+  scope.cleanup(window.CWPListening.subscribe(state => {
+    const duration = window.CWPListening.same(state.spec, spec) && Number.isFinite(state.duration) ? state.duration : 0;
+    if (duration === markerDuration) return;
+    markerDuration = duration;
+    paintMarkers(duration);
+  }));
+  // 保存 Snip 后立即补上刻度：不需要刷新页面，也不需要重新取整页数据。
+  scope.cleanup((() => {
+    const handler = (event) => {
+      if (!window.CWPListening.same(window.CWPListening.state().spec, spec) || event.detail?.snapshot_id !== spec.snapshot) return;
+      const start = Number(event.detail.start_seconds);
+      if (Number.isFinite(audio.duration) && audio.duration > 0 && Number.isFinite(start)) {
+        addMarker(audio.duration, start, 'snip', '刚保存的片段');
+      }
+    };
+    window.addEventListener('cwp-snip-saved', handler);
+    return () => window.removeEventListener('cwp-snip-saved', handler);
+  })());
+
+  // 提及物点击跳转
+  view.querySelectorAll('.mention[data-start]').forEach(el => {
+    el.style.cursor = 'pointer';
+    on(el, 'click', () => jumpTo(el));
+  });
+
+  // 双语转录视图切换（双语对照 / 仅原文 / 仅译文）
+  const transcriptBox = view.querySelector('#transcript');
+  const modeBtns = Array.from(view.querySelectorAll('[data-bilingual-mode]'));
+  modeBtns.forEach(btn => {
+    on(btn, 'click', () => {
+      if (transcriptBox) transcriptBox.dataset.mode = btn.dataset.bilingualMode;
+      modeBtns.forEach(b => b.classList.toggle('active', b === btn));
+    });
+  });
+
+  // 可写素材候选的证据勾选绑定在 owner-notes.js：来源页与文档页都要生效。
+
 // ---- StudyChat 学习对话（GeneratedDerivative，ADR-0018 R3）----
   const scForm = view.querySelector('#' + 'study-chat-form');
   const scThread = view.querySelector('#' + 'study-chat-thread');
@@ -350,5 +512,4 @@ window.CWPViews.define(function(view,scope) {
       questionInput.value='';saveDraft();feedback('正在提交持久任务…');await submitPending();
     });
   }
-
 });

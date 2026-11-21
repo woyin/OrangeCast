@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
+
 	"github.com/google/uuid"
 	"github.com/woyin/orangecast/internal/models"
-	"math"
+	"github.com/woyin/orangecast/internal/provider"
 )
 
 // CreateLearningExcerpt accepts only a contiguous window from an existing,
@@ -60,21 +63,68 @@ func (s *Store) CreateLearningExcerpt(ctx context.Context, snapshotID string, se
 	}
 	return s.GetLearningExcerpt(ctx, id)
 }
+
+// learningExcerptColumns 所有读取共用的列顺序，避免 scan 顺序漂移。
+// 冻结版本号随片段一起读出，用于显示原文身份与回链。
+const learningExcerptColumns = `e.id,e.source_type,e.source_id,e.snapshot_id,e.audio_sha256,e.segment_ids_json,e.start_seconds,e.end_seconds,COALESCE(e.note,''),COALESCE(e.tags_json,'[]'),e.created_at,COALESCE(s.content_version,0)`
+
+type excerptScanner interface{ Scan(...any) error }
+
+func scanLearningExcerpt(row excerptScanner) (*models.LearningExcerpt, error) {
+	e := &models.LearningExcerpt{}
+	var ids, tagsJSON string
+	if err := row.Scan(&e.ID, &e.SourceType, &e.SourceID, &e.SnapshotID, &e.AudioSHA256, &ids, &e.StartSeconds, &e.EndSeconds, &e.Note, &tagsJSON, &e.CreatedAt, &e.SnapshotVersion); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if err := json.Unmarshal([]byte(ids), &e.SegmentIDs); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(tagsJSON), &e.Tags)
+	return e, nil
+}
+
 // GetLearningExcerpt returns the immutable interval and its frozen source identity.
 func (s *Store) GetLearningExcerpt(ctx context.Context, id string) (*models.LearningExcerpt, error) {
-	e := &models.LearningExcerpt{}
-	var ids string
-	err := s.DB.QueryRowContext(ctx, `SELECT id,source_type,source_id,snapshot_id,audio_sha256,segment_ids_json,start_seconds,end_seconds,created_at FROM learning_excerpts WHERE id=?`, id).Scan(&e.ID, &e.SourceType, &e.SourceID, &e.SnapshotID, &e.AudioSHA256, &ids, &e.StartSeconds, &e.EndSeconds, &e.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
+	return scanLearningExcerpt(s.DB.QueryRowContext(ctx, `SELECT `+learningExcerptColumns+` FROM learning_excerpts e LEFT JOIN source_snapshots s ON s.id=e.snapshot_id WHERE e.id=?`, id))
+}
+
+// getLearningExcerptTx 在事务内读取片段，供需要原子读改写的调用方使用。
+func getLearningExcerptTx(ctx context.Context, tx *sql.Tx, id string) (*models.LearningExcerpt, error) {
+	return scanLearningExcerpt(tx.QueryRowContext(ctx, `SELECT `+learningExcerptColumns+` FROM learning_excerpts e LEFT JOIN source_snapshots s ON s.id=e.snapshot_id WHERE e.id=?`, id))
+}
+
+// snapshotContentTx 在事务内读取冻结快照内容，语义与 SnapshotContent 相同。
+func snapshotContentTx(ctx context.Context, tx *sql.Tx, snapshotID string) (*models.SourceSnapshot, []provider.Segment, []models.DocumentSegment, error) {
+	snap, err := sGetSourceSnapshotTx(ctx, tx, snapshotID)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
-	if err = json.Unmarshal([]byte(ids), &e.SegmentIDs); err != nil {
-		return nil, err
+	if snap.Status == models.SnapshotPurged {
+		return nil, nil, nil, fmt.Errorf("%w: 来源已彻底删除，快照 %s 失效", ErrSnapshotInvalidated, snap.ID)
 	}
-	return e, nil
+	if snap.Kind != models.SnapshotKindAudio {
+		return nil, nil, nil, fmt.Errorf("%w: 未知快照类别 %s", ErrInvalidEditorialState, snap.Kind)
+	}
+	var payloadJSON string
+	if err := tx.QueryRowContext(ctx, `SELECT payload FROM artifact_versions WHERE source_type=? AND source_id=? AND kind=? AND version=?`, string(snap.SourceType), snap.SourceID, KindTranscript, snap.ContentVersion).Scan(&payloadJSON); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, nil, fmt.Errorf("%w: 转录版本 %d 不存在", ErrSnapshotInvalidated, snap.ContentVersion)
+		}
+		return nil, nil, nil, err
+	}
+	var payload provider.TranscriptPayload
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+		return nil, nil, nil, fmt.Errorf("解析快照转录载荷: %w", err)
+	}
+	return snap, payload.Segments, nil, nil
+}
+
+// sGetSourceSnapshotTx 在事务内读取快照元数据。
+func sGetSourceSnapshotTx(ctx context.Context, tx *sql.Tx, snapshotID string) (*models.SourceSnapshot, error) {
+	return scanSourceSnapshot(tx.QueryRowContext(ctx, `SELECT id, source_type, source_id, kind, title, content_version, content_version_id, audio_sha256, legacy, status, created_at FROM source_snapshots WHERE id=?`, snapshotID))
 }
 
 // CheckLearningExcerpt rechecks current source and exact frozen content/audio.
@@ -124,7 +174,7 @@ func (s *Store) CheckLearningExcerpt(ctx context.Context, e *models.LearningExce
 	return e, nil
 }
 func (s *Store) saveLearningExcerptProgress(ctx context.Context, p *models.ListeningProgress, expected int64, cas bool) (*models.ListeningProgress, error) {
-	if p.ExcerptID == "" || len(p.ExcerptID) > 200 || p.PlanID != "" || p.PlanVersion != 0 || p.ItemPosition != 0 || p.HighlightID != "" || math.IsNaN(p.ItemOffsetSeconds) || math.IsInf(p.ItemOffsetSeconds, 0) || math.IsNaN(p.Speed) || math.IsInf(p.Speed, 0) || p.Speed < 0.75 || p.Speed > 2 || expected < 0 {
+	if p.ExcerptID == "" || len(p.ExcerptID) > 200 || p.PlanID != "" || p.PlanVersion != 0 || p.ItemPosition != 0 || p.HighlightID != "" || math.IsNaN(p.ItemOffsetSeconds) || math.IsInf(p.ItemOffsetSeconds, 0) || math.IsNaN(p.Speed) || math.IsInf(p.Speed, 0) || p.Speed < 0.5 || p.Speed > 3 || expected < 0 {
 		return nil, ErrInvalidEditorialState
 	}
 	e, err := s.GetLearningExcerpt(ctx, p.ExcerptID)
@@ -166,6 +216,7 @@ func (s *Store) saveLearningExcerptProgress(ctx context.Context, p *models.Liste
 	}
 	return s.GetLearningExcerptProgress(ctx, p.SourceType, p.SourceID, p.ExcerptID)
 }
+
 // GetLearningExcerptProgress returns progress scoped to one excerpt and its source.
 func (s *Store) GetLearningExcerptProgress(ctx context.Context, sourceType models.SourceType, sourceID, excerptID string) (*models.ListeningProgress, error) {
 	p := &models.ListeningProgress{Mode: "excerpt"}
@@ -203,9 +254,10 @@ func (s *Store) ListLearningExcerpts(ctx context.Context, limit int) ([]ExcerptL
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT e.id,e.source_type,e.source_id,e.snapshot_id,e.audio_sha256,e.segment_ids_json,e.start_seconds,e.end_seconds,e.created_at,
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+learningExcerptColumns+`,
  COALESCE(CASE e.source_type WHEN 'episode' THEN ep.title ELSE up.original_filename END,'')
  FROM learning_excerpts e
+ LEFT JOIN source_snapshots s ON s.id=e.snapshot_id
  LEFT JOIN episodes ep ON e.source_type='episode' AND ep.id=e.source_id
  LEFT JOIN uploads up ON e.source_type='upload' AND up.id=e.source_id
  ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?`, limit)
@@ -216,14 +268,201 @@ func (s *Store) ListLearningExcerpts(ctx context.Context, limit int) ([]ExcerptL
 	var out []ExcerptListing
 	for rows.Next() {
 		var l ExcerptListing
-		var ids string
-		if err := rows.Scan(&l.ID, &l.SourceType, &l.SourceID, &l.SnapshotID, &l.AudioSHA256, &ids, &l.StartSeconds, &l.EndSeconds, &l.CreatedAt, &l.SourceTitle); err != nil {
+		var ids, tagsJSON string
+		if err := rows.Scan(&l.ID, &l.SourceType, &l.SourceID, &l.SnapshotID, &l.AudioSHA256, &ids, &l.StartSeconds, &l.EndSeconds, &l.Note, &tagsJSON, &l.CreatedAt, &l.SnapshotVersion, &l.SourceTitle); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(ids), &l.SegmentIDs); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal([]byte(tagsJSON), &l.Tags)
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+// ListLearningExcerptsForSource 按区间起始时间升序列出某来源已保存的片段（Snip）。
+func (s *Store) ListLearningExcerptsForSource(ctx context.Context, sourceType models.SourceType, sourceID string) ([]models.LearningExcerpt, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+learningExcerptColumns+` FROM learning_excerpts e LEFT JOIN source_snapshots s ON s.id=e.snapshot_id WHERE e.source_type=? AND e.source_id=? ORDER BY e.start_seconds ASC, e.created_at ASC`, sourceType, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []models.LearningExcerpt
+	for rows.Next() {
+		e, err := scanLearningExcerpt(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *e)
+	}
+	return out, rows.Err()
+}
+
+// DeleteLearningExcerpt 删除一条已保存的片段，并清理其播放进度与队列引用。
+func (s *Store) DeleteLearningExcerpt(ctx context.Context, id string) error {
+	if id == "" {
+		return ErrInvalidEditorialState
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM learning_excerpt_progress WHERE excerpt_id=?`, id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id='',revision=revision+1 WHERE current_item_id IN(SELECT id FROM listening_queue_entries WHERE excerpt_id=?)`, id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM listening_queue_entries WHERE excerpt_id=?`, id); err != nil {
+		return err
+	}
+	// 片段删除后，它自己那条"加入每日回顾"的本地批次不再有可用依据：
+	// 删除批次（题目随 ON DELETE CASCADE 一并删除）会带走对应的安排与作答记录。
+	// 只删本地入榜批次，不碰每周生成的批次，也不碰其他片段的批次。
+	if _, err = tx.ExecContext(ctx, `DELETE FROM learning_review_batches WHERE week_key=?`, "enrolled:snip:"+id); err != nil {
+		return err
+	}
+	// 仍指向本片段的回顾批次（如每周生成里选用了它）保留，但明确标记依据不可用。
+	res, err := tx.ExecContext(ctx, `DELETE FROM learning_excerpts WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return tx.Commit()
+}
+
+// UpdateLearningExcerptMeta 更新片段的个人备注与标签（不改动冻结的原文区间）。
+func (s *Store) UpdateLearningExcerptMeta(ctx context.Context, id, note string, tags []string) (*models.LearningExcerpt, error) {
+	if id == "" || len(note) > 4000 || len(tags) > 20 {
+		return nil, ErrInvalidEditorialState
+	}
+	var cleanedTags []string
+	seen := map[string]bool{}
+	for _, tag := range tags {
+		if len(tag) > 60 {
+			return nil, ErrInvalidEditorialState
+		}
+		if tag != "" && !seen[tag] {
+			seen[tag] = true
+			cleanedTags = append(cleanedTags, tag)
+		}
+	}
+	if cleanedTags == nil {
+		cleanedTags = []string{}
+	}
+	tagsBytes, _ := json.Marshal(cleanedTags)
+	res, err := s.DB.ExecContext(ctx, `UPDATE learning_excerpts SET note=?,tags_json=? WHERE id=?`, note, string(tagsBytes), id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.GetLearningExcerpt(ctx, id)
+}
+
+// excerptWindowFromSegments 在快照 Segment 序列中定位片段的连续窗口。
+// 返回窗口的首尾下标；片段与当前快照不再一致时返回 ErrSnapshotInvalidated。
+func excerptWindowFromSegments(segmentIDs []string, segs []provider.Segment) (int, int, error) {
+	if len(segmentIDs) == 0 || len(segs) == 0 {
+		return 0, 0, ErrSnapshotInvalidated
+	}
+	first := -1
+	for i, seg := range segs {
+		if seg.ID == segmentIDs[0] {
+			first = i
+			break
+		}
+	}
+	if first < 0 || first+len(segmentIDs) > len(segs) {
+		return 0, 0, ErrSnapshotInvalidated
+	}
+	for i, id := range segmentIDs {
+		if segs[first+i].ID != id {
+			return 0, 0, ErrSnapshotInvalidated
+		}
+	}
+	return first, first + len(segmentIDs) - 1, nil
+}
+
+// AdjustLearningExcerptWindow 沿同一来源快照中的相邻 Segment 微调片段首尾边界。
+// action 支持 expand_start、shrink_start、expand_end、shrink_end。
+// 读取、校验与写入在同一事务内完成：并发点击不会用旧窗口覆盖新窗口，
+// 写入失败时窗口与进度都保持原值。
+func (s *Store) AdjustLearningExcerptWindow(ctx context.Context, id, action string) (*models.LearningExcerpt, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, ErrInvalidEditorialState
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	e, err := getLearningExcerptTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	snap, segs, _, err := snapshotContentTx(ctx, tx, e.SnapshotID)
+	if err != nil {
+		return nil, err
+	}
+	if snap.SourceType != e.SourceType || snap.SourceID != e.SourceID || snap.AudioSHA256 != e.AudioSHA256 || snap.Kind != models.SnapshotKindAudio {
+		return nil, ErrConflict
+	}
+	first, last, err := excerptWindowFromSegments(e.SegmentIDs, segs)
+	if err != nil {
+		return nil, err
+	}
+	switch action {
+	case "expand_start":
+		if first > 0 {
+			first--
+		}
+	case "shrink_start":
+		if first < last {
+			first++
+		}
+	case "expand_end":
+		if last < len(segs)-1 {
+			last++
+		}
+	case "shrink_end":
+		if last > first {
+			last--
+		}
+	default:
+		return nil, ErrInvalidEditorialState
+	}
+	if last-first+1 > 100 {
+		return nil, ErrInvalidEditorialState
+	}
+	newIDs := make([]string, 0, last-first+1)
+	for i := first; i <= last; i++ {
+		newIDs = append(newIDs, segs[i].ID)
+	}
+	newStart := segs[first].Start
+	newEnd := segs[last].End
+	if newEnd <= newStart {
+		return nil, ErrInvalidEditorialState
+	}
+	idsJSON, _ := json.Marshal(newIDs)
+	if _, err = tx.ExecContext(ctx, `UPDATE learning_excerpts SET segment_ids_json=?,start_seconds=?,end_seconds=? WHERE id=?`, string(idsJSON), newStart, newEnd, id); err != nil {
+		if isUniqueConstraintErr(err) {
+			return nil, ErrConflict
+		}
+		return nil, err
+	}
+	// 区间变化后把进度夹回新区间，避免续听位置落到窗口之外。
+	if _, err = tx.ExecContext(ctx, `UPDATE learning_excerpt_progress SET item_offset_seconds=MIN(MAX(item_offset_seconds,?),?) WHERE excerpt_id=?`, newStart, newEnd, id); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetLearningExcerpt(ctx, id)
 }

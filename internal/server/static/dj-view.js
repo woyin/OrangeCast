@@ -24,7 +24,8 @@ window.CWPViews.define(function(view,scope){
   for(const id of ['dj-pause','dj-prev','dj-next','dj-stop'])el(id).disabled=!owns||status==='idle';
   el('dj-autoplay').disabled=owns&&['playing','loading','buffering'].includes(status);
   el('dj-pin').disabled=!currentItem?.segmentIds?.length;el('dj-note').disabled=!currentItem?.segmentIds?.length;
-  if(owns)el('dj-rate').value=String(state.audio.playbackRate);
+  // 倍速显示取持久倍速，不取被“跳过空白”临时加速过的 media.playbackRate。
+  if(owns){const rate=state.transport?.status()?.rate;el('dj-rate').value=String(Number.isFinite(rate)?rate:state.audio.playbackRate);}
   const resume=el('dj-resume');if(resume)resume.hidden=!owns||!state.resume;
   view.querySelectorAll('.dj-item').forEach(node=>{node.style.outline=currentItem&&node.dataset.idx===currentItem.idx?'2px solid var(--accent,#333)':'';});
   el('dj-progress').textContent=currentItem?'进度：'+(state.player.position().index+1)+' / '+spec.items.length+' 段 · '+(currentItem.type==='narration'?'AI 解说':'原音区间'):'';

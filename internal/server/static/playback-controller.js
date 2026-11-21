@@ -1,7 +1,7 @@
 // Shared transport/persistence; adapters retain their own original/DJ state.
 (function (root) {
   'use strict';
-  var rates = [0.75, 1, 1.25, 1.5, 1.75, 2];
+  var rates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3];
   function create(options) {
     var a = options.adapter, revision = 0, loaded = false, dirty = false;
     var busy = false, conflict = false, stopped = false, deadline = options.sleepDeadline || 0, saved = null, sleepExpired=false;
@@ -79,7 +79,10 @@
     if (root.navigator && 'mediaSession' in root.navigator) {
       if(root.MediaMetadata){try{root.navigator.mediaSession.metadata=new root.MediaMetadata({title:options.title||'OrangeCast',artist:options.mode==='dj'?'DJ 精听':options.mode==='excerpt'?'区间补听':'原音收听',album:'OrangeCast'});}catch(_){}}
       var handlers = { play:play, pause:pause, seekbackward:function (d) { skip(-(d.seekOffset || 15)); }, seekforward:function (d) { skip(d.seekOffset || 15); }, seekto:function (d) { seek(d.seekTime); } };
-      if (a.next) handlers.nexttrack = a.next; if (a.prev) handlers.previoustrack = a.prev;
+      // 系统“下一曲”键：默认交给适配器；适配器提供 nextTrack 时在事件发生时才决定
+      // （例如用户开启了“锁屏耳机键存 Snip”，键位映射可以随时改变）。
+      if (a.next || options.nextTrack) handlers.nexttrack = function () { return options.nextTrack ? options.nextTrack() : a.next(); };
+      if (a.prev) handlers.previoustrack = a.prev;
       mediaActions = Object.keys(handlers);
       mediaActions.forEach(function (name) { try { root.navigator.mediaSession.setActionHandler(name, handlers[name]); } catch (_) {} });
     }
@@ -93,7 +96,8 @@
     load();
     return {play:play,pause:pause,toggle:toggle,seek:seek,skip:skip,setRate:setRate,setSleep:setSleep,save:save,changed:changed,tick:tick,
       destroy:function () { stopped=true;if(abort)abort.abort();root.clearInterval(timer);mediaActions.forEach(function(name){try{root.navigator.mediaSession.setActionHandler(name,null);}catch(_){}});try{root.navigator.mediaSession.metadata=null;root.navigator.mediaSession.playbackState='none';}catch(_){}root.removeEventListener('pagehide',save);root.removeEventListener('online',online); if(root.document){root.document.removeEventListener('keydown',key);root.document.removeEventListener('visibilitychange',hidden);} },
-      status:function () { return {revision:revision,loaded:loaded,dirty:dirty,conflict:conflict,deadline:deadline,sleepExpired:sleepExpired}; }};
+      // rate 是持久倍速（不是被“跳过空白”临时加速过的 media.playbackRate），界面按它显示。
+      status:function () { return {revision:revision,loaded:loaded,dirty:dirty,conflict:conflict,deadline:deadline,sleepExpired:sleepExpired,rate:a.getRate()}; }};
   }
   // Only a whole original recording's natural end can offer reflection.
   // Queue/DJ transitions, loops, excerpts, failures and expired sleep are excluded.

@@ -167,6 +167,27 @@ const (
 	IngestionFiltered IngestionPolicy = "filtered"
 )
 
+// ShownotesChapter 表示从 RSS 章节 JSON 或节目简介时间轴提取的原厂章节锚点。
+// Source 区分来源（podcast_chapters_json / shownotes），Version 保留章节 JSON 声明的版本。
+// StartSeconds 与 EndSeconds 都来自节目方数据或下一章起点，不是 AI 估算。
+type ShownotesChapter struct {
+	Title        string   `json:"title"`
+	StartSeconds float64  `json:"start_seconds"`
+	EndSeconds   *float64 `json:"end_seconds,omitempty"`
+	Source       string   `json:"source,omitempty"`
+	Version      string   `json:"version,omitempty"`
+}
+
+// SpeakerMapping 记录经 Owner 确认的说话人实名映射（CONTEXT.md：AI 不得猜测姓名）。
+type SpeakerMapping struct {
+	SourceType        SourceType `json:"source_type"`
+	SourceID          string     `json:"source_id"`
+	TranscriptVersion int        `json:"transcript_version"`
+	SpeakerLabel      string     `json:"speaker_label"`
+	ConfirmedName     string     `json:"confirmed_name"`
+	UpdatedAt         string     `json:"updated_at"`
+}
+
 // Episode 来自 RSS feed 的单集。可被选入队转为 Source；AudioURL 是外部链接，
 // 真正持久化的是其 EvidenceAudio。ProcessingStatus 反映处理管线的阶段。
 type Episode struct {
@@ -178,6 +199,8 @@ type Episode struct {
 	AudioURL         string
 	DurationSeconds  *int
 	PublishedAt      *string
+	Chapters         []ShownotesChapter
+	ChaptersURL      string // Podcasting 2.0 <podcast:chapters> 声明的章节 JSON 地址；空表示节目未声明
 	ProcessingStatus EpisodeProcessingStatus
 	CreatedAt        string
 }
@@ -190,8 +213,21 @@ type Upload struct {
 	ContentType      string
 	SizeBytes        int64
 	DurationSeconds  *int
+	Description      string
+	Author           string
+	ThumbnailURL     string
+	SourceURL        string
 	ProcessingStatus EpisodeProcessingStatus
 	CreatedAt        string
+}
+
+// UploadImportMeta 是链接导入时随音频一起保留的原始来源元数据。
+// 作者、节目说明、封面与原始链接都来自外部来源本身，不是 AI 生成。
+type UploadImportMeta struct {
+	Description  string
+	Author       string
+	ThumbnailURL string
+	SourceURL    string
 }
 
 // Transcript 原始转录文本与其分段 JSON 的快照（已被 ArtifactVersion 替代为持久形态，

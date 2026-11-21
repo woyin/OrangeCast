@@ -123,7 +123,7 @@ func (s *Store) ApplyOfflineOperation(ctx context.Context, session, namespace st
 		progress.SourceType = op.SourceType
 		progress.SourceID = op.SourceID
 		progress.Mode = "original"
-		if progress.PlanID != "" || progress.PlanVersion != 0 || progress.ItemPosition != 0 || progress.HighlightID != "" || progress.AudioSHA256 == "" || progress.ItemOffsetSeconds < 0 || math.IsNaN(progress.ItemOffsetSeconds) || math.IsInf(progress.ItemOffsetSeconds, 0) || math.IsNaN(progress.Speed) || math.IsInf(progress.Speed, 0) || progress.Speed < 0.75 || progress.Speed > 2 {
+		if progress.PlanID != "" || progress.PlanVersion != 0 || progress.ItemPosition != 0 || progress.HighlightID != "" || progress.AudioSHA256 == "" || progress.ItemOffsetSeconds < 0 || math.IsNaN(progress.ItemOffsetSeconds) || math.IsInf(progress.ItemOffsetSeconds, 0) || math.IsNaN(progress.Speed) || math.IsInf(progress.Speed, 0) || progress.Speed < 0.5 || progress.Speed > 3 {
 			return nil, ErrInvalidEditorialState
 		}
 		if err = s.checkProgressAudio(ctx, &progress); err != nil {
@@ -131,7 +131,7 @@ func (s *Store) ApplyOfflineOperation(ctx context.Context, session, namespace st
 		}
 		progress.ID = uuid.NewString()
 	case "excerpt_progress":
-		if json.Unmarshal(op.Payload, &progress) != nil || progress.Mode != "excerpt" || progress.ExcerptID == "" || progress.PlanID != "" || progress.PlanVersion != 0 || progress.ItemPosition != 0 || progress.HighlightID != "" || progress.AudioSHA256 == "" || math.IsNaN(progress.ItemOffsetSeconds) || math.IsInf(progress.ItemOffsetSeconds, 0) || math.IsNaN(progress.Speed) || math.IsInf(progress.Speed, 0) || progress.Speed < 0.75 || progress.Speed > 2 {
+		if json.Unmarshal(op.Payload, &progress) != nil || progress.Mode != "excerpt" || progress.ExcerptID == "" || progress.PlanID != "" || progress.PlanVersion != 0 || progress.ItemPosition != 0 || progress.HighlightID != "" || progress.AudioSHA256 == "" || math.IsNaN(progress.ItemOffsetSeconds) || math.IsInf(progress.ItemOffsetSeconds, 0) || math.IsNaN(progress.Speed) || math.IsInf(progress.Speed, 0) || progress.Speed < 0.5 || progress.Speed > 3 {
 			return nil, ErrInvalidEditorialState
 		}
 		excerpt, err = s.GetLearningExcerpt(ctx, progress.ExcerptID)

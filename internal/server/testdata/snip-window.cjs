@@ -19,6 +19,9 @@ const short = Array.from({ length: 40 }, (_, i) => seg(i, i, i + 1));
 const out = snip(short, 20.5);
 assert.equal(out.length, 9);
 assert.equal(out[0], 's16');
+// 相邻句必须完全落在时间窗内。
+assert.deepEqual(snip([seg(0, 0, 7), seg(1, 20, 45), seg(2, 60, 90)], 22), ['s0', 's1']);
+assert.deepEqual(snip([seg(0, 0, 20), seg(1, 25, 28)], 26), ['s1']);
 // 空输入与非法输入。
 assert.deepEqual(snip([], 5), []);
 assert.deepEqual(snip(null, 5), []);
