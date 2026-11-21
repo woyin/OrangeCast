@@ -35,6 +35,37 @@ type Input struct {
 	// OwnerNoteBlocks 可选：Owner 笔记（K04）。来源笔记走 Citation 跳转（?t=），
 	// 个人理解走 Reference 跳转（?ref=）并明确标注为个人文本——不伪装为来源主张。
 	OwnerNoteBlocks []OwnerNoteBlock
+	// ExcerptBlocks 可选：收听时保存的逐字原文片段（Snip / learning_excerpts）。
+	ExcerptBlocks []ExcerptBlock
+	// PracticeBlocks 可选：本来源下的自我检验练习问题（问题挂 Citation，提示标为非原文）。
+	PracticeBlocks []PracticeBlock
+	// CardVersion / TranscriptVersion 是本次导出所依据的真实版本号，写入 frontmatter，
+	// 让导出的 Markdown 能回跳并核对它是从哪一版卡片与转录生成的（0 表示未知，不写）。
+	CardVersion       int
+	TranscriptVersion int
+}
+
+// ExcerptBlock 表示一条随听保存的逐字片段（Snip）。
+// VerbatimText 必须来自该片段自己的冻结快照，不得用复用 Segment ID 的当前转录代替。
+type ExcerptBlock struct {
+	StartSeconds float64
+	EndSeconds   float64
+	VerbatimText string
+	Note         string
+	SegmentIDs   []string
+	// Evidence 是证据身份说明（例如“转录快照 v1（历史；当前 v2）”）。
+	// EvidenceURL 指向冻结快照的证据页，保证历史版本可回跳；都为空时不渲染证据行。
+	Evidence    string
+	EvidenceURL string
+	// SnapshotID 是这条片段冻结时所依据的快照标识（供外部同步构造证据链接）。
+	SnapshotID string
+}
+
+// PracticeBlock 表示一条自我检验练习问题。
+type PracticeBlock struct {
+	Prompt     string
+	AnswerHint string
+	Citations  []string
 }
 
 // OwnerNoteBlock 一条 Owner 笔记的导出块。
@@ -64,7 +95,10 @@ func Render(in Input) (string, error) {
 	writeKeyPoints(&b, in)
 	writeChapters(&b, in)
 	writeQuotes(&b, in)
+	writeMentions(&b, in)
 	writeTags(&b, tags)
+	writeExcerptBlocks(&b, in)
+	writePracticeBlocks(&b, in)
 	writeGeneratedBlocks(&b, in)
 	writeOwnerNoteBlocks(&b, in)
 
@@ -78,6 +112,12 @@ func writeFrontmatter(b *strings.Builder, in Input, title string) []string {
 	fmt.Fprintf(b, "source_id: %s\n", frontmatterValue(in.SourceID))
 	if in.GeneratedAt != "" {
 		fmt.Fprintf(b, "generated_at: %s\n", frontmatterValue(in.GeneratedAt))
+	}
+	if in.CardVersion > 0 {
+		fmt.Fprintf(b, "card_version: %d\n", in.CardVersion)
+	}
+	if in.TranscriptVersion > 0 {
+		fmt.Fprintf(b, "transcript_version: %d\n", in.TranscriptVersion)
 	}
 	tags := append([]string(nil), in.Card.Tags...)
 	sort.Strings(tags)
@@ -98,13 +138,14 @@ func writeSummary(b *strings.Builder, in Input) {
 	}
 	b.WriteString("## 摘要\n\n")
 	fmt.Fprintf(b, "%s %s\n\n", in.Card.Summary.Text, citationLinks(in.SourceType, in.SourceID, in.BaseURL, in.Card.Summary.Citations, in.Segments))
+	b.WriteString("> AI 归纳·非原文；引用可回原文核验。\n\n")
 }
 
 func writeKeyPoints(b *strings.Builder, in Input) {
 	if len(in.Card.KeyPoints) == 0 {
 		return
 	}
-	b.WriteString("## 关键要点\n\n")
+	b.WriteString("## 关键要点（AI 归纳·非原文）\n\n")
 	for _, keyPoint := range in.Card.KeyPoints {
 		line := "- **" + keyPoint.Content + "**"
 		if keyPoint.Description != "" {
@@ -152,6 +193,27 @@ func writeQuotes(b *strings.Builder, in Input) {
 	}
 }
 
+func writeMentions(b *strings.Builder, in Input) {
+	if len(in.Card.Mentions) == 0 {
+		return
+	}
+	b.WriteString("## 提及物与概念\n\n")
+	for _, m := range in.Card.Mentions {
+		line := "- **" + m.Name + "**"
+		if m.Kind != "" {
+			line += "（" + m.Kind + "）"
+		}
+		if m.Note != "" {
+			line += "：" + m.Note
+		}
+		if links := citationLinks(in.SourceType, in.SourceID, in.BaseURL, m.Citations, in.Segments); links != "" {
+			line += " " + links
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("\n")
+}
+
 func writeTags(b *strings.Builder, tags []string) {
 	if len(tags) == 0 {
 		return
@@ -159,6 +221,51 @@ func writeTags(b *strings.Builder, tags []string) {
 	b.WriteString("## 标签\n\n")
 	for _, tag := range tags {
 		fmt.Fprintf(b, "`%s` ", tag)
+	}
+	b.WriteString("\n")
+}
+
+func writeExcerptBlocks(b *strings.Builder, in Input) {
+	if len(in.ExcerptBlocks) == 0 {
+		return
+	}
+	b.WriteString("\n## 随听片段（Snip）\n\n")
+	for _, ex := range in.ExcerptBlocks {
+		fmt.Fprintf(b, "> [!quote] 原文片段（%s – %s）\n", fmtTime(ex.StartSeconds), fmtTime(ex.EndSeconds))
+		if strings.TrimSpace(ex.VerbatimText) != "" {
+			b.WriteString("> " + strings.ReplaceAll(strings.TrimSpace(ex.VerbatimText), "\n", "\n> ") + "\n")
+		}
+		if strings.TrimSpace(ex.Note) != "" {
+			b.WriteString("> 个人备注（非原文）：" + strings.ReplaceAll(strings.TrimSpace(ex.Note), "\n", " ") + "\n")
+		}
+		if ex.Evidence != "" {
+			evidenceLine := "> 证据：" + ex.Evidence
+			if ex.EvidenceURL != "" {
+				evidenceLine += " · [回原文版本](" + ex.EvidenceURL + ")"
+			}
+			b.WriteString(evidenceLine + "\n")
+		}
+		if links := citationLinks(in.SourceType, in.SourceID, in.BaseURL, ex.SegmentIDs, in.Segments); links != "" {
+			b.WriteString("> " + links + "\n")
+		}
+		b.WriteString("\n")
+	}
+}
+
+func writePracticeBlocks(b *strings.Builder, in Input) {
+	if len(in.PracticeBlocks) == 0 {
+		return
+	}
+	b.WriteString("\n## 练习问题（自我检验）\n\n")
+	for i, q := range in.PracticeBlocks {
+		line := fmt.Sprintf("%d. **%s**", i+1, strings.TrimSpace(q.Prompt))
+		if links := citationLinks(in.SourceType, in.SourceID, in.BaseURL, q.Citations, in.Segments); links != "" {
+			line += " " + links
+		}
+		b.WriteString(line + "\n")
+		if strings.TrimSpace(q.AnswerHint) != "" {
+			b.WriteString("   - *AI 提示（非原文）*：" + strings.TrimSpace(q.AnswerHint) + "\n")
+		}
 	}
 	b.WriteString("\n")
 }
@@ -186,6 +293,8 @@ func writeOwnerNoteBlocks(b *strings.Builder, in Input) {
 		}
 		if n.AnchorURL != "" {
 			fmt.Fprintf(b, "> 记录位置：[冻结依据 v%d](%s)\n", n.AnchorVersion, n.AnchorURL)
+		} else if n.AnchorVersion > 0 {
+			fmt.Fprintf(b, "> 记录依据：来源版本 v%d\n", n.AnchorVersion)
 		}
 		b.WriteString("\n")
 	}

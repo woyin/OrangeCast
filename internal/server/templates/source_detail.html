@@ -30,25 +30,54 @@
 
 {{with .PlaybackUnavailable}}<p class="error" data-listening-unavailable="1" data-source-type="{{$.SourceType}}" data-source-id="{{$.SourceID}}">无法收听：{{.}}</p>{{end}}
 <div class="source-head">
+  {{if .PodcastImageURL}}<img class="source-cover" src="{{.PodcastImageURL}}" alt="{{.PodcastTitle}} 封面" loading="lazy" referrerpolicy="no-referrer">{{end}}
   <h1>{{.Title}}</h1>
+  {{if or .PodcastTitle .PublishedAt .OriginalSourceURL}}
+  <p class="meta">
+    {{if .PodcastTitle}}<a href="/podcasts/{{.PodcastID}}">{{.PodcastTitle}}</a>{{end}}
+    {{if .PublishedAt}}{{if .PodcastTitle}} · {{end}}<span data-utc="{{.PublishedAt}}">{{.PublishedAt}}</span>{{end}}
+    {{if .OriginalSourceURL}} · <a href="{{.OriginalSourceURL}}" target="_blank" rel="noopener noreferrer">查看原始来源页面 ↗</a>{{end}}
+  </p>
+  {{end}}
   <p class="summary">{{.Summary}}</p>
+  {{if .Shownotes}}
+  <details class="panel shownotes-panel">
+    <summary>节目原始简介（Shownotes · PrimarySource 元数据）</summary>
+    <div class="shownotes-body">{{.Shownotes}}</div>
+    {{with .ShownotesLinks}}
+    <div class="shownotes-links">
+      <p class="meta">简介中的原始链接（原作者提供，未经改写）：</p>
+      <ul>
+        {{range .}}<li><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Text}}</a></li>{{end}}
+      </ul>
+    </div>
+    {{end}}
+  </details>
+  {{end}}
 {{if .AudioURL}}
 <!-- 播放器（自定义控件）：进度、倍速、音量、睡眠、跟随转录与续听。原生 audio 仅作解码与兜底。 -->
-<div class="player-bar player-card">
+<div class="player-bar player-card" id="player-card" data-notes="{{json .SourceNoteMarkers}}">
   <audio id="source-audio" data-source-type="{{.SourceType}}" data-source-id="{{.SourceID}}" data-audio-sha="{{.AudioSHA256}}" data-csrf="{{.CSRF}}" data-snapshot="{{.NoteSnapshotID}}" data-version="{{.NoteSnapshotVersion}}" src="{{.AudioURL}}" preload="metadata" controls></audio>
 
   <div class="player-head">
     <div class="player-heading">
       <strong>{{.Title}}</strong>
       <span class="player-state" id="player-state" aria-live="polite">未开始</span>
+      <span class="player-source" id="player-playing-source" aria-live="polite">正在播放：无</span>
     </div>
-    <button type="button" class="player-chip" data-queue-add="original">加入稍后听</button>
+    <div>
+      <button type="button" class="player-chip" id="player-snip" title="保存当前句子前后片段（快捷键 S）">✂ Snip</button>
+      <button type="button" class="player-chip" id="player-snip-selection" title="把选中的多句转录保存为一个片段">✂ 存所选句子</button>
+      <button type="button" class="player-chip" data-queue-add="original">加入稍后听</button>
+    </div>
   </div>
 
   <div class="player-timeline">
     <span id="current-time" class="time">0:00</span>
     <div class="player-track">
       <div class="player-buffer" id="player-buffered" aria-hidden="true"></div>
+      <div class="player-markers" id="player-markers" aria-hidden="true"
+           data-snips="{{json .SourceSnips}}"></div>
       <input aria-label="播放位置" id="seek-bar" type="range" min="0" max="100" value="0" step="0.1">
     </div>
     <span id="duration" class="time">0:00</span>
@@ -72,7 +101,7 @@
 
     <div class="player-options">
       <label class="player-field">倍速
-        <select id="playback-rate"><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>1.75</option><option>2</option></select>
+        <select id="playback-rate"><option>0.5</option><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>1.75</option><option>2</option><option>2.25</option><option>2.5</option><option>3</option></select>
       </label>
       <label class="player-field">睡眠
         <select id="playback-sleep"><option value="0">关闭</option><option value="15">15分钟</option><option value="30">30分钟</option><option value="60">60分钟</option></select>
@@ -81,6 +110,8 @@
         <input id="player-volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="音量">
       </label>
       <label class="player-check"><input id="playback-follow" type="checkbox" checked>跟随播放</label>
+      <label class="player-check" title="压低底噪并均衡对谈人声"><input id="player-vocal-boost" type="checkbox">人声增强</label>
+      <label class="player-check" title="静音停顿区间自动加速跳过"><input id="player-skip-silence" type="checkbox">跳过空白</label>
       <button id="playback-resume" class="player-chip" type="button" hidden>继续听</button>
       <span id="playback-feedback" class="player-hint" aria-live="polite"></span>
     </div>
@@ -132,8 +163,27 @@
       <div class="action-menu">
         <a href="/sources/{{.SourceType}}/{{.SourceID}}/download">下载 Markdown（仅证据）</a>
         <a href="/sources/{{.SourceType}}/{{.SourceID}}/download?with_generated=1" title="在证据之外，额外纳入 AI 复述讲解与学习对话（明确标注为非原文）">下载 Markdown（含 AI 讲解）</a>
-        {{if .ReadwiseEnabled}}<form method="post" action="/sources/{{.SourceType}}/{{.SourceID}}/export/readwise"><input type="hidden" name="_csrf" value="{{.CSRF}}"><button type="submit" class="link-button">推送高光到 Readwise</button></form>{{end}}
-        {{if .ObsidianEnabled}}<form method="post" action="/sources/{{.SourceType}}/{{.SourceID}}/export/obsidian"><input type="hidden" name="_csrf" value="{{.CSRF}}"><button type="submit" class="link-button">写入 Obsidian vault</button></form>{{end}}
+        {{if .ReadwiseEnabled}}
+        <form method="post" action="/sources/{{.SourceType}}/{{.SourceID}}/export/readwise" data-confirm="将金句、AI 要点、可用片段和个人笔记发送到 Readwise？">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <a href="/sources/{{.SourceType}}/{{.SourceID}}/export/preview?target=readwise" target="_blank" rel="noopener">预览 Readwise 高光与笔记 ↗</a>
+          <button type="submit" class="link-button">推送高光到 Readwise</button>
+        </form>
+        {{end}}
+        {{if .ObsidianEnabled}}
+        <form method="post" action="/sources/{{.SourceType}}/{{.SourceID}}/export/obsidian">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <a href="/sources/{{.SourceType}}/{{.SourceID}}/export/preview?target=obsidian" target="_blank" rel="noopener">预览 Obsidian Markdown ↗</a>
+          <button type="submit" class="link-button">写入 Obsidian vault</button>
+        </form>
+        {{end}}
+        {{if .NotionEnabled}}
+        <form method="post" action="/sources/{{.SourceType}}/{{.SourceID}}/export/notion" data-confirm="将摘要、片段、笔记和练习等素材发送到 Notion 并新建页面？">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <a href="/sources/{{.SourceType}}/{{.SourceID}}/export/preview?target=notion" target="_blank" rel="noopener">预览 Notion 页面 ↗</a>
+          <button type="submit" class="link-button">在 Notion 新建页面</button>
+        </form>
+        {{end}}
         <a href="/sources/{{.SourceType}}/{{.SourceID}}/versions">版本历史</a>
         <a href="/sources/{{.SourceType}}/{{.SourceID}}/translation?lang=zh">对齐译文</a>
         <a href="/sources/{{.SourceType}}/{{.SourceID}}/mindmap">结构导图</a>
@@ -150,13 +200,61 @@
 
 {{template "notePanel" .}}
 <div class="source-grid">
-  <!-- 左：转录稿（B 层联动：点句跳转 + 播放高亮当前句） -->
-  <details class="transcript-panel"><summary>展开转录稿（点击句子可定位）</summary>
-    <h2>转录稿</h2>
-    <div id="transcript" class="transcript">
+  {{if and .CurrentTranscriptVersion (not .DetectedSpeakers)}}
+  <details class="panel speaker-panel"><summary>说话人标签（当前转录版本未提供）</summary>
+    <p class="meta">本集转录没有任何说话人标签。说话人分离依赖可配置的转录服务能力（需在转录服务端开启分离并在分段里返回 speaker 字段）；OrangeCast 不会根据声音、内容或上下文推断说话人姓名，因此这里没有可确认的说话人。</p>
+  </details>
+  {{end}}
+  {{if .DetectedSpeakers}}
+  <details class="panel speaker-panel"><summary>说话人身份确认（共 {{len .DetectedSpeakers}} 位发言者 · 仅经确认才用于实名归因）</summary>
+    <p class="meta">AI 不会猜测嘉宾真名。在此填入确认姓名后，转录稿与导出文件将同步显示实名；留空保存可撤销映射。</p>
+    <div class="speaker-list">
+    {{range $spk := .DetectedSpeakers}}
+      <form method="post" action="/api/speaker-mapping" class="inline-form speaker-map-form">
+        <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="source_type" value="{{$.SourceType}}">
+        <input type="hidden" name="source_id" value="{{$.SourceID}}">
+        <input type="hidden" name="transcript_version" value="{{$.CurrentTranscriptVersion}}">
+        <input type="hidden" name="speaker_label" value="{{$spk}}">
+        <label><code>{{$spk}}</code> → <input name="confirmed_name" value="{{if $.SpeakerMappings}}{{index $.SpeakerMappings $spk}}{{end}}" placeholder="输入确认姓名（如：主播 / 嘉宾姓名）"></label>
+        <button type="submit" class="btn btn-secondary">确认</button>
+      </form>
+    {{end}}
+    </div>
+  </details>
+  {{end}}
+
+  <!-- 左：转录稿（B 层联动：点句跳转 + 播放高亮当前句 + 页内双语对照切换） -->
+  <details class="transcript-panel" open><summary>展开转录稿（点击句子可定位{{if .Translations}} · 已就绪双语译文{{end}}）</summary>
+    <div class="bilingual-toolbar">
+      <h2>转录稿</h2>
+      <div class="bilingual-controls">
+        {{if .Translations}}
+        <span class="meta">视图（{{.ActiveTranslationLang}} 译文·带证衍生 · 转录 v{{.CurrentTranscriptVersion}}）：</span>
+        <button type="button" class="player-chip active" data-bilingual-mode="bilingual">双语对照</button>
+        <button type="button" class="player-chip" data-bilingual-mode="original">仅原文</button>
+        <button type="button" class="player-chip" data-bilingual-mode="translated">仅译文</button>
+        {{range .TranslationLangs}}<a class="tag" href="?trans_lang={{.}}">{{.}}</a>{{end}}
+        <a class="player-chip" href="/sources/{{.SourceType}}/{{.SourceID}}/translation?lang={{.ActiveTranslationLang}}">译文页</a>
+        {{else if .TranslationLangs}}
+        <span class="meta">已有译文语言，但当前转录版本（v{{.CurrentTranscriptVersion}}）还没有可用译文；下方按原文显示。</span>
+        <a class="player-chip" href="/sources/{{.SourceType}}/{{.SourceID}}/translation?lang={{index .TranslationLangs 0}}">查看译文页</a>
+        {{else if .Segments}}
+        <form method="post" action="/sources/{{.SourceType}}/{{.SourceID}}/translation" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{.CSRF}}">
+          <input type="hidden" name="target_language" value="zh">
+          <button type="submit" class="player-chip">一键生成中文对齐译文</button>
+        </form>
+        {{end}}
+      </div>
+    </div>
+    <div id="transcript" class="transcript" data-mode="{{if .Translations}}bilingual{{else}}original{{end}}">
     {{$speaker := ""}}{{range $i, $seg := .Segments}}
-      {{if and $seg.Speaker (ne $seg.Speaker $speaker)}}<strong class="speaker">{{$seg.Speaker}}</strong>{{end}}{{$speaker = $seg.Speaker}}
-      <span class="seg" data-id="{{$seg.ID}}" data-start="{{$seg.Start}}" data-end="{{$seg.End}}" data-idx="{{$i}}">{{$seg.Text}}</span><button type="button" class="note-segment" data-segment-id="{{$seg.ID}}" data-position="{{$seg.Start}}">记笔记</button><button class="seg-paraphrase-btn" title="用别的话重新讲解这段（AI 讲解·非原文）" data-seg-id="{{$seg.ID}}">重讲</button>
+      {{if and $seg.Speaker (ne $seg.Speaker $speaker)}}
+        {{$mapped := ""}}{{if $.SpeakerMappings}}{{$mapped = index $.SpeakerMappings $seg.Speaker}}{{end}}
+        <strong class="speaker">{{if $mapped}}{{$mapped}}（{{$seg.Speaker}}）{{else}}{{$seg.Speaker}}{{end}}</strong>
+      {{end}}{{$speaker = $seg.Speaker}}
+      <span class="seg" data-id="{{$seg.ID}}" data-start="{{$seg.Start}}" data-end="{{$seg.End}}" data-idx="{{$i}}"><span class="seg-orig">{{$seg.Text}}</span>{{if $.Translations}}{{$tr := index $.Translations $seg.ID}}{{if $tr}}<span class="seg-trans" title="对齐译文（非原话）">{{$tr}}</span>{{else}}<span class="seg-trans missing" title="本段没有当前版本的译文">（本段尚无译文，显示原文）</span>{{end}}{{end}}</span><button type="button" class="note-segment" data-segment-id="{{$seg.ID}}" data-position="{{$seg.Start}}">记笔记</button><button class="seg-paraphrase-btn" title="用别的话重新讲解这段（AI 讲解·非原文）" data-seg-id="{{$seg.ID}}">重讲</button>
     {{else}}
     <p class="empty">暂无转录稿，请先点击「处理」。</p>
     {{end}}
@@ -183,7 +281,7 @@
       <h2>章节</h2>
       <ul class="chapter-list">
       {{range .chapters}}
-        <li class="chapter" data-start="{{.startTime}}" data-end="{{.endTime}}">
+        <li class="chapter" data-chapter-kind="ai" data-start="{{.startTime}}" data-end="{{.endTime}}">
           <a href="#"><span class="ts">{{formatTime .startTime}}</span> {{.title}}</a>
           <p class="gist">{{.gist}}</p>
         </li>
@@ -206,9 +304,36 @@
       {{end}}
       </ul>
     </section>
+    {{with .mentions}}
+    <section>
+      <h2>提及书目·人物·概念<small class="h-sub"> 带 Citation</small></h2>
+      <ul class="keypoints">
+      {{range .}}
+        <li class="mention" {{if .hasTime}}data-start="{{.startTime}}"{{end}}>
+          <strong>{{.name}}</strong>{{if .kind}} <span class="tag">{{.kind}}</span>{{end}}
+          {{if .note}}<p>{{.note}}</p>{{end}}
+        </li>
+      {{end}}
+      </ul>
+    </section>
+    {{end}}
     <section>
       <h2>标签</h2>
       <div class="tags">{{range .tags}}<span class="tag">{{.}}</span>{{end}}</div>
+    </section>
+    {{end}}
+    {{with .ShownotesChapters}}
+    <section>
+      <h2>节目时间轴<small class="h-sub"> 原厂章节 · PrimarySource 元数据</small></h2>
+      <ul class="chapter-list">
+      {{range .}}
+        <li class="chapter" data-chapter-kind="{{if eq .Source "podcast_chapters_json"}}podcast-chapters{{else}}shownotes{{end}}" data-start="{{.StartSeconds}}" {{if .EndSeconds}}data-end="{{.EndSeconds}}"{{end}}>
+          <a href="#"><span class="ts">{{formatTime .StartSeconds}}</span> {{.Title}}</a>
+          {{if .EndSeconds}}<span class="ts"> – {{formatTime .EndSeconds}}</span>{{end}}
+        </li>
+      {{end}}
+      </ul>
+      <p class="hint">章节来自节目方提供的章节 JSON 或节目简介时间轴；缺失时不会由 AI 估算。</p>
     </section>
     {{end}}
 
@@ -244,6 +369,12 @@
           <details><summary>先自己回答，再展开</summary>
             {{if .AnswerHint}}<p><em>AI 提示（非原文）：</em>{{.AnswerHint}}</p>{{end}}
             <p class="meta"><a href="{{sourceHref .SourceType .SourceID .TimeStart}}">回到原文 {{formatTime .TimeStart}}–{{formatTime .TimeEnd}}</a></p>
+            <form method="post" action="/review/enroll" class="inline-form">
+              <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="question_id" value="{{.ID}}">
+              <input type="hidden" name="redirect" value="/sources/{{$.SourceType}}/{{$.SourceID}}">
+              <button type="submit" class="btn btn-secondary">加入每日回顾</button>
+            </form>
           </details>
         </li>
       {{end}}
@@ -300,7 +431,26 @@
 
 
 
-<section class="panel"><h2>MaterialCandidate</h2><p class="meta">学习候选先由 Owner 决定，再提升为 Owner-confirmed KeyPoint；未接受的文本不会进入发现。</p>{{range .MaterialCandidates}}<article class="workflow-item"><div class="workflow-item-body"><div class="item-kicker">{{.Status}}</div><p>{{.Content}}</p><p class="meta">Citation：{{.CitationsJSON}}</p>{{if .RejectionReason}}<p class="error">{{.RejectionReason}}</p>{{end}}</div>{{if eq .Status "pending"}}<div class="item-actions"><form method="post" action="/api/material-candidates/decision"><input type="hidden" name="_csrf" value="{{$.CSRF}}"><input type="hidden" name="candidate_id" value="{{.ID}}"><input type="hidden" name="status" value="accepted"><button class="btn" type="submit">接受</button></form><form method="post" action="/api/material-candidates/decision"><input type="hidden" name="_csrf" value="{{$.CSRF}}"><input type="hidden" name="candidate_id" value="{{.ID}}"><input type="hidden" name="status" value="rejected"><input name="reason" placeholder="拒绝原因"><button class="btn btn-secondary" type="submit">拒绝</button></form></div>{{else if eq .Status "accepted"}}<form class="item-actions" method="post" action="/api/material-candidates/promote"><input type="hidden" name="_csrf" value="{{$.CSRF}}"><input type="hidden" name="candidate_id" value="{{.ID}}"><button class="btn" type="submit">提升为 KeyPoint</button></form>{{end}}</article>{{end}}<form method="post" action="/api/material-candidates" class="subform"><input type="hidden" name="_csrf" value="{{.CSRF}}"><input type="hidden" name="source_type" value="{{.SourceType}}"><input type="hidden" name="source_id" value="{{.SourceID}}"><label>候选内容 <textarea name="content" rows="2" required></textarea></label><label>Citation ID JSON <input name="citations_json" required placeholder='["seg-1"]'></label><button class="btn btn-secondary" type="submit">记录学习候选</button></form></section>
+<section class="panel"><h2>MaterialCandidate</h2><p class="meta">学习候选先由 Owner 决定，再提升为 Owner-confirmed KeyPoint；未接受的文本不会进入发现。</p>{{range .MaterialCandidates}}<article class="workflow-item"><div class="workflow-item-body"><div class="item-kicker">{{.Status}}</div><p>{{.Content}}</p><p class="meta">Citation：{{.CitationsJSON}}</p>{{if .RejectionReason}}<p class="error">{{.RejectionReason}}</p>{{end}}</div>{{if eq .Status "pending"}}<div class="item-actions"><form method="post" action="/api/material-candidates/decision"><input type="hidden" name="_csrf" value="{{$.CSRF}}"><input type="hidden" name="candidate_id" value="{{.ID}}"><input type="hidden" name="status" value="accepted"><button class="btn" type="submit">接受</button></form><form method="post" action="/api/material-candidates/decision"><input type="hidden" name="_csrf" value="{{$.CSRF}}"><input type="hidden" name="candidate_id" value="{{.ID}}"><input type="hidden" name="status" value="rejected"><input name="reason" placeholder="拒绝原因"><button class="btn btn-secondary" type="submit">拒绝</button></form></div>{{else if eq .Status "accepted"}}<form class="item-actions" method="post" action="/api/material-candidates/promote"><input type="hidden" name="_csrf" value="{{$.CSRF}}"><input type="hidden" name="candidate_id" value="{{.ID}}"><button class="btn" type="submit">提升为 KeyPoint</button></form>{{end}}</article>{{end}}<form method="post" action="/api/material-candidates" class="subform" id="material-candidate-form">
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <input type="hidden" name="source_type" value="{{.SourceType}}">
+  <input type="hidden" name="source_id" value="{{.SourceID}}">
+  <label>候选观点内容 <textarea name="content" rows="2" required placeholder="输入可独立表达的具体观点"></textarea></label>
+  {{if .Segments}}
+  <fieldset class="evidence-picker">
+    <legend>选择依据片段（自动产生 Citation，无需手填标识）</legend>
+    {{range .Segments}}
+    <label class="evidence-option">
+      <input type="checkbox" data-candidate-citation value="{{.ID}}">
+      <span class="ts">{{formatTime .Start}}</span> {{.Text}}
+    </label>
+    {{end}}
+  </fieldset>
+  {{end}}
+  <input type="hidden" name="citations_json" id="candidate-citations-json" value="[]">
+  <p class="meta" id="candidate-citation-summary" aria-live="polite">尚未选择证据片段；先点选原文句子。</p>
+  <button class="btn btn-secondary" type="submit">记录学习候选</button>
+</form></section>
 
 <section class="panel"><h2>RightsConstraint</h2><p class="meta">这些约束限制对外复制具体表达或媒体资产，不撤销 Owner 的内部学习使用。</p>{{range .RightsConstraints}}<p><strong>{{.ConstraintKind}}</strong>：{{.Details}} {{if .Active}}<span class="meta">生效中</span>{{end}}</p>{{end}}<form method="post" action="/api/rights-constraints" class="subform"><input type="hidden" name="_csrf" value="{{.CSRF}}"><input type="hidden" name="source_type" value="{{.SourceType}}"><input type="hidden" name="source_id" value="{{.SourceID}}"><label>约束类型 <input name="constraint_kind" required placeholder="expression_reuse"></label><label>说明 <input name="details" required></label><label><input type="checkbox" name="active" checked> 生效</label><button class="btn btn-secondary" type="submit">保存约束</button></form></section>
 

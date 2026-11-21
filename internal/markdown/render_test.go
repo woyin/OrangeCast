@@ -47,7 +47,8 @@ func TestRender_Golden(t *testing.T) {
 		"# 主权财富基金\n\n" +
 		"## 摘要\n\n" +
 		"主权财富基金以长期视角投资。 ([⏱ 0:00](https://cwp.example.com/sources/episode/ep-1?t=0.0#seg-seg-0001) [⏱ 0:05](https://cwp.example.com/sources/episode/ep-1?t=5.0#seg-seg-0002))\n\n" +
-		"## 关键要点\n\n" +
+		"> AI 归纳·非原文；引用可回原文核验。\n\n" +
+		"## 关键要点（AI 归纳·非原文）\n\n" +
 		"- **长期视角**：可承受波动 ([⏱ 0:05](https://cwp.example.com/sources/episode/ep-1?t=5.0#seg-seg-0002))\n\n" +
 		"## 章节\n\n" +
 		"> [!quote] 原文 · 投资格局（0:00 – 0:05）\n" +
@@ -277,6 +278,76 @@ func TestRender_OwnerNoteBlocks(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("导出缺少 %q", want)
+		}
+	}
+}
+
+// TestRender_EvidenceIdentity 导出必须带当前/历史证据身份：版本写入 frontmatter，
+// Snip 带冻结快照版本与回跳链接，个人备注明确标为非原文。
+func TestRender_EvidenceIdentity(t *testing.T) {
+	in := testInput()
+	in.CardVersion, in.TranscriptVersion = 3, 2
+	in.ExcerptBlocks = []ExcerptBlock{{
+		StartSeconds: 5, EndSeconds: 10, VerbatimText: "新加坡政府投资公司是典型的长期投资者",
+		Note: "值得复听", SegmentIDs: []string{"seg-0002"},
+		Evidence:    "转录快照 v1（历史；当前 v2）",
+		EvidenceURL: "https://cwp.example.com/evidence/snap-1?t=5.0",
+	}}
+	out, err := Render(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"card_version: 3", "transcript_version: 2",
+		"证据：转录快照 v1（历史；当前 v2）",
+		"[回原文版本](https://cwp.example.com/evidence/snap-1?t=5.0)",
+		"个人备注（非原文）：值得复听",
+		"> AI 归纳·非原文；引用可回原文核验。",
+		"## 关键要点（AI 归纳·非原文）",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("渲染缺少 %q: %s", want, out)
+		}
+	}
+	// 旧笔记没有快照 URL 时，仍须显示记录依据的版本号。
+	legacy, err := Render(Input{
+		Card: &provider.KnowledgeCard{Title: "T"}, Segments: nil,
+		SourceType: "episode", SourceID: "ep-1",
+		OwnerNoteBlocks: []OwnerNoteBlock{{Kind: "source_note", Body: "摘记", AnchorVersion: 4}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(legacy, "记录依据：来源版本 v4") {
+		t.Errorf("旧笔记应显示版本依据:\n%s", legacy)
+	}
+}
+
+func TestRender_MentionsSnipsAndPracticeBlocks(t *testing.T) {
+	in := testInput()
+	in.Card.Mentions = []provider.Mention{
+		{Name: "《反脆弱》", Kind: "book", Note: "风险与收益非对称", Citations: []string{"seg-0001"}},
+	}
+	in.ExcerptBlocks = []ExcerptBlock{
+		{StartSeconds: 0, EndSeconds: 5, VerbatimText: "主权财富基金正在改变全球投资格局", Note: "值得复听", SegmentIDs: []string{"seg-0001"}},
+	}
+	in.PracticeBlocks = []PracticeBlock{
+		{Prompt: "主权财富基金的核心优势是什么？", AnswerHint: "思考投资周期", Citations: []string{"seg-0002"}},
+	}
+	out, err := Render(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"## 提及物与概念",
+		"《反脆弱》",
+		"## 随听片段（Snip）",
+		"个人备注（非原文）：值得复听",
+		"## 练习问题（自我检验）",
+		"*AI 提示（非原文）*：思考投资周期",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("渲染缺少 %q:\n%s", want, out)
 		}
 	}
 }

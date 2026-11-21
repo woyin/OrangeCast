@@ -101,6 +101,8 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	if notes, err := srv.store.ListOwnerNotes(r.Context(), sourceType, sourceID); err == nil {
 		data["OwnerNotes"] = notes
+		// 进度轨道上的笔记刻度：只标有真实位置的笔记（无位置笔记不参与）。
+		data["SourceNoteMarkers"] = noteMarkers(notes)
 	}
 	if constraints, err := srv.store.ListRightsConstraints(r.Context(), sourceType, sourceID); err == nil {
 		data["RightsConstraints"] = constraints
@@ -141,8 +143,94 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 	if digests, err := srv.store.ListEpisodeDigestsForSource(r.Context(), sourceType, sourceID); err == nil {
 		data["SourceDigests"] = digests
 	}
+	// 原始节目简介（Shownotes）、所属播客、外部来源链接与原厂时间轴章节
+	if sourceType == models.SourceEpisode {
+		if ep, err := srv.store.GetEpisodeByID(r.Context(), sourceID); err == nil {
+			if cleaned := cleanShownotesText(ep.Description); cleaned != "" {
+				data["Shownotes"] = cleaned
+			}
+			if links := ExtractShownotesLinks(ep.Description, 20); len(links) > 0 {
+				data["ShownotesLinks"] = links
+			}
+			if ep.PublishedAt != nil {
+				data["PublishedAt"] = *ep.PublishedAt
+			}
+			if len(ep.Chapters) > 0 {
+				data["ShownotesChapters"] = ep.Chapters
+			}
+			if pod, perr := srv.store.GetPodcastByID(r.Context(), ep.PodcastID); perr == nil {
+				data["PodcastID"] = pod.ID
+				data["PodcastTitle"] = pod.Title
+				// 封面来自播客元数据（PrimarySource 元数据组），不是 AI 生成物。
+				if pod.ImageURL != "" {
+					data["PodcastImageURL"] = pod.ImageURL
+				}
+			}
+			// 单集原始链接：只在 <guid> 本身是网页地址时使用（内部标识不能当链接）。
+			if link := episodeSourceLink(*ep); link != "" {
+				data["OriginalSourceURL"] = link
+			}
+		}
+	} else if sourceType == models.SourceUpload {
+		if up, err := srv.store.GetUploadByID(r.Context(), sourceID); err == nil {
+			if cleaned := cleanShownotesText(up.Description); cleaned != "" {
+				data["Shownotes"] = cleaned
+			}
+			if links := ExtractShownotesLinks(up.Description, 20); len(links) > 0 {
+				data["ShownotesLinks"] = links
+			}
+			if up.SourceURL != "" {
+				data["OriginalSourceURL"] = up.SourceURL
+			}
+		}
+	}
+
+	// 已保存 Snip 区间（用于时间轴标记与快速跳转）
+	if snips, err := srv.store.ListLearningExcerptsForSource(r.Context(), sourceType, sourceID); err == nil && len(snips) > 0 {
+		data["SourceSnips"] = snips
+	}
+
+	// 当前转录版本下的说话人映射与页内双语对齐译文
+	if trVer, err := srv.store.GetCurrentVersion(r.Context(), sourceType, sourceID, store.KindTranscript); err == nil {
+		data["CurrentTranscriptVersion"] = trVer.Version
+		speakerSet := map[string]bool{}
+		var speakers []string
+		for _, seg := range segments {
+			if seg.Speaker != "" && !speakerSet[seg.Speaker] {
+				speakerSet[seg.Speaker] = true
+				speakers = append(speakers, seg.Speaker)
+			}
+		}
+		if len(speakers) > 0 {
+			data["DetectedSpeakers"] = speakers
+			if spkMap, merr := srv.store.ListSpeakerMappings(r.Context(), sourceType, sourceID, trVer.Version); merr == nil {
+				data["SpeakerMappings"] = spkMap
+			}
+		}
+		if langs, lerr := srv.store.ListTranslationLanguages(r.Context(), sourceType, sourceID); lerr == nil && len(langs) > 0 {
+			data["TranslationLangs"] = langs
+			activeLang := strings.TrimSpace(r.URL.Query().Get("trans_lang"))
+			if activeLang == "" {
+				activeLang = langs[0]
+			}
+			if transMap, terr := srv.store.ListSegmentTranslations(r.Context(), sourceType, sourceID, trVer.Version, activeLang); terr == nil && len(transMap) > 0 {
+				data["ActiveTranslationLang"] = activeLang
+				plainTrans := map[string]string{}
+				for k, v := range transMap {
+					plainTrans[k] = v.Text
+				}
+				data["Translations"] = plainTrans
+			}
+		}
+	}
+
 	data["ReadwiseEnabled"] = srv.readwise != nil && srv.readwise.Token != ""
 	data["ObsidianEnabled"] = srv.cfg.ObsidianExportDir != ""
+	data["NotionEnabled"] = srv.notion != nil && srv.notion.Token != "" && srv.notion.DatabaseID != ""
+	if r.URL.Query().Get("enrolled") == "1" {
+		data["ExportMsg"] = "已将该练习问题加入每日短回顾"
+		data["ExportFailed"] = false
+	}
 	if msg := r.URL.Query().Get("export_msg"); msg != "" {
 		data["ExportMsg"] = truncateRunes(msg, 200)
 		data["ExportFailed"] = r.URL.Query().Get("export_ok") != "1"
@@ -651,6 +739,33 @@ func (srv *Server) handleSourceSnapshot(w http.ResponseWriter, r *http.Request) 
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
 		http.Error(w, "编码失败", http.StatusInternalServerError)
 	}
+}
+
+// noteMarkers 把带真实位置的笔记转成进度轨道刻度数据。
+// 位置取自保存时的 NoteAnchor；没有锚点或标记为无位置的笔记不出现。
+func noteMarkers(notes []*models.OwnerNote) []map[string]any {
+	out := make([]map[string]any, 0, len(notes))
+	for _, n := range notes {
+		var anchor models.NoteAnchor
+		if json.Unmarshal([]byte(n.AnchorJSON), &anchor) != nil || anchor.NoPosition || anchor.SnapshotID == "" {
+			continue
+		}
+		kind := "我的理解"
+		if n.Kind == "source_note" {
+			kind = "来源笔记"
+		}
+		out = append(out, map[string]any{"position": anchor.Position, "kind": n.Kind, "label": kind + "：" + truncateRunes(n.Content, 24)})
+	}
+	return out
+}
+
+// episodeSourceLink 返回单集的原始条目链接。GUID 是 RSS 的 <guid>；它常常本身就是
+// 单集页面地址，但也可能只是内部标识，所以只在看起来像 http(s) 地址时使用。
+func episodeSourceLink(ep models.Episode) string {
+	if strings.HasPrefix(ep.GUID, "http://") || strings.HasPrefix(ep.GUID, "https://") {
+		return ep.GUID
+	}
+	return ""
 }
 
 func (srv *Server) sourceAudioSHA(ctx context.Context, sourceType models.SourceType, sourceID string) string {
