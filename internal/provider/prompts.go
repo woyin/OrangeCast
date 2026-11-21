@@ -1,5 +1,10 @@
 package provider
 
+import (
+	"fmt"
+	"strings"
+)
+
 // analysisSystemPrompt 分析系统提示词（Evidence-first，ADR-0008）。
 // 模型只输出 Segment 标识作为 Citation，绝不自行估算时间戳；时间范围由程序解析。
 const analysisSystemPrompt = `你是一个专业的播客内容分析师。基于用户提供的播客转录稿（带编号片段），生成一份结构化的知识卡片。
@@ -14,10 +19,12 @@ const analysisSystemPrompt = `你是一个专业的播客内容分析师。基�
 5. quotes：1-4 个值得记住的金句，含 text（必须逐字摘自片段原文）、citations（金句来源片段ID数组，通常是单个）。
 6. tags：3-8 个主题关键词。
 7. suggestedQuestions：3 个读者可能想进一步提问的问题。
+8. mentions（可选）：节目中明确提及的书籍、论文、人物、工具或核心概念，每项含 name、kind（book/person/tool/concept）、note（一句话上下文说明）、citations（引用的片段ID数组）。name 只能写片段里真实出现过的名称，不得补全、翻译或推测未出现的名称。
 
 重要规则：
 - citations 必须是输入中存在的片段ID，只能引用实际支持该结论的片段。
 - 绝对不要编造时间戳。程序会根据你引用的片段ID自动解析时间范围。
+- citations 与 note 是证据与解释：citations 指向原文证据，note 是你写的解释，二者身份不同。
 - 金句 text 必须与所引用片段的原文逐字一致（可选取片段中的连续片段）。
 - 只输出符合给定 JSON schema 的 JSON，不要输出任何其他文字、不要使用 markdown 代码块。`
 
@@ -68,6 +75,19 @@ var knowledgeCardSchema = map[string]any{
 					"citations": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				},
 				"required": []string{"text", "citations"},
+			},
+		},
+		"mentions": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name":      map[string]any{"type": "string"},
+					"kind":      map[string]any{"type": "string"},
+					"note":      map[string]any{"type": "string"},
+					"citations": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []string{"name", "citations"},
 			},
 		},
 		"tags":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -125,13 +145,23 @@ const referenceCheckSystemPrompt = `你是一个内容相关性判定器。给�
 
 // analysisReduceSystemPrompt 整集归并提示词（K01）：语义去重、保留冲突与限定条件、
 // 只用候选引用、数量随内容价值。
-const analysisReduceSystemPrompt = `你是播客内容编辑。下面是同一集节目分窗分析得到的多个候选知识卡（每张标注窗口号）。请把它们归并为一张整集知识卡：
-- 合并语义重复的观点：同一观点换个说法只保留一条；
+const analysisReduceSystemPrompt = `你是播客内容编辑。下面是同一集节目分窗分析得到的多个候选知识卡（每张标注窗口号）。请只归并摘要与要点：
+- 合并语义重复的要点：同一观点换个说法只保留一条；
 - 相互冲突或立场相反的观点必须分别保留并各自带引用，不得合并成共识；
 - 保留每条观点的重要限定条件（样本、相关性非因果、试点数据等）；
 - 不得引入候选之外的新事实；只能使用候选中已出现的 Segment 引用，每条输出观点必须带候选中的引用；
-- 数量由内容价值决定：空洞或纯背景的候选直接丢弃，不为凑数保留。
-只输出一个 JSON 对象：{"title":"...","summary":{"text":"...","citations":["seg-xxxx"]},"keyPoints":[{"content":"...","description":"...","citations":["seg-xxxx"]}],"chapters":[],"quotes":[],"tags":["..."]}`
+- 要点数量由内容价值决定，最多 MAX_KEY_POINTS 条：空洞或纯背景的候选直接丢弃，不为凑数保留；
+- 只输出 title、summary、keyPoints、tags 四个字段。章节、逐字金句、提及物与问题由程序保留，你不要输出，也不要用空数组覆盖它们。
+只输出一个 JSON 对象：{"title":"...","summary":{"text":"...","citations":["seg-xxxx"]},"keyPoints":[{"content":"...","description":"...","citations":["seg-xxxx"]}],"tags":["..."]}`
+
+// analysisReducePrompt 把要点上限写进归并提示（避免提示词与常量各写一份数字）。
+var analysisReducePrompt = strings.Replace(analysisReduceSystemPrompt, "MAX_KEY_POINTS", fmt.Sprintf("%d", knowledgeCardMaxKeyPoints), 1)
 
 // analysisReduceInputChars 整集归并单次输入的字符上限（K01：超出自动分层）。
 const analysisReduceInputChars = 12000
+
+// knowledgeCardMaxKeyPoints 整集知识卡的要点上限（K01：归并真正控制数量）。
+const knowledgeCardMaxKeyPoints = 12
+
+// highlightMaxItems 一集节目的高光上限（ADR-0016：跨窗候选归并后取价值最高的 N 个）。
+const highlightMaxItems = 6

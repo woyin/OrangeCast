@@ -6,10 +6,14 @@ import (
 )
 
 // TranscriptPayload 转录版本的持久化载荷（存入 artifact_versions.payload）。
+// Segments 是证据层：既有 Citation、逐字金句与历史版本都指向这些 ID，写入后不得改写。
+// MergedSegments 是可选的派生视图（碎片句合并），只用于阅读与后续降本，
+// 与 Segments 并存保存，因此重跑或恢复历史版本时两者都仍可读。
 type TranscriptPayload struct {
-	Language string    `json:"language"`
-	Text     string    `json:"text"`
-	Segments []Segment `json:"segments"`
+	Language       string    `json:"language"`
+	Text           string    `json:"text"`
+	Segments       []Segment `json:"segments"`
+	MergedSegments []Segment `json:"merged_segments,omitempty"`
 }
 
 // ErrNoValidCitations 表示卡片内容无法满足证据契约（ADR-0008）：
@@ -95,6 +99,7 @@ func ValidateCard(card *KnowledgeCard, segments []Segment) (*KnowledgeCard, erro
 		return nil, &ErrNoValidCitations{Detail: "chapters 全部缺少有效 Citation"}
 	}
 	cleaned.Quotes = cleanCardQuotes(card.Quotes, segs)
+	cleaned.Mentions = cleanCardMentions(card.Mentions, segs)
 	if cleaned.Title == "" {
 		return nil, &ErrNoValidCitations{Detail: "title 为空"}
 	}
@@ -143,6 +148,115 @@ func cleanCardQuotes(quotes []Quote, segs map[string]Segment) []Quote {
 		cleaned = append(cleaned, Quote{Text: strings.TrimSpace(quote.Text), Citations: citations})
 	}
 	return cleaned
+}
+
+func cleanCardMentions(mentions []Mention, segs map[string]Segment) []Mention {
+	var cleaned []Mention
+	seen := map[string]bool{}
+	for _, m := range mentions {
+		name := strings.TrimSpace(m.Name)
+		citations := validCitations(m.Citations, segs)
+		if name == "" || len(citations) == 0 {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		kind := strings.TrimSpace(strings.ToLower(m.Kind))
+		switch kind {
+		case "book", "person", "tool", "concept":
+		default:
+			kind = "concept"
+		}
+		cleaned = append(cleaned, Mention{Name: name, Kind: kind, Note: strings.TrimSpace(m.Note), Citations: citations})
+	}
+	return cleaned
+}
+
+// MergedSegments 返回碎片合并后的派生视图，随转录一起保存，供阅读与后续降本使用。
+// 原始 Segments 不变：证据身份、既有 Citation 与历史版本继续指向原始 Segment；
+// 派生分段的 SourceIDs 指回被合并的原始 Segment，便于从派生文本回到原证据。
+// 分析类任务仍使用原始 Segments：逐字金句校验要求引用能精确落到单条原文分段，
+// 换成派生 ID 会让引用指向不同文本。
+func MergedSegments(segments []Segment) []Segment {
+	if len(segments) <= 1 {
+		return nil
+	}
+	merged := CoalesceMicroSegments(segments)
+	if len(merged) == len(segments) {
+		return nil // 没有可合并的碎片：不产生冗余派生副本
+	}
+	return merged
+}
+
+// CoalesceMicroSegments 将 Whisper 产生的极短碎片句合并为自然语义句，并重新分配连续稳定 Segment ID。
+// 仅合并同说话人、间隔不超过 0.5 秒、当前未以句末标点结尾、且合并后不超过 80 字符与 18 秒的相邻短句。
+// 合并后的分段通过 SourceIDs 保留被合并原始分段 ID；未合并分段保持原 ID 与 SourceIDs 为空。
+func CoalesceMicroSegments(segments []Segment) []Segment {
+	if len(segments) <= 1 {
+		return segments
+	}
+	out := make([]Segment, 0, len(segments))
+	for _, seg := range segments {
+		seg.Text = strings.TrimSpace(seg.Text)
+		if seg.Text == "" {
+			continue
+		}
+		if len(seg.SourceIDs) == 0 {
+			seg.SourceIDs = []string{seg.ID}
+		}
+		if len(out) > 0 {
+			prev := &out[len(out)-1]
+			prevRunes := len([]rune(prev.Text))
+			curRunes := len([]rune(seg.Text))
+			gap := seg.Start - prev.End
+			if prev.Speaker == seg.Speaker && gap >= -0.05 && gap <= 0.5 &&
+				(prevRunes < 20 || (prev.End-prev.Start) < 3.5) &&
+				!endsWithSentencePunct(prev.Text) &&
+				prevRunes+curRunes <= 80 &&
+				(seg.End-prev.Start) <= 18.0 {
+				sep := ""
+				if needsSpaceJoin(prev.Text, seg.Text) {
+					sep = " "
+				}
+				prev.Text = prev.Text + sep + seg.Text
+				if seg.End > prev.End {
+					prev.End = seg.End
+				}
+				prev.SourceIDs = appendUnique(prev.SourceIDs, seg.SourceIDs...)
+				continue
+			}
+		}
+		out = append(out, seg)
+	}
+	for i := range out {
+		out[i].ID = fmt.Sprintf("seg-%04d", i+1)
+	}
+	return out
+}
+
+func endsWithSentencePunct(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false
+	}
+	runes := []rune(s)
+	switch runes[len(runes)-1] {
+	case '.', '!', '?', ';', '。', '！', '？', '；', '…':
+		return true
+	}
+	return false
+}
+
+func needsSpaceJoin(a, b string) bool {
+	ra, rb := []rune(strings.TrimSpace(a)), []rune(strings.TrimSpace(b))
+	if len(ra) == 0 || len(rb) == 0 {
+		return false
+	}
+	last, first := ra[len(ra)-1], rb[0]
+	return last < 128 && first < 128
 }
 
 // ResolveCitationRange 把一条 Citation 解析为时间范围（程序计算，ADR-0008）。

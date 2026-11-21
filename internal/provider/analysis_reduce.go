@@ -7,7 +7,6 @@ package provider
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 )
 
@@ -18,6 +17,9 @@ type AnalysisReduceFunc func(ctx context.Context, candidatesText string) (*Knowl
 type ReduceOptions struct {
 	// MaxInputChars 单次归并输入的字符上限；<=0 表示不限制（仍受单窗预算约束）。
 	MaxInputChars int
+	// MaxKeyPoints 归并结果的要点上限；<=0 表示不限制。归并输出超过上限时截断，
+	// 让"数量由价值决定"真正受控，而不是依赖模型自觉。
+	MaxKeyPoints int
 }
 
 // ReduceKnowledgeCards 整集归并入口（K01）。
@@ -40,88 +42,100 @@ func ReduceKnowledgeCards(ctx context.Context, cards []*KnowledgeCard, reducer A
 	if err != nil {
 		return nil, usage, err
 	}
+	if reduced != nil && opts.MaxKeyPoints > 0 && len(reduced.KeyPoints) > opts.MaxKeyPoints {
+		reduced.KeyPoints = reduced.KeyPoints[:opts.MaxKeyPoints]
+	}
 	return reduced, usage, nil
 }
 
-// reduceLayer 归并一层候选；超限时先分层归并再对结果归并。
+// reduceLayer 对所有分组使用同一输入上限。必要时先压缩单张候选，
+// 若下一层仍无法合并任意两张则停止，避免重复付费且不改变输入。
 func reduceLayer(ctx context.Context, cards []*KnowledgeCard, reducer AnalysisReduceFunc, opts ReduceOptions) (*KnowledgeCard, TaskUsage, error) {
-	usage := TaskUsage{}
-	groups := partitionByLimit(cards, opts.MaxInputChars)
-	if len(groups) == 1 {
-		reduced, u, err := reducer(ctx, buildCandidatesText(cards))
-		usage.InputUnits += u.InputUnits
-		usage.OutputUnits += u.OutputUnits
-		usage.RetryCount += u.RetryCount
-		if err != nil {
-			return nil, usage, fmt.Errorf("归并 %d 张候选卡: %w", len(cards), err)
+	var usage TaskUsage
+	compacted := false
+	for depth := 1; ; depth++ {
+		groups := partitionByLimit(cards, opts.MaxInputChars)
+		texts := make([]string, 0, len(groups))
+		for _, group := range groups {
+			text := buildCandidatesText(group)
+			if opts.MaxInputChars > 0 && len(text) > opts.MaxInputChars {
+				return nil, usage, fmt.Errorf("归并无法收敛：第 %d 层单张候选 %d 字节超过上限 %d", depth, len(text), opts.MaxInputChars)
+			}
+			texts = append(texts, text)
 		}
-		return reduced, usage, nil
-	}
-	var reducedCards []*KnowledgeCard
-	for i, group := range groups {
-		// 单组不超过上限时直接递归；组内仍超限会继续分层。
-		reduced, u, err := reduceLayer(ctx, group, reducer, opts)
-		usage.InputUnits += u.InputUnits
-		usage.OutputUnits += u.OutputUnits
-		usage.RetryCount += u.RetryCount
-		if err != nil {
-			return nil, usage, fmt.Errorf("第 %d 层归并: %w", i+1, err)
+		if compacted && len(groups) == len(cards) {
+			return nil, usage, fmt.Errorf("归并无法收敛：第 %d 层压缩后仍无法合并候选", depth)
 		}
-		reducedCards = append(reducedCards, reduced)
+		compacted = len(groups) == len(cards)
+		next := make([]*KnowledgeCard, 0, len(groups))
+		for i, text := range texts {
+			if err := ctx.Err(); err != nil {
+				return nil, usage, err
+			}
+			card, u, err := reducer(ctx, text)
+			usage.InputUnits += u.InputUnits
+			usage.OutputUnits += u.OutputUnits
+			usage.RetryCount += u.RetryCount
+			if err != nil {
+				return nil, usage, fmt.Errorf("第 %d 层第 %d 组归并: %w", depth, i+1, err)
+			}
+			if len(groups) == 1 {
+				return card, usage, nil
+			}
+			if card == nil {
+				return nil, usage, fmt.Errorf("第 %d 层第 %d 组未返回候选卡", depth, i+1)
+			}
+			next = append(next, card)
+		}
+		cards = next
 	}
-	// 分层结果再归并一层；若分组结果总量仍超限，靠 partition 稳定收敛（每组至少 2 张）。
-	if len(reducedCards) == 1 {
-		return reducedCards[0], usage, nil
-	}
-	reduced, u, err := reducer(ctx, buildCandidatesText(reducedCards))
-	usage.InputUnits += u.InputUnits
-	usage.OutputUnits += u.OutputUnits
-	usage.RetryCount += u.RetryCount
-	if err != nil {
-		return nil, usage, fmt.Errorf("归并分层结果: %w", err)
-	}
-	return reduced, usage, nil
 }
 
-// partitionByLimit 按候选文本长度分组；每组尽量不超过上限，且至少 2 张保证收敛。
+// partitionByLimit 按原顺序检查实际请求大小，单张超限由归并入口报告。
 func partitionByLimit(cards []*KnowledgeCard, limit int) [][]*KnowledgeCard {
 	if limit <= 0 || len(cards) <= 1 {
 		return [][]*KnowledgeCard{cards}
 	}
-	type sized struct {
-		card *KnowledgeCard
-		size int
-	}
-	sizedCards := make([]sized, 0, len(cards))
-	for _, c := range cards {
-		sizedCards = append(sizedCards, sized{c, len(buildCandidatesText([]*KnowledgeCard{c}))})
-	}
-	// 大候选单独成组，其余按长度贪心装箱（保持稳定顺序）。
-	sort.SliceStable(sizedCards, func(i, j int) bool { return sizedCards[i].size > sizedCards[j].size })
 	var groups [][]*KnowledgeCard
-	var cur []*KnowledgeCard
-	curSize := 0
-	flush := func() {
-		if len(cur) > 0 {
-			groups = append(groups, cur)
-			cur = nil
-			curSize = 0
+	start := 0
+	for i := 1; i < len(cards); i++ {
+		if len(buildCandidatesText(cards[start:i+1])) > limit {
+			groups = append(groups, cards[start:i])
+			start = i
 		}
 	}
-	for _, sc := range sizedCards {
-		if sc.size > limit {
-			flush()
-			groups = append(groups, []*KnowledgeCard{sc.card})
-			continue
-		}
-		if curSize+sc.size > limit && len(cur) >= 2 {
-			flush()
-		}
-		cur = append(cur, sc.card)
-		curSize += sc.size
+	return append(groups, cards[start:])
+}
+
+// mergeReducedCard 把归并结果与确定性候选拼接合并（K01）：
+// 归并只负责摘要与要点，章节、逐字金句、提及物、问题与标签来自确定性拼接，
+// 归并输出为空的字段不得清空这些内容。归并给出的非空字段覆盖对应字段。
+func mergeReducedCard(reduced, deterministic *KnowledgeCard) *KnowledgeCard {
+	if reduced == nil {
+		return deterministic
 	}
-	flush()
-	return groups
+	if deterministic == nil {
+		return reduced
+	}
+	out := &KnowledgeCard{}
+	out.Title = strings.TrimSpace(reduced.Title)
+	if out.Title == "" {
+		out.Title = deterministic.Title
+	}
+	out.Summary = reduced.Summary
+	if strings.TrimSpace(out.Summary.Text) == "" {
+		out.Summary = deterministic.Summary
+	}
+	out.KeyPoints = reduced.KeyPoints
+	if len(out.KeyPoints) == 0 {
+		out.KeyPoints = deterministic.KeyPoints
+	}
+	out.Tags = deterministic.Tags
+	out.Chapters = deterministic.Chapters
+	out.Quotes = deterministic.Quotes
+	out.Mentions = deterministic.Mentions
+	out.SuggestedQuestions = deterministic.SuggestedQuestions
+	return out
 }
 
 // buildCandidatesText 把候选卡序列化为归并输入（带窗口号与引用，供模型与审计）。
@@ -182,6 +196,17 @@ func ValidateReducedCard(reduced *KnowledgeCard, inputs []*KnowledgeCard) []erro
 	add(reduced.Summary.Citations)
 	for _, kp := range reduced.KeyPoints {
 		add(kp.Citations)
+	}
+	// 归并输出若带出章节/金句/提及物，其引用同样不得越界（这些字段通常由程序保留，
+	// 但模型仍可能输出，越界必须失败可见而不是被静默保留）。
+	for _, ch := range reduced.Chapters {
+		add(ch.Citations)
+	}
+	for _, q := range reduced.Quotes {
+		add(q.Citations)
+	}
+	for _, m := range reduced.Mentions {
+		add(m.Citations)
 	}
 	// 每个带证据的输入窗口至少保留一条引用。
 	coveredWindows := map[int]bool{}

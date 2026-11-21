@@ -28,10 +28,37 @@ type OpenAIProvider struct {
 }
 
 const (
-	openaiBaseURL         = "https://api.openai.com/v1"
-	openaiTranscribeModel = "gpt-4o-mini-transcribe"
+	openaiBaseURL = "https://api.openai.com/v1"
+	// openaiTranscribeModel 是节目入口的默认转录模型：必须明确支持时间戳。
+	// gpt-4o-mini-transcribe / gpt-4o-transcribe 只返回整段文本（json），
+	// 不能产生 Segment，因而不能用于节目知识卡与引用（ADR-0008）。
+	// whisper-1 返回 verbose_json + segment 时间戳；个人语音可用纯文本模型，见 SupportsTimestamps。
+	openaiTranscribeModel = "whisper-1"
 	openaiAnalysisModel   = "gpt-4.1-mini"
 )
+
+// SupportsTimestamps 判断配置的转录模型是否返回 Segment 时间戳。
+// 空模型表示使用 Provider 默认（节目入口默认支持时间戳）。
+// 已知纯文本模型：gpt-4o-transcribe / gpt-4o-mini-transcribe（官方只提供 json 整段文本）。
+// 其他模型（whisper-1、兼容端点的自托管模型）按支持处理，由响应是否含 Segment 兜底校验。
+func SupportsTimestamps(providerName, model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return true
+	}
+	switch providerName {
+	case "openai", "pod":
+		return !strings.Contains(m, "gpt-4o")
+	default:
+		return true
+	}
+}
+
+// TimestampUnsupportedError 说明为什么不能用当前转录模型处理节目，并给出可操作建议。
+func TimestampUnsupportedError(providerName, model string) error {
+	return fmt.Errorf("转录模型 %s（%s）不返回时间戳，无法为节目生成可核验引用；请改用支持时间戳的模型（如 whisper-1 或 whisper-large-v3），个人语音笔记仍可使用纯文本模型",
+		model, providerName)
+}
 
 // NewOpenAIProvider 构造 OpenAI Provider（兜底实现，与 Groq 对偶）。
 // apiKey 必填；baseURL 默认为 api.openai.com，可用 WithBaseURL 覆盖（测试/兼容 API）。
@@ -218,7 +245,7 @@ func (o *OpenAIProvider) TranscribeContext(ctx context.Context, filePath string)
 	}
 	_ = w.WriteField("model", model)
 	format := "json"
-	if model == "whisper-1" {
+	if SupportsTimestamps("openai", model) {
 		format = "verbose_json"
 		_ = w.WriteField("timestamp_granularities[]", "segment")
 	}
@@ -262,9 +289,10 @@ func (o *OpenAIProvider) TranscribeContext(ctx context.Context, filePath string)
 			OutputTokens int `json:"output_tokens"`
 		} `json:"usage"`
 		Segments []struct {
-			Start float64 `json:"start"`
-			End   float64 `json:"end"`
-			Text  string  `json:"text"`
+			Start   float64 `json:"start"`
+			End     float64 `json:"end"`
+			Text    string  `json:"text"`
+			Speaker string  `json:"speaker"`
 		} `json:"segments"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -282,9 +310,10 @@ func (o *OpenAIProvider) TranscribeContext(ctx context.Context, filePath string)
 	for i, s := range raw.Segments {
 		res.Segments = append(res.Segments, Segment{
 			ID:    fmt.Sprintf("seg-%04d", i+1),
-			Start: s.Start, End: s.End, Text: s.Text,
+			Start: s.Start, End: s.End, Text: strings.TrimSpace(s.Text), Speaker: strings.TrimSpace(s.Speaker),
 		})
 	}
+	res.MergedSegments = MergedSegments(res.Segments)
 	return res, nil
 }
 
@@ -368,79 +397,96 @@ func (o *OpenAIProvider) Answer(question string, segments []Segment) (*QAResult,
 		Answer string `json:"answer"`
 		Cited  []int  `json:"cited"`
 	}
-	result := &QAResult{Answer: r.OutputText}
-	if err := parseJSONLoose(r.OutputText, &parsed); err == nil {
-		result.Answer = parsed.Answer
-		seen := map[int]bool{}
-		for _, idx := range parsed.Cited {
-			if idx >= 0 && idx < len(chunks) && !seen[idx] {
-				seen[idx] = true
-				result.Sources = append(result.Sources, Source{
-					Content: chunks[idx].Text, Start: chunks[idx].Start, End: chunks[idx].End,
-				})
-			}
-		}
+	// 证据契约（ADR-0008）：只有模型明确引用、且引用可解析到真实片段时才返回答案。
+	// 输出不是 JSON、或 cited 全部无效时清空答案，由上层按"证据不足"拒答。
+	if err := parseJSONLoose(r.OutputText, &parsed); err != nil {
+		return &QAResult{}, nil
 	}
-	if len(result.Sources) == 0 {
-		result.Sources = append(result.Sources, Source{
-			Content: chunks[0].Text, Start: chunks[0].Start, End: chunks[0].End,
-		})
+	sources := MapCitedToSources(chunks, parsed.Cited)
+	if len(sources) == 0 {
+		return &QAResult{}, nil
 	}
-	return result, nil
+	return &QAResult{Answer: parsed.Answer, Sources: sources}, nil
 }
 
 // GenerateHighlights 生成高光片段（ADR-0016）。
+// 短节目单次提交；超长节目按窗口提取候选高光再归并，避免超出单请求上下文与费用上限。
+// 每个窗口都必须调用：只有全部窗口都成功，结果才可能覆盖整集（含节目后半段）。
 func (o *OpenAIProvider) GenerateHighlights(segments []Segment) (*HighlightSet, error) {
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("无 Segment 可供生成高光")
 	}
-	var sb strings.Builder
-	for _, seg := range segments {
-		sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
-	}
-	payload := map[string]any{
-		"model":        o.effectiveAnalysisModel(),
-		"instructions": highlightSystemPrompt,
-		"input":        "请基于以下全部带编号片段的播客转录稿，选出最值得听的高光区间：\n\n" + sb.String(),
-		"text": map[string]any{
-			"format": map[string]any{
-				"type":   "json_schema",
-				"name":   "highlight_set",
-				"strict": true,
-				"schema": map[string]any{
-					"type": "object",
-					"properties": map[string]any{
-						"highlights": map[string]any{
-							"type": "array",
-							"items": map[string]any{
-								"type": "object",
-								"properties": map[string]any{
-									"gist":      map[string]any{"type": "string"},
-									"citations": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+	windows := splitAnalysisWindows(segments, longTaskWindowCharBudget)
+	out := &HighlightSet{}
+	seenCite := map[string]bool{}
+	for _, win := range windows {
+		var sb strings.Builder
+		for _, seg := range win {
+			sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
+		}
+		payload := map[string]any{
+			"model":        o.effectiveAnalysisModel(),
+			"instructions": highlightSystemPrompt,
+			"input":        "请基于以下全部带编号片段的播客转录稿，选出最值得听的高光区间：\n\n" + sb.String(),
+			"text": map[string]any{
+				"format": map[string]any{
+					"type":   "json_schema",
+					"name":   "highlight_set",
+					"strict": true,
+					"schema": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"highlights": map[string]any{
+								"type": "array",
+								"items": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"gist":      map[string]any{"type": "string"},
+										"citations": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+									},
+									"required": []string{"gist", "citations"},
 								},
-								"required": []string{"gist", "citations"},
 							},
 						},
+						"required": []string{"highlights"},
 					},
-					"required": []string{"highlights"},
 				},
 			},
-		},
+		}
+		data, meta, err := o.chatCompleteWithMeta(context.Background(), payload, "高光")
+		if err != nil {
+			return nil, err
+		}
+		var r struct {
+			OutputText string `json:"output_text"`
+		}
+		_ = json.Unmarshal(data, &r)
+		part := &HighlightSet{}
+		if err := parseJSONLoose(r.OutputText, part); err != nil {
+			return nil, fmt.Errorf("解析 openai 高光: %w", err)
+		}
+		if m := chatReportedModel(data); m != "" {
+			out.Model = m
+		}
+		u := chatUsage(data, meta)
+		out.Usage.InputUnits += u.InputUnits
+		out.Usage.OutputUnits += u.OutputUnits
+		out.Usage.RetryCount += u.RetryCount
+		for _, h := range part.Highlights {
+			key := strings.Join(h.Citations, ",")
+			if key != "" && seenCite[key] {
+				continue
+			}
+			if key != "" {
+				seenCite[key] = true
+			}
+			out.Highlights = append(out.Highlights, h)
+		}
 	}
-	data, meta, err := o.chatCompleteWithMeta(context.Background(), payload, "高光")
-	if err != nil {
-		return nil, err
+	if len(windows) > 1 {
+		out.Highlights = spreadPick(out.Highlights, highlightMaxItems)
 	}
-	var r struct {
-		OutputText string `json:"output_text"`
-	}
-	_ = json.Unmarshal(data, &r)
-	hs := &HighlightSet{}
-	if err := parseJSONLoose(r.OutputText, hs); err != nil {
-		return nil, fmt.Errorf("解析 openai 高光: %w", err)
-	}
-	hs.Model, hs.Usage = chatReportedModel(data), chatUsage(data, meta)
-	return hs, nil
+	return out, nil
 }
 
 // Paraphrase 生成复述讲解（GeneratedDerivative，ADR-0018）。
@@ -478,6 +524,7 @@ func (o *OpenAIProvider) Paraphrase(question string, referenceSegments []Segment
 
 // ReviewQuestions 生成可自我检验的问题与提示（K02 学习实践）。
 // 与 Groq 对偶：问题挂 Citation，提示挂 Reference，身份不混淆。
+// 超长节目按窗口生成候选问题再归并：每个窗口都必须调用，去重后取前 limit 条。
 func (o *OpenAIProvider) ReviewQuestions(segments []Segment, limit int) (*PracticeSet, error) {
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("生成练习问题至少需要一个片段")
@@ -485,30 +532,52 @@ func (o *OpenAIProvider) ReviewQuestions(segments []Segment, limit int) (*Practi
 	if limit <= 0 || limit > 12 {
 		limit = 6
 	}
-	var sb strings.Builder
-	for _, seg := range segments {
-		sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
-	}
-	payload := map[string]any{
-		"model":        o.effectiveAnalysisModel(),
-		"instructions": practiceReviewSystemPrompt,
-		"input":        fmt.Sprintf("请设计最多 %d 个自我检验问题：\n\n%s", limit, sb.String()),
-		"text":         map[string]any{"format": map[string]any{"type": "json_object"}},
-	}
-	data, err := o.chatComplete(context.Background(), payload, "练习问题")
-	if err != nil {
-		return nil, err
-	}
-	var r struct {
-		OutputText string `json:"output_text"`
-	}
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("解析 openai 练习问题响应: %w", err)
-	}
+	windows := splitAnalysisWindows(segments, longTaskWindowCharBudget)
 	set := &PracticeSet{}
-	if err := parseJSONLoose(r.OutputText, set); err != nil {
-		return nil, fmt.Errorf("解析练习问题 JSON: %w", err)
+	seenPrompt := map[string]bool{}
+	perWin := limit
+	if len(windows) > 1 {
+		perWin = max(2, (limit+len(windows)-1)/len(windows))
 	}
+	for _, win := range windows {
+		var sb strings.Builder
+		for _, seg := range win {
+			sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
+		}
+		payload := map[string]any{
+			"model":        o.effectiveAnalysisModel(),
+			"instructions": practiceReviewSystemPrompt,
+			"input":        fmt.Sprintf("请设计最多 %d 个自我检验问题：\n\n%s", perWin, sb.String()),
+			"text":         map[string]any{"format": map[string]any{"type": "json_object"}},
+		}
+		data, err := o.chatComplete(context.Background(), payload, "练习问题")
+		if err != nil {
+			return nil, err
+		}
+		var r struct {
+			OutputText string `json:"output_text"`
+		}
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, fmt.Errorf("解析 openai 练习问题响应: %w", err)
+		}
+		part := &PracticeSet{}
+		if err := parseJSONLoose(r.OutputText, part); err != nil {
+			return nil, fmt.Errorf("解析练习问题 JSON: %w", err)
+		}
+		for _, item := range part.Items {
+			q := strings.TrimSpace(item.Question)
+			if q != "" && seenPrompt[q] {
+				continue
+			}
+			if q != "" {
+				seenPrompt[q] = true
+			}
+			set.Items = append(set.Items, item)
+		}
+	}
+	// 上限在全部窗口调用之后统一裁剪，并均匀抽取：既覆盖节目后半段，
+	// 也不因前几窗先凑满数量而丢掉后面的问题。
+	set.Items = spreadPick(set.Items, limit)
 	return set, nil
 }
 

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -81,6 +82,9 @@ func TestReduce_LayeredWhenInputExceedsLimit(t *testing.T) {
 	}
 	var levels []int
 	fn := func(ctx context.Context, text string) (*KnowledgeCard, TaskUsage, error) {
+		if len(text) > 500 {
+			t.Fatalf("归并请求超出预算: %d > 500", len(text))
+		}
 		levels = append(levels, strings.Count(text, "【窗口"))
 		return windowCard("归并层", text[:50], "seg-0001"), TaskUsage{InputUnits: 10}, nil
 	}
@@ -141,6 +145,148 @@ func TestGroqAnalyze_UsesReduceContract(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "整集归并") {
 		t.Fatalf("非法归并应失败可见: %v", err)
+	}
+}
+
+// TestReduce_CapsKeyPoints 验证归并真正控制要点上限（模型输出超额时截断）。
+func TestReduce_CapsKeyPoints(t *testing.T) {
+	var inputs []*KnowledgeCard
+	for i := 1; i <= 4; i++ {
+		inputs = append(inputs, windowCard(fmt.Sprintf("W%d", i), "摘要", fmt.Sprintf("seg-%04d", i)))
+	}
+	var kps []KeyPoint
+	for i := 1; i <= 30; i++ {
+		kps = append(kps, KeyPoint{Content: fmt.Sprintf("要点%d", i), Citations: []string{"seg-0001"}})
+	}
+	reducer := func(context.Context, string) (*KnowledgeCard, TaskUsage, error) {
+		return &KnowledgeCard{
+			Title:     "归并",
+			Summary:   CitedText{Text: "摘要", Citations: []string{"seg-0001"}},
+			KeyPoints: kps,
+		}, TaskUsage{InputUnits: 5}, nil
+	}
+	got, _, err := ReduceKnowledgeCards(context.Background(), inputs, reducer, ReduceOptions{MaxInputChars: 10_000, MaxKeyPoints: 12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.KeyPoints) != 12 {
+		t.Fatalf("要点上限应为 12，实际 %d", len(got.KeyPoints))
+	}
+}
+
+// TestReduce_DoesNotOverwriteNonReducedFields 验证归并只负责摘要与要点：
+// 章节、金句、提及物与问题来自确定性拼接，归并输出为空时不得清空它们。
+func TestReduce_DoesNotOverwriteNonReducedFields(t *testing.T) {
+	inputs := []*KnowledgeCard{
+		{
+			Title:              "窗口一",
+			Summary:            CitedText{Text: "摘要一", Citations: []string{"seg-0001"}},
+			KeyPoints:          []KeyPoint{{Content: "要点一", Citations: []string{"seg-0001"}}},
+			Chapters:           []Chapter{{Title: "第一章", Citations: []string{"seg-0001"}}},
+			Quotes:             []Quote{{Text: "逐字金句", Citations: []string{"seg-0001"}}},
+			Mentions:           []Mention{{Name: "《反脆弱》", Kind: "book", Citations: []string{"seg-0001"}}},
+			Tags:               []string{"复利"},
+			SuggestedQuestions: []string{"如何核验？"},
+		},
+		{
+			Title:              "窗口二",
+			Summary:            CitedText{Text: "摘要二", Citations: []string{"seg-0002"}},
+			KeyPoints:          []KeyPoint{{Content: "要点二", Citations: []string{"seg-0002"}}},
+			Chapters:           []Chapter{{Title: "第二章", Citations: []string{"seg-0002"}}},
+			Quotes:             []Quote{{Text: "第二个金句", Citations: []string{"seg-0002"}}},
+			Mentions:           []Mention{{Name: "《反脆弱》", Kind: "book", Citations: []string{"seg-0002"}}},
+			Tags:               []string{"证据"},
+			SuggestedQuestions: []string{"证据如何复核？"},
+		},
+	}
+	// 模型只归并摘要与要点，其他字段返回空数组。
+	reducer := func(context.Context, string) (*KnowledgeCard, TaskUsage, error) {
+		return &KnowledgeCard{
+			Title:     "整集",
+			Summary:   CitedText{Text: "归并摘要", Citations: []string{"seg-0001", "seg-0002"}},
+			KeyPoints: []KeyPoint{{Content: "归并要点", Citations: []string{"seg-0001", "seg-0002"}}},
+		}, TaskUsage{}, nil
+	}
+	reduced, _, err := ReduceKnowledgeCards(context.Background(), inputs, reducer, ReduceOptions{MaxInputChars: 10_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := mergeReducedCard(reduced, mergeKnowledgeCards(inputs))
+	if len(final.Chapters) != 2 || len(final.Quotes) != 2 || len(final.Mentions) != 1 || len(final.SuggestedQuestions) != 2 {
+		t.Fatalf("归并不得清空章节/金句/提及物/问题: %+v", final)
+	}
+	if len(final.KeyPoints) != 1 || final.Summary.Text != "归并摘要" {
+		t.Fatalf("摘要与要点应取归并结果: %+v", final)
+	}
+}
+
+// TestReduce_FailsWhenNotConverging 验证无法继续缩小分组时显式失败，不在同一输入上反复调用模型。
+func TestReduce_FailsWhenNotConverging(t *testing.T) {
+	calls := 0
+	inputs := []*KnowledgeCard{
+		windowCard("W1", strings.Repeat("x", 400), "seg-0001"),
+		windowCard("W2", strings.Repeat("y", 400), "seg-0002"),
+	}
+	reducer := func(context.Context, string) (*KnowledgeCard, TaskUsage, error) {
+		calls++
+		return windowCard("层", "s", "seg-0001"), TaskUsage{}, nil
+	}
+	_, _, err := ReduceKnowledgeCards(context.Background(), inputs, reducer, ReduceOptions{MaxInputChars: 100})
+	if err == nil || !strings.Contains(err.Error(), "无法收敛") {
+		t.Fatalf("超限且无法分组时应显式失败: %v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("无法收敛时不应调用模型，实际 %d 次", calls)
+	}
+}
+
+func TestReduce_StopsBeforeRepeatingUnchangedSingletons(t *testing.T) {
+	cards := []*KnowledgeCard{windowCard("W1", strings.Repeat("x", 300), "seg-1"), windowCard("W2", strings.Repeat("y", 300), "seg-2")}
+	for _, tc := range []struct {
+		name      string
+		out       *KnowledgeCard
+		reduceErr error
+		calls     int
+	}{
+		{name: "unchanged", out: cards[0], calls: 2},
+		{name: "empty", calls: 1},
+		{name: "provider error", reduceErr: errors.New("provider failed"), calls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			_, usage, err := ReduceKnowledgeCards(t.Context(), cards, func(context.Context, string) (*KnowledgeCard, TaskUsage, error) {
+				calls++
+				return tc.out, TaskUsage{InputUnits: 1}, tc.reduceErr
+			}, ReduceOptions{MaxInputChars: 500})
+			if err == nil || calls != tc.calls || usage.InputUnits != calls {
+				t.Fatalf("归并应及时停止并保留用量: calls=%d usage=%+v err=%v", calls, usage, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := ReduceKnowledgeCards(ctx, cards, (&fakeReducer{}).reduce, ReduceOptions{MaxInputChars: 500}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("取消时应在调用前停止: %v", err)
+	}
+}
+
+// TestSpreadPick 验证均匀抽取覆盖首尾且保持顺序。
+func TestSpreadPick(t *testing.T) {
+	items := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	got := spreadPick(items, 3)
+	if len(got) != 3 {
+		t.Fatalf("应抽取 3 项，实际 %v", got)
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i] <= got[i-1] {
+			t.Fatalf("抽取必须保持顺序: %v", got)
+		}
+	}
+	if got[0] > 2 || got[len(got)-1] < 7 {
+		t.Fatalf("抽取应覆盖首尾: %v", got)
+	}
+	if out := spreadPick(items, 0); len(out) != len(items) {
+		t.Fatalf("上限 <=0 表示不裁剪: %v", out)
 	}
 }
 

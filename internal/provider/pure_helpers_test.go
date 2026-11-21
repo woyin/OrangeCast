@@ -56,6 +56,41 @@ func TestMergeKnowledgeCards(t *testing.T) {
 	}
 }
 
+// TestMergeKnowledgeCards_DedupesOnlySameEvidence 验证多窗拼接只合并"同名且引用重叠"的章节，
+// 以及完全相同的金句；同名但引用不重叠的章节必须分别保留。
+func TestMergeKnowledgeCards_DedupesOnlySameEvidence(t *testing.T) {
+	cards := []*KnowledgeCard{
+		{
+			Title:   "T",
+			Summary: CitedText{Text: "S1", Citations: []string{"seg-0001"}},
+			Chapters: []Chapter{
+				{Title: "开场", Citations: []string{"seg-0001"}},
+				{Title: "总结", Citations: []string{"seg-0002"}},
+			},
+			Quotes: []Quote{{Text: "同一句话。", Citations: []string{"seg-0001"}}},
+		},
+		{
+			Title:   "T",
+			Summary: CitedText{Text: "S2", Citations: []string{"seg-0003"}},
+			Chapters: []Chapter{
+				{Title: "开场", Citations: []string{"seg-0001"}}, // 同名同引用 → 合并
+				{Title: "总结", Citations: []string{"seg-0003"}}, // 同名不同引用 → 保留
+			},
+			Quotes: []Quote{{Text: "同一句话。", Citations: []string{"seg-0002"}}}, // 同文 → 合并引用
+		},
+	}
+	merged := mergeKnowledgeCards(cards)
+	if len(merged.Chapters) != 3 {
+		t.Fatalf("同名但不同位置的章节必须分别保留，实际 %+v", merged.Chapters)
+	}
+	if len(merged.Chapters[0].Citations) != 1 {
+		t.Errorf("重复章节应合并引用而不重复条目: %+v", merged.Chapters[0])
+	}
+	if len(merged.Quotes) != 1 || len(merged.Quotes[0].Citations) != 2 {
+		t.Fatalf("同一金句应只留一条并合并引用: %+v", merged.Quotes)
+	}
+}
+
 // TestValidReferenceIDs 验证只保留确实存在于检索结果的引用 ID（去重）。
 func TestValidReferenceIDs(t *testing.T) {
 	retrieved := []Chunk{

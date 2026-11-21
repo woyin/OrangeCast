@@ -12,13 +12,20 @@ type Segment struct {
 	// Speaker 是转录服务给出的说话人标签（如 "SPEAKER_00"）。只透传服务返回的值，
 	// 不由本程序推断；服务不支持说话人分离时为空，序列化时省略以保持既有载荷与哈希不变。
 	Speaker string `json:"speaker,omitempty"`
+	// SourceIDs 只在派生视图（合并碎片后的 MergedSegments）中出现，列出该段覆盖的
+	// 原始 Segment ID。原始 Transcript 的 Segment 不带此字段，其身份不被改写。
+	SourceIDs []string `json:"source_ids,omitempty"`
 }
 
 // TranscriptResult 转录输出：纯文本 + 分段（调用方负责分配稳定 Segment.ID）。
+// Segments 保持供应商返回的原样分段（证据身份）；MergedSegments 是可选派生视图，
+// 只把 Whisper 式碎片句合并成自然句，并通过 SourceIDs 指回原始分段。
 type TranscriptResult struct {
 	Language string    `json:"language"`
 	Text     string    `json:"text"`
 	Segments []Segment `json:"segments"`
+	// MergedSegments 碎片合并后的派生分段（不替换 Segments，重跑与既有历史仍可读）。
+	MergedSegments []Segment `json:"merged_segments,omitempty"`
 	// Model 是响应报告的实际转录模型（B03）；Provider 未报告时为空，不得冒充配置值。
 	Model string `json:"-"`
 	// Usage 是响应报告的实际计量单位；未知保持零值，由调用方记为未知而非免费。
@@ -51,6 +58,14 @@ type Quote struct {
 	Citations []string `json:"citations"`
 }
 
+// Mention 带 Citation 的提及物（书籍、人物、工具、概念等）。
+type Mention struct {
+	Name      string   `json:"name"`
+	Kind      string   `json:"kind,omitempty"`
+	Note      string   `json:"note,omitempty"`
+	Citations []string `json:"citations"`
+}
+
 // KnowledgeCard AI 分析的结构化产物（Evidence-first，ADR-0008）。
 // 所有内容项都携带 Citation；无 Citation 的项在保存前被校验/省略/拒绝。
 type KnowledgeCard struct {
@@ -59,6 +74,7 @@ type KnowledgeCard struct {
 	KeyPoints          []KeyPoint `json:"keyPoints"`
 	Chapters           []Chapter  `json:"chapters"`
 	Quotes             []Quote    `json:"quotes"`
+	Mentions           []Mention  `json:"mentions,omitempty"`
 	Tags               []string   `json:"tags"`
 	SuggestedQuestions []string   `json:"suggestedQuestions"`
 }

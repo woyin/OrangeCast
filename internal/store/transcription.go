@@ -25,7 +25,9 @@ func (s *Store) CommitSourceTranscription(ctx context.Context, job *models.Proce
 	if result == nil {
 		return ErrInvalidEditorialState
 	}
-	payload, err := json.Marshal(provider.TranscriptPayload{Language: result.Language, Text: result.Text, Segments: result.Segments})
+	// 原分段与派生合并视图并存保存：原分段是证据身份（Citation 与逐字校验的锚点），
+	// 派生视图只用于阅读；保存派生视图不会改写原分段，历史版本与重跑仍可读。
+	payload, err := json.Marshal(provider.TranscriptPayload{Language: result.Language, Text: result.Text, Segments: result.Segments, MergedSegments: result.MergedSegments})
 	if err != nil {
 		return err
 	}

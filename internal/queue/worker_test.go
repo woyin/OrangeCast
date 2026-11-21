@@ -309,15 +309,18 @@ func TestEnsureEvidence_InvalidAudioDuration(t *testing.T) {
 	}
 }
 
-func TestEvidenceBitrateKbps_StaysWithinGroqUploadBudget(t *testing.T) {
+// TestEvidenceBitrateKbps_KeepsPlaybackQualityIndependentOfUploadLimit 验证长期播放音质
+// 不再由 ASR 上传上限决定：长节目也保持在播放音质下限之上，超长节目交给分块上传。
+func TestEvidenceBitrateKbps_KeepsPlaybackQualityIndependentOfUploadLimit(t *testing.T) {
 	tests := []struct {
 		name     string
 		duration float64
 		want     int
 	}{
-		{name: "one hour preserves 48kbps speech quality", duration: 60 * 60, want: 48},
-		{name: "65 minute episode avoids 413", duration: 64*60 + 55, want: 40},
-		{name: "104 minute episode adapts further", duration: 104 * 60, want: 24},
+		{name: "one hour keeps 64kbps", duration: 60 * 60, want: 64},
+		{name: "65 minute episode keeps 48kbps", duration: 64*60 + 55, want: 48},
+		{name: "104 minute episode keeps 48kbps", duration: 104 * 60, want: 48},
+		{name: "three hour episode keeps playback floor", duration: 3 * 60 * 60, want: minEvidenceBitrateKbps},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -328,17 +331,18 @@ func TestEvidenceBitrateKbps_StaysWithinGroqUploadBudget(t *testing.T) {
 			if got != tt.want {
 				t.Errorf("evidenceBitrateKbps(%.0f)=%d, want %d", tt.duration, got, tt.want)
 			}
-			predictedBytes := int64(float64(got*1000) * tt.duration / 8)
-			if predictedBytes > maxTranscriptionUploadBytes {
-				t.Errorf("预估 %d bytes 超过上传预算 %d", predictedBytes, maxTranscriptionUploadBytes)
+			if got < minEvidenceBitrateKbps {
+				t.Errorf("证据音频码率 %dkbps 低于播放音质下限 %dkbps", got, minEvidenceBitrateKbps)
 			}
 		})
 	}
 }
 
-func TestEvidenceBitrateKbps_RejectsAudioNeedingSegmentation(t *testing.T) {
-	if _, err := evidenceBitrateKbps(float64(maxTranscriptionUploadBytes*8) / float64(minEvidenceBitrateKbps*1000) * 1.01); err == nil {
-		t.Fatal("16kbps 仍超上传预算的超长音频应要求分段转录")
+// TestEvidenceBitrateKbps_RejectsBeyondProcessingLimit 验证超出可处理上限的时长显式报错
+// （而不是靠降低音质"塞进"上传预算）。
+func TestEvidenceBitrateKbps_RejectsBeyondProcessingLimit(t *testing.T) {
+	if _, err := evidenceBitrateKbps(maxChunkedEvidenceDurationSeconds + 1); err == nil {
+		t.Fatal("超过可处理上限的时长应报错")
 	}
 }
 
@@ -1506,6 +1510,115 @@ func TestDoHighlight_CreateVersionFails(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "创建高光版本") {
 		t.Errorf("错误应含 '创建高光版本'，实际 %v", err)
+	}
+}
+
+// TestDoTranscribe_RejectsPlainTextModel 验证节目入口配置了纯文本转录模型时，
+// 在下载与计费之前给出可操作反馈；个人语音笔记路径不受影响。
+func TestDoTranscribe_RejectsPlainTextModel(t *testing.T) {
+	s, w := newTestWorker(t)
+	ctx := context.Background()
+	up, err := s.CreateUpload(ctx, "ep.mp3", "audio/mpeg", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.EnqueueJob(ctx, models.SourceUpload, up.ID, models.JobTranscribe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE processing_jobs SET configured_provider='openai', configured_model='gpt-4o-mini-transcribe' WHERE id=?`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	bundle := &provider.ProviderBundle{Transcription: provider.NewOpenAIProvider("k").WithTranscriptionModel("gpt-4o-mini-transcribe")}
+	err = w.doTranscribe(ctx, job, bundle)
+	if err == nil {
+		t.Fatal("纯文本转录模型处理节目应被拒绝")
+	}
+	if !strings.Contains(err.Error(), "时间戳") || !strings.Contains(err.Error(), "whisper-1") || !strings.Contains(err.Error(), "个人语音") {
+		t.Fatalf("反馈必须说明原因、给出可用模型并保留个人语音选项: %v", err)
+	}
+	// 必须在下载/转码之前失败：没有产生证据音频。
+	if _, err := os.Stat(filepath.Join(w.evidenceDir, fmt.Sprintf("upload_%s.mp3", up.ID))); !os.IsNotExist(err) {
+		t.Fatalf("被拒绝时不应产生证据音频: %v", err)
+	}
+}
+
+// TestEnsureEvidence_LongProgramKeepsPlaybackQuality 验证长节目（超过单次上传上限）
+// 仍按播放音质转码证据音频，并由转录路径分块上传，而不是把音质降到 16kbps。
+func TestEnsureEvidence_LongProgramKeepsPlaybackQuality(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg 不可用")
+	}
+	s, w := newTestWorker(t)
+	ctx := context.Background()
+	up, err := s.CreateUpload(ctx, "long.wav", "audio/wav", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawDir := filepath.Join(w.tempDir, "uploads")
+	if err := os.MkdirAll(rawDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 生成 30 分钟静音原始音频（真实 ffmpeg 夹具）。
+	raw := filepath.Join(rawDir, up.ID)
+	cmd := exec.Command("ffmpeg", "-y", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1800", "-f", "wav", raw)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("生成原始音频: %v %s", err, out)
+	}
+	job := &models.ProcessingJob{SourceType: models.SourceUpload, SourceID: up.ID, JobType: models.JobTranscribe}
+	path, err := w.ensureEvidence(ctx, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duration, err := audioDuration(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := evidenceBitrateKbps(duration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want < minEvidenceBitrateKbps {
+		t.Fatalf("长节目证据码率不得低于播放音质下限: %d", want)
+	}
+	// 证据文件可以超过单次上传上限：转录会分块，不需要牺牲音质。
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() <= 0 {
+		t.Fatal("证据音频为空")
+	}
+	// 同一证据可复用（旧证据不被无谓重转码）。
+	again, err := w.ensureEvidence(ctx, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != path {
+		t.Fatalf("证据路径应稳定复用: %s != %s", again, path)
+	}
+}
+
+// TestEnsureEvidence_RejectsBeyondProcessingLimit 验证超出可处理上限的时长显式报错。
+func TestEnsureEvidence_RejectsBeyondProcessingLimit(t *testing.T) {
+	s, w := newTestWorker(t)
+	ctx := context.Background()
+	up, err := s.CreateUpload(ctx, "huge.wav", "audio/wav", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(w.tempDir, "uploads"), 0o755)
+	if err := os.WriteFile(filepath.Join(w.tempDir, "uploads", up.ID), []byte("audio"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "ffprobe"), []byte(fmt.Sprintf("#!/bin/sh\necho '%d'\n", maxChunkedEvidenceDurationSeconds+60)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	job := &models.ProcessingJob{SourceType: models.SourceUpload, SourceID: up.ID, JobType: models.JobTranscribe}
+	if _, err := w.ensureEvidence(ctx, job); err == nil {
+		t.Fatal("超过可处理上限的时长应显式报错")
 	}
 }
 

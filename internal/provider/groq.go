@@ -23,6 +23,7 @@ const (
 	// 注意 whisper 对中文可产生数千个 7 字级小片段，ID 行开销显著放大窗口数
 	//（3335 片段 ≈ 10–13 窗）；片段合并是后续降本方向，见 V02 验收记录。
 	analysisWindowCharBudget  = 6500
+	longTaskWindowCharBudget  = 12000
 	analysisWindowMinInterval = 60 * time.Second
 )
 
@@ -141,6 +142,7 @@ func (g *GroqProvider) TranscribeContext(ctx context.Context, filePath string) (
 			Start: s.Start, End: s.End, Text: strings.TrimSpace(s.Text), Speaker: strings.TrimSpace(s.Speaker),
 		})
 	}
+	res.MergedSegments = MergedSegments(res.Segments)
 	return res, nil
 }
 
@@ -285,9 +287,12 @@ func (g *GroqProvider) Analyze(transcript string, segments []Segment) (*AnalyzeR
 	}
 
 	// K01：多窗时执行整集归并（语义去重、保留冲突与限定、有输入上限、失败可见）。
-	final := mergeKnowledgeCards(cards)
+	// 归并只负责摘要与要点；章节、金句、提及物与问题由确定性拼接保留（mergeReducedCard），
+	// 归并输出为空数组时不会清空它们。
+	deterministic := mergeKnowledgeCards(cards)
+	final := deterministic
 	if len(cards) > 1 && !g.disableReduce {
-		reduced, rUsage, err := ReduceKnowledgeCards(context.Background(), cards, g.reduceReducer(), ReduceOptions{MaxInputChars: analysisReduceInputChars})
+		reduced, rUsage, err := ReduceKnowledgeCards(context.Background(), cards, g.reduceReducer(), ReduceOptions{MaxInputChars: analysisReduceInputChars, MaxKeyPoints: knowledgeCardMaxKeyPoints})
 		if err != nil {
 			return nil, fmt.Errorf("整集归并: %w", err)
 		}
@@ -298,7 +303,7 @@ func (g *GroqProvider) Analyze(transcript string, segments []Segment) (*AnalyzeR
 			if verrs := ValidateReducedCard(reduced, cards); len(verrs) > 0 {
 				return nil, fmt.Errorf("整集归并校验失败: %w", errors.Join(verrs...))
 			}
-			final = reduced
+			final = mergeReducedCard(reduced, deterministic)
 		}
 	}
 	return &AnalyzeResult{Card: final, Model: model, Usage: usage}, nil
@@ -311,7 +316,7 @@ func (g *GroqProvider) reduceReducer() AnalysisReduceFunc {
 	}
 	return func(ctx context.Context, candidatesText string) (*KnowledgeCard, TaskUsage, error) {
 		content, _, _, usage, err := g.completeContextWithUsage(ctx, []map[string]string{
-			{"role": "system", "content": analysisReduceSystemPrompt + "\n\n必须只输出一个 JSON 对象。"},
+			{"role": "system", "content": analysisReducePrompt + "\n\n必须只输出一个 JSON 对象。"},
 			{"role": "user", "content": "请归并以下候选知识卡：\n\n" + candidatesText},
 		}, "object")
 		if err != nil {
@@ -409,6 +414,10 @@ func mergeKnowledgeCards(cards []*KnowledgeCard) *KnowledgeCard {
 	var summaries []string
 	var citations []string
 	seenTags := map[string]bool{}
+	seenQuestions := map[string]bool{}
+	mentionIndex := map[string]int{}
+	chapterIndex := map[string][]int{}
+	quoteIndex := map[string]int{}
 	for _, card := range cards {
 		if card == nil {
 			continue
@@ -421,9 +430,60 @@ func mergeKnowledgeCards(cards []*KnowledgeCard) *KnowledgeCard {
 			citations = appendUnique(citations, card.Summary.Citations...)
 		}
 		merged.KeyPoints = append(merged.KeyPoints, card.KeyPoints...)
-		merged.Chapters = append(merged.Chapters, card.Chapters...)
-		merged.Quotes = append(merged.Quotes, card.Quotes...)
-		merged.SuggestedQuestions = append(merged.SuggestedQuestions, card.SuggestedQuestions...)
+		// 章节与金句保留但去重：同一章节/同一句原文在多个窗口重复出现时只留一条，
+		// 并把引用合并，避免整集卡片出现重复条目。
+		for _, ch := range card.Chapters {
+			key := normalize(ch.Title)
+			if key == "" {
+				continue
+			}
+			// 只有同名且引用重叠的章节才视为同一条（同一窗口内容重复）；
+			// 同名但引用不重叠说明是节目不同位置的同名小节，必须分别保留。
+			duplicate := -1
+			for _, idx := range chapterIndex[key] {
+				if citationsOverlap(merged.Chapters[idx].Citations, ch.Citations) {
+					duplicate = idx
+					break
+				}
+			}
+			if duplicate >= 0 {
+				merged.Chapters[duplicate].Citations = appendUnique(merged.Chapters[duplicate].Citations, ch.Citations...)
+				continue
+			}
+			chapterIndex[key] = append(chapterIndex[key], len(merged.Chapters))
+			merged.Chapters = append(merged.Chapters, ch)
+		}
+		for _, q := range card.Quotes {
+			key := normalize(q.Text)
+			if key == "" {
+				continue
+			}
+			if idx, ok := quoteIndex[key]; ok {
+				merged.Quotes[idx].Citations = appendUnique(merged.Quotes[idx].Citations, q.Citations...)
+				continue
+			}
+			quoteIndex[key] = len(merged.Quotes)
+			merged.Quotes = append(merged.Quotes, q)
+		}
+		for _, m := range card.Mentions {
+			key := strings.ToLower(strings.TrimSpace(m.Name))
+			if key == "" {
+				continue
+			}
+			if idx, ok := mentionIndex[key]; ok {
+				merged.Mentions[idx].Citations = appendUnique(merged.Mentions[idx].Citations, m.Citations...)
+			} else {
+				mentionIndex[key] = len(merged.Mentions)
+				merged.Mentions = append(merged.Mentions, m)
+			}
+		}
+		for _, q := range card.SuggestedQuestions {
+			q = strings.TrimSpace(q)
+			if q != "" && !seenQuestions[q] {
+				seenQuestions[q] = true
+				merged.SuggestedQuestions = append(merged.SuggestedQuestions, q)
+			}
+		}
 		for _, tag := range card.Tags {
 			tag = strings.TrimSpace(tag)
 			if tag != "" && !seenTags[tag] {
@@ -434,6 +494,38 @@ func mergeKnowledgeCards(cards []*KnowledgeCard) *KnowledgeCard {
 	}
 	merged.Summary = CitedText{Text: strings.Join(summaries, "\n\n"), Citations: citations}
 	return merged
+}
+
+// spreadPick 从有序候选中均匀抽取至多 max 项，保持原有顺序。
+// 超长节目按窗口生成的候选必须覆盖整集：直接取前 N 项会让结果只落在前几窗，
+// 也就不能声称覆盖了节目后半段。均匀抽取让首窗与末窗都进入结果。
+func spreadPick[T any](items []T, max int) []T {
+	if max <= 0 || len(items) <= max {
+		return items
+	}
+	out := make([]T, 0, max)
+	for i := 0; i < max; i++ {
+		idx := (i*len(items) + len(items)/2) / max
+		if idx >= len(items) {
+			idx = len(items) - 1
+		}
+		out = append(out, items[idx])
+	}
+	return out
+}
+
+// citationsOverlap 判断两组引用是否有交集（同一证据即视为同一条目）。
+func citationsOverlap(a, b []string) bool {
+	seen := make(map[string]bool, len(a))
+	for _, v := range a {
+		seen[v] = true
+	}
+	for _, v := range b {
+		if seen[v] {
+			return true
+		}
+	}
+	return false
 }
 
 func appendUnique(values []string, additions ...string) []string {
@@ -479,12 +571,16 @@ func (g *GroqProvider) Answer(question string, segments []Segment) (*QAResult, e
 		Cited  []int  `json:"cited"`
 	}
 	if err := parseJSONLoose(content, &resp); err != nil {
-		// 解析失败时退化为直接展示原文，不阻塞回答
-		return &QAResult{Answer: content}, nil
+		// 解析失败时没有可核验引用：不把模型原文当作结论返回（ADR-0008：无来源不给结论）。
+		return &QAResult{}, nil
 	}
-	// 只保留模型实际引用的片段（Phase 7：无引用不附加兜底）
-	result := &QAResult{Answer: resp.Answer, Sources: MapCitedToSources(chunks, resp.Cited)}
-	return result, nil
+	// 只保留模型实际引用的片段（Phase 7：无引用不附加兜底）。
+	// 未引用或引用全部无效时清空答案，由上层按"证据不足"拒答，避免无来源结论。
+	sources := MapCitedToSources(chunks, resp.Cited)
+	if len(sources) == 0 {
+		return &QAResult{}, nil
+	}
+	return &QAResult{Answer: resp.Answer, Sources: sources}, nil
 }
 
 func truncate(s string, n int) string {
@@ -495,28 +591,55 @@ func truncate(s string, n int) string {
 }
 
 // GenerateHighlights 生成高光片段（ADR-0016）。
-// 喂入全部 Segment（不分窗口，因为高光判断需要整集视野）。
+// 短节目单次提交；超长节目按窗口提取候选高光并归并，避免超出单请求 TPM 上限。
+// 每个窗口都必须调用：只有全部窗口都成功，结果才可能覆盖整集（含节目后半段）。
 func (g *GroqProvider) GenerateHighlights(segments []Segment) (*HighlightSet, error) {
 	if len(segments) == 0 {
 		return nil, fmt.Errorf("无 Segment 可供生成高光")
 	}
-	var sb strings.Builder
-	for _, seg := range segments {
-		sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
+	windows := splitAnalysisWindows(segments, longTaskWindowCharBudget)
+	out := &HighlightSet{}
+	seenCite := map[string]bool{}
+	for i, win := range windows {
+		if i > 0 {
+			g.waitBetweenAnalysisWindows()
+		}
+		var sb strings.Builder
+		for _, seg := range win {
+			sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
+		}
+		content, _, model, usage, err := g.completeContextWithUsage(context.Background(), []map[string]string{
+			{"role": "system", "content": highlightSystemPrompt + "\n\n必须只输出一个 JSON 对象，不要输出任何其他文字或 markdown 代码块。"},
+			{"role": "user", "content": "请基于以下全部带编号片段的播客转录稿，选出最值得听的高光区间：\n\n" + sb.String()},
+		}, "object")
+		if err != nil {
+			return nil, err
+		}
+		part := &HighlightSet{}
+		if err := parseJSONLoose(content, part); err != nil {
+			return nil, fmt.Errorf("解析高光片段失败（原始输出: %s）: %w", truncate(content, 200), err)
+		}
+		if model != "" {
+			out.Model = model
+		}
+		out.Usage.InputUnits += usage.InputUnits
+		out.Usage.OutputUnits += usage.OutputUnits
+		out.Usage.RetryCount += usage.RetryCount
+		for _, h := range part.Highlights {
+			key := strings.Join(h.Citations, ",")
+			if key != "" && seenCite[key] {
+				continue
+			}
+			if key != "" {
+				seenCite[key] = true
+			}
+			out.Highlights = append(out.Highlights, h)
+		}
 	}
-	content, _, model, usage, err := g.completeContextWithUsage(context.Background(), []map[string]string{
-		{"role": "system", "content": highlightSystemPrompt + "\n\n必须只输出一个 JSON 对象，不要输出任何其他文字或 markdown 代码块。"},
-		{"role": "user", "content": "请基于以下全部带编号片段的播客转录稿，选出最值得听的高光区间：\n\n" + sb.String()},
-	}, "object")
-	if err != nil {
-		return nil, err
+	if len(windows) > 1 {
+		out.Highlights = spreadPick(out.Highlights, highlightMaxItems)
 	}
-	hs := &HighlightSet{}
-	if err := parseJSONLoose(content, hs); err != nil {
-		return nil, fmt.Errorf("解析高光片段失败（原始输出: %s）: %w", truncate(content, 200), err)
-	}
-	hs.Model, hs.Usage = model, usage
-	return hs, nil
+	return out, nil
 }
 
 // Paraphrase 生成复述讲解（GeneratedDerivative，ADR-0018）。
@@ -555,22 +678,52 @@ func (g *GroqProvider) ReviewQuestions(segments []Segment, limit int) (*Practice
 	if limit <= 0 || limit > 12 {
 		limit = 6
 	}
-	var sb strings.Builder
-	for _, seg := range segments {
-		sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
-	}
-	content, _, model, usage, err := g.completeContextWithUsage(context.Background(), []map[string]string{
-		{"role": "system", "content": practiceReviewSystemPrompt},
-		{"role": "user", "content": fmt.Sprintf("请设计最多 %d 个自我检验问题：\n\n%s", limit, sb.String())},
-	}, "object")
-	if err != nil {
-		return nil, err
-	}
+	windows := splitAnalysisWindows(segments, longTaskWindowCharBudget)
 	set := &PracticeSet{}
-	if err := parseJSONLoose(content, set); err != nil {
-		return nil, fmt.Errorf("解析练习问题失败（原始输出: %s）: %w", truncate(content, 200), err)
+	seenPrompt := map[string]bool{}
+	perWin := limit
+	if len(windows) > 1 {
+		perWin = max(2, (limit+len(windows)-1)/len(windows))
 	}
-	set.Model, set.Usage = model, usage
+	for i, win := range windows {
+		if i > 0 {
+			g.waitBetweenAnalysisWindows()
+		}
+		var sb strings.Builder
+		for _, seg := range win {
+			sb.WriteString(fmt.Sprintf("[%s] %s\n", seg.ID, seg.Text))
+		}
+		content, _, model, usage, err := g.completeContextWithUsage(context.Background(), []map[string]string{
+			{"role": "system", "content": practiceReviewSystemPrompt},
+			{"role": "user", "content": fmt.Sprintf("请设计最多 %d 个自我检验问题：\n\n%s", perWin, sb.String())},
+		}, "object")
+		if err != nil {
+			return nil, err
+		}
+		part := &PracticeSet{}
+		if err := parseJSONLoose(content, part); err != nil {
+			return nil, fmt.Errorf("解析练习问题失败（原始输出: %s）: %w", truncate(content, 200), err)
+		}
+		if model != "" {
+			set.Model = model
+		}
+		set.Usage.InputUnits += usage.InputUnits
+		set.Usage.OutputUnits += usage.OutputUnits
+		set.Usage.RetryCount += usage.RetryCount
+		for _, item := range part.Items {
+			q := strings.TrimSpace(item.Question)
+			if q != "" && seenPrompt[q] {
+				continue
+			}
+			if q != "" {
+				seenPrompt[q] = true
+			}
+			set.Items = append(set.Items, item)
+		}
+	}
+	// 上限在全部窗口调用之后统一裁剪，并均匀抽取：既覆盖节目后半段，
+	// 也不因前几窗先凑满数量而丢掉后面的问题。
+	set.Items = spreadPick(set.Items, limit)
 	return set, nil
 }
 

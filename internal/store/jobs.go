@@ -14,17 +14,22 @@ import (
 // EnqueueJob 创建任务并标记 source 为 queued（乐观锁：仅 unprocessed/failed 可入队）。
 // 返回新 job；若 source 不可入队（已在处理中）返回 nil + nil（调用方视情况处理）。
 func (s *Store) EnqueueJob(ctx context.Context, sourceType models.SourceType, sourceID string, jobType models.JobType) (*models.ProcessingJob, error) {
-	return s.enqueueJob(ctx, sourceType, sourceID, jobType, false)
+	return s.enqueueJob(ctx, sourceType, sourceID, jobType, false, false)
 }
 
 // EnqueueIngestionJob creates a task discovered by an enabled podcast ingestion policy.
 // The origin is preserved through its analyze continuation so automatic intake cannot
 // silently create optional derivative media.
 func (s *Store) EnqueueIngestionJob(ctx context.Context, sourceType models.SourceType, sourceID string, jobType models.JobType) (*models.ProcessingJob, error) {
-	return s.enqueueJob(ctx, sourceType, sourceID, jobType, true)
+	return s.enqueueJob(ctx, sourceType, sourceID, jobType, true, false)
 }
 
-func (s *Store) enqueueJob(ctx context.Context, sourceType models.SourceType, sourceID string, jobType models.JobType, automated bool) (*models.ProcessingJob, error) {
+// RetrySourceTranscription 用新任务显式重试最近一次节目转录。已确认的分块继续复用。
+func (s *Store) RetrySourceTranscription(ctx context.Context, sourceType models.SourceType, sourceID string) (*models.ProcessingJob, error) {
+	return s.enqueueJob(ctx, sourceType, sourceID, models.JobTranscribe, false, true)
+}
+
+func (s *Store) enqueueJob(ctx context.Context, sourceType models.SourceType, sourceID string, jobType models.JobType, automated, resumeTranscription bool) (*models.ProcessingJob, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -52,10 +57,23 @@ func (s *Store) enqueueJob(ctx context.Context, sourceType models.SourceType, so
 		SourceType: sourceType, SourceID: sourceID, JobType: jobType,
 		Status: models.StatusQueued, Automated: automated,
 	}
+	var input, checkpoint, configVersion, configuredProvider, configuredModel string
+	if resumeTranscription {
+		err := tx.QueryRowContext(ctx, `SELECT input_snapshot_json, config_version, configured_provider, configured_model,
+			json_set(json_remove(checkpoint_json,'$.pending'), '$.job_id', ?, '$.origin_job_id',
+			 CASE WHEN json_type(checkpoint_json,'$.result')='object' THEN COALESCE(json_extract(checkpoint_json,'$.origin_job_id'),id) ELSE '' END)
+			FROM processing_jobs WHERE rowid=(SELECT rowid FROM processing_jobs
+			 WHERE source_type=? AND source_id=? AND job_type='transcribe' AND status='failed' ORDER BY rowid DESC LIMIT 1)
+			AND checkpoint_json<>''`, job.ID, string(sourceType), sourceID).
+			Scan(&input, &configVersion, &configuredProvider, &configuredModel, &checkpoint)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("读取上次转录断点: %w", err)
+		}
+	}
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO processing_jobs (id, source_type, source_id, job_type, status, is_automated)
-			 VALUES (?, ?, ?, ?, ?, ?)`,
-		job.ID, string(job.SourceType), job.SourceID, string(job.JobType), string(job.Status), boolToInt(automated))
+		`INSERT INTO processing_jobs (id, source_type, source_id, job_type, status, is_automated, input_snapshot_json, config_version, configured_provider, configured_model, checkpoint_json)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job.ID, string(job.SourceType), job.SourceID, string(job.JobType), string(job.Status), boolToInt(automated), input, configVersion, configuredProvider, configuredModel, checkpoint)
 	if err != nil {
 		return nil, fmt.Errorf("插入 job: %w", err)
 	}

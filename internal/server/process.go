@@ -16,9 +16,9 @@ func (srv *Server) handleProcess(w http.ResponseWriter, r *http.Request) {
 	}
 	sourceType := models.SourceType(r.FormValue("source_type"))
 	sourceID := r.FormValue("source_id")
-	job, err := srv.store.EnqueueJob(r.Context(), sourceType, sourceID, models.JobTranscribe)
+	job, err := srv.store.RetrySourceTranscription(r.Context(), sourceType, sourceID)
 	if err != nil {
-		http.Error(w, "入队失败", http.StatusInternalServerError)
+		http.Error(w, "入队失败："+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	_ = job // SQLite 驱动 worker 循环会领取并处理（ADR-0006）

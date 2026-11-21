@@ -71,6 +71,51 @@ func TestSourceTranscriptionApplicationIsAtomicAndIdempotent(t *testing.T) {
 	}
 }
 
+// TestSourceTranscriptionKeepsOriginalSegmentsAlongsideMergedView 验证合并碎片放在派生视图：
+// 原 Segment 身份写入后不变（Citation 与逐字校验仍指向原文），派生视图同时可读。
+func TestSourceTranscriptionKeepsOriginalSegmentsAlongsideMergedView(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	source := seedEpisodeForArtifact(t, s)
+	job, _ := s.EnqueueJob(ctx, models.SourceEpisode, source, models.JobTranscribe)
+	original := []provider.Segment{
+		{ID: "seg-0001", Start: 0, End: 1.2, Text: "今天我们聊聊"},
+		{ID: "seg-0002", Start: 1.3, End: 2.5, Text: "一致性保障。"},
+	}
+	merged := provider.MergedSegments(original)
+	if len(merged) != 1 {
+		t.Fatalf("夹具应合并为 1 句: %+v", merged)
+	}
+	result := &provider.TranscriptResult{Language: "zh", Text: "今天我们聊聊一致性保障。", Segments: original, MergedSegments: merged}
+	if err := s.CommitSourceTranscription(ctx, job, "groq", "whisper-large-v3", result); err != nil {
+		t.Fatal(err)
+	}
+	av, err := s.GetCurrentVersion(ctx, models.SourceEpisode, source, KindTranscript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload provider.TranscriptPayload
+	if err := json.Unmarshal([]byte(av.Payload), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Segments) != 2 || payload.Segments[1].ID != "seg-0002" {
+		t.Fatalf("原证据分段不得被改写: %+v", payload.Segments)
+	}
+	if len(payload.MergedSegments) != 1 || len(payload.MergedSegments[0].SourceIDs) != 2 {
+		t.Fatalf("派生视图应并存保存并带原始来源: %+v", payload.MergedSegments)
+	}
+	// 引用仍能落到原分段：逐字金句校验以原分段为准。
+	if _, err := provider.ValidateCard(&provider.KnowledgeCard{
+		Title:     "T",
+		Summary:   provider.CitedText{Text: "S", Citations: []string{"seg-0001"}},
+		KeyPoints: []provider.KeyPoint{{Content: "KP", Citations: []string{"seg-0001"}}},
+		Chapters:  []provider.Chapter{{Title: "CH", Citations: []string{"seg-0001"}}},
+		Quotes:    []provider.Quote{{Text: "今天我们聊聊", Citations: []string{"seg-0001"}}},
+	}, payload.Segments); err != nil {
+		t.Fatalf("历史引用必须继续可核验: %v", err)
+	}
+}
+
 func TestSourceASRAudioEstimateFreezesPriceAndSharesBudget(t *testing.T) {
 	s := newTestStore(t)
 	ctx := t.Context()

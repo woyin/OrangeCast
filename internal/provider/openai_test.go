@@ -3,11 +3,13 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -423,8 +425,7 @@ func TestOpenAI_Answer(t *testing.T) {
 	}
 }
 
-// TestOpenAI_Answer_NoValidCited 验证 cited 全无效时兜底第一个 chunk。
-// 覆盖 Answer 中 len(result.Sources)==0 → 追加 chunks[0] 分支。
+// TestOpenAI_Answer_NoValidCited 验证 cited 全无效时不伪造兜底来源（ADR-0008/0018 拒答契约）。
 func TestOpenAI_Answer_NoValidCited(t *testing.T) {
 	srv := newOpenAITestServer(t, `{"answer":"回答","cited":[99]}`) // cited 越界
 	defer srv.Close()
@@ -433,11 +434,8 @@ func TestOpenAI_Answer_NoValidCited(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Answer: %v", err)
 	}
-	if len(res.Sources) == 0 {
-		t.Fatal("cited 无效时应兜底第一个 chunk")
-	}
-	if res.Sources[0].Content != "通胀是物价上升" {
-		t.Errorf("兜底来源应为第一个 chunk，实际 %q", res.Sources[0].Content)
+	if len(res.Sources) != 0 {
+		t.Fatalf("cited 无效时不应伪造兜底 chunk，实际 %+v", res.Sources)
 	}
 }
 
@@ -484,6 +482,81 @@ func TestOpenAI_ChatCompletion_JsonObjectPrompt(t *testing.T) {
 	}
 	if len(result.SelectedKeyPointIDs) != 1 {
 		t.Errorf("应解析出 1 个入选 KeyPoint，实际 %+v", result.SelectedKeyPointIDs)
+	}
+}
+
+// TestOpenAI_WindowedHighlightsAndPracticeCoverWholeProgram 验证 OpenAI 路径：
+// 高光与练习问题都按窗口调用（覆盖节目后半段）、去重、遵守数量上限，用量聚合。
+func TestOpenAI_WindowedHighlightsAndPracticeCoverWholeProgram(t *testing.T) {
+	var segs []Segment
+	for i := 1; i <= 40; i++ {
+		segs = append(segs, Segment{
+			ID:    fmt.Sprintf("seg-%04d", i),
+			Start: float64(i * 60),
+			End:   float64(i*60 + 55),
+			Text:  strings.Repeat("超长节目后半段也需要被高光与练习问题覆盖。", 30),
+		})
+	}
+	var mu sync.Mutex
+	var windows []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		user := ""
+		if len(body.Messages) > 1 {
+			user = body.Messages[1].Content
+		}
+		mu.Lock()
+		windows = append(windows, user)
+		idx := len(windows)
+		mu.Unlock()
+		var content string
+		if strings.Contains(user, "高光区间") {
+			content = fmt.Sprintf(`{"highlights":[{"gist":"高光%d","citations":["seg-%04d"]},{"gist":"重复%d","citations":["seg-%04d"]}]}`, idx, idx*10, idx, idx*10)
+		} else {
+			content = fmt.Sprintf(`{"items":[{"question":"问题%d","citations":["seg-%04d"],"answerHint":"提示"},{"question":"问题%d","citations":["seg-%04d"],"answerHint":"提示"}]}`, idx, idx*10, idx, idx*10)
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"choices":[{"message":{"content":` + mustJSON(content) + `}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}`))
+	}))
+	defer srv.Close()
+
+	o := NewOpenAIProvider("key").WithBaseURL(srv.URL)
+	hs, err := o.GenerateHighlights(segs)
+	if err != nil {
+		t.Fatalf("GenerateHighlights: %v", err)
+	}
+	if len(windows) < 2 {
+		t.Fatalf("超长节目应分多窗调用，实际 %d 次", len(windows))
+	}
+	if len(hs.Highlights) != highlightMaxItems {
+		t.Fatalf("高光数量应受上限 %d 控制，实际 %d", highlightMaxItems, len(hs.Highlights))
+	}
+	if hs.Usage.InputUnits != 7*len(windows) {
+		t.Errorf("高光用量应聚合全部窗口: %+v windows=%d", hs.Usage, len(windows))
+	}
+
+	windowCalls := len(windows)
+	ps, err := o.ReviewQuestions(segs, 4)
+	if err != nil {
+		t.Fatalf("ReviewQuestions: %v", err)
+	}
+	if len(windows)-windowCalls < 2 {
+		t.Fatalf("练习问题也应分多窗调用，实际新增 %d 次", len(windows)-windowCalls)
+	}
+	if len(ps.Items) != 4 {
+		t.Fatalf("练习问题应受 limit 控制，实际 %d", len(ps.Items))
+	}
+	seen := map[string]bool{}
+	for _, item := range ps.Items {
+		if seen[item.Question] {
+			t.Errorf("练习问题应去重: %s", item.Question)
+		}
+		seen[item.Question] = true
 	}
 }
 

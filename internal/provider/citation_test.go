@@ -336,3 +336,112 @@ func TestValidateCard_SummaryMissing(t *testing.T) {
 		t.Fatal("summary 无有效 Citation 应报错")
 	}
 }
+
+// TestCoalesceMicroSegments_PreservesOriginalIdentity 验证碎片合并是派生视图：
+// 原分段 ID 不被改写，派生分段用 SourceIDs 指回被合并的原始分段。
+func TestCoalesceMicroSegments_PreservesOriginalIdentity(t *testing.T) {
+	raw := []Segment{
+		{ID: "seg-0001", Start: 0, End: 1.2, Text: "今天我们聊聊", Speaker: "S1"},
+		{ID: "seg-0002", Start: 1.3, End: 2.5, Text: "分布式系统的", Speaker: "S1"},
+		{ID: "seg-0003", Start: 2.6, End: 4.0, Text: "一致性保障。", Speaker: "S1"},
+		{ID: "seg-0004", Start: 4.2, End: 5.5, Text: "Hello", Speaker: "S2"},
+	}
+	merged := MergedSegments(raw)
+	if len(merged) != 2 {
+		t.Fatalf("应合并为 2 句，实际 %+v", merged)
+	}
+	if merged[0].ID != "seg-0001" || len(merged[0].SourceIDs) != 3 {
+		t.Fatalf("派生分段应带原始来源: %+v", merged[0])
+	}
+	if merged[0].SourceIDs[0] != "seg-0001" || merged[0].SourceIDs[2] != "seg-0003" {
+		t.Errorf("SourceIDs 应按原顺序保留: %v", merged[0].SourceIDs)
+	}
+	if merged[1].ID != "seg-0002" || len(merged[1].SourceIDs) != 1 || merged[1].SourceIDs[0] != "seg-0004" {
+		t.Fatalf("未合并分段应保留自身来源: %+v", merged[1])
+	}
+	// 派生视图不得被分析流程用来替换原始分段：逐字金句校验必须落在原文分段上。
+	if _, err := ValidateCard(&KnowledgeCard{
+		Title:     "T",
+		Summary:   CitedText{Text: "S", Citations: []string{"seg-0001"}},
+		KeyPoints: []KeyPoint{{Content: "KP", Citations: []string{"seg-0001"}}},
+		Chapters:  []Chapter{{Title: "CH", Citations: []string{"seg-0001"}}},
+		Quotes:    []Quote{{Text: "分布式系统的一致性保障。", Citations: []string{"seg-0003"}}},
+	}, raw); err != nil {
+		t.Fatalf("引用必须能落到原始分段: %v", err)
+	}
+	// 原切片必须完全不变：证据身份与既有历史引用仍可读。
+	for i, want := range []string{"seg-0001", "seg-0002", "seg-0003", "seg-0004"} {
+		if raw[i].ID != want || len(raw[i].SourceIDs) != 0 {
+			t.Fatalf("原始分段被改写: %+v", raw[i])
+		}
+	}
+}
+
+// TestMentionsOnlyRealNames 验证提及物只保留通过真实候选引用验证的条目，
+// 且证据（citations）与 AI 解释（note）分别标记。
+func TestMentionsOnlyRealNames(t *testing.T) {
+	card := &KnowledgeCard{
+		Title:     "T",
+		Summary:   CitedText{Text: "S", Citations: []string{"seg-0001"}},
+		KeyPoints: []KeyPoint{{Content: "KP", Citations: []string{"seg-0001"}}},
+		Chapters:  []Chapter{{Title: "CH", Citations: []string{"seg-0001"}}},
+		Mentions: []Mention{
+			{Name: "《思考，快与慢》", Kind: "book", Note: "AI 补充：行为经济学经典", Citations: []string{"seg-0001"}},
+			{Name: "丹尼尔·卡尼曼", Kind: "person", Citations: []string{"seg-0002"}},
+			{Name: "模型编造的书", Kind: "book", Citations: []string{"seg-9999"}},
+			{Name: "无引用概念", Kind: "concept"},
+		},
+	}
+	cleaned, err := ValidateCard(card, testSegments())
+	if err != nil {
+		t.Fatalf("ValidateCard: %v", err)
+	}
+	if len(cleaned.Mentions) != 2 {
+		t.Fatalf("只保留通过引用验证的提及物，实际 %+v", cleaned.Mentions)
+	}
+	if len(cleaned.Mentions[0].Citations) == 0 || cleaned.Mentions[0].Note == "" {
+		t.Fatalf("证据与解释应分别保留: %+v", cleaned.Mentions[0])
+	}
+}
+
+// TestValidateCard_MentionsAndCoalesceMicroSegments 验证提及物清洗与 Whisper 短句合并。
+func TestValidateCard_MentionsAndCoalesceMicroSegments(t *testing.T) {
+	card := &KnowledgeCard{
+		Title:     "T",
+		Summary:   CitedText{Text: "S", Citations: []string{"seg-0001"}},
+		KeyPoints: []KeyPoint{{Content: "KP", Citations: []string{"seg-0001"}}},
+		Chapters:  []Chapter{{Title: "CH", Citations: []string{"seg-0001"}}},
+		Mentions: []Mention{
+			{Name: "《思考，快与慢》", Kind: "BOOK", Note: "行为经济学著作", Citations: []string{"seg-0001"}},
+			{Name: "《思考，快与慢》", Kind: "book", Citations: []string{"seg-0002"}}, // 重复忽略
+			{Name: "未知分类概念", Kind: "other", Citations: []string{"seg-0002"}},
+			{Name: "", Citations: []string{"seg-0001"}},
+			{Name: "无效引用", Citations: []string{"seg-9999"}},
+		},
+	}
+	cleaned, err := ValidateCard(card, testSegments())
+	if err != nil {
+		t.Fatalf("ValidateCard: %v", err)
+	}
+	if len(cleaned.Mentions) != 2 || cleaned.Mentions[0].Kind != "book" || cleaned.Mentions[1].Kind != "concept" {
+		t.Fatalf("mentions 清洗异常: %+v", cleaned.Mentions)
+	}
+
+	raw := []Segment{
+		{ID: "seg-0001", Start: 0, End: 1.2, Text: "今天我们聊聊", Speaker: "S1"},
+		{ID: "seg-0002", Start: 1.3, End: 2.5, Text: "分布式系统的", Speaker: "S1"},
+		{ID: "seg-0003", Start: 2.6, End: 4.0, Text: "一致性保障。", Speaker: "S1"},
+		{ID: "seg-0004", Start: 4.2, End: 5.5, Text: "Hello", Speaker: "S2"},
+		{ID: "seg-0005", Start: 5.6, End: 7.0, Text: "world!", Speaker: "S2"},
+	}
+	merged := CoalesceMicroSegments(raw)
+	if len(merged) != 2 {
+		t.Fatalf("应合并为 2 句，实际 %d: %+v", len(merged), merged)
+	}
+	if merged[0].ID != "seg-0001" || merged[0].Text != "今天我们聊聊分布式系统的一致性保障。" || merged[0].End != 4.0 {
+		t.Errorf("中文短句合并异常: %+v", merged[0])
+	}
+	if merged[1].ID != "seg-0002" || merged[1].Text != "Hello world!" || merged[1].Speaker != "S2" {
+		t.Errorf("英文短句合并异常: %+v", merged[1])
+	}
+}

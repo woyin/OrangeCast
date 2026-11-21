@@ -611,10 +611,15 @@ func (w *Worker) processJob(ctx context.Context, job *models.ProcessingJob) erro
 			return fmt.Errorf("转录远端结果未知，请显式重试；没有自动重发")
 		}
 		if ex.CheckpointJSON != "" {
-			if job.SourceType == "voice_note" {
-				return w.doVoiceASR(ctx, job, &provider.ProviderBundle{})
+			var cp transcriptionCheckpoint
+			if json.Unmarshal([]byte(ex.CheckpointJSON), &cp) != nil || cp.Result != nil || cp.Pending != nil {
+				if job.SourceType == "voice_note" {
+					return w.doVoiceASR(ctx, job, &provider.ProviderBundle{})
+				}
+				return w.doTranscribe(ctx, job, &provider.ProviderBundle{})
 			}
-			return w.doTranscribe(ctx, job, &provider.ProviderBundle{})
+			// A partial checkpoint without an unresolved request needs normal budget,
+			// source policy and provider setup before dispatching the remaining chunks.
 		}
 	}
 
@@ -680,6 +685,15 @@ func (w *Worker) processJob(ctx context.Context, job *models.ProcessingJob) erro
 // doTranscribe：确保 EvidenceAudio 持久化 → 转录 → 存 transcript → 入队 analyze。
 func (w *Worker) doTranscribe(ctx context.Context, job *models.ProcessingJob, bundle *provider.ProviderBundle) error {
 	w.setSourceStatus(ctx, job, models.StatusTranscribing)
+
+	// 0) 节目入口必须先确认转录模型支持时间戳：纯文本模型无法产生 Segment，
+	// 也就无法为知识卡与引用提供可核验时间范围。此时在下载与计费前给出可操作反馈，
+	// 而不是等供应商返回后再报错。个人语音笔记不走本函数，可用纯文本模型。
+	if bundle.Transcription != nil {
+		if tc, err := w.taskConfigFor(job); err == nil && !provider.SupportsTimestamps(bundle.Transcription.Name(), tc.Model) {
+			return provider.TimestampUnsupportedError(bundle.Transcription.Name(), tc.Model)
+		}
+	}
 
 	// 1) 持久化标准化 EvidenceAudio（幂等：已存在且校验通过则复用）
 	evidencePath, err := w.ensureEvidence(ctx, job)
@@ -870,8 +884,15 @@ func (w *Worker) reusableEvidencePath(ctx context.Context, job *models.Processin
 		return "", false
 	}
 	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxTranscriptionUploadBytes {
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 || fi.Size() > maxAudioSize {
 		return "", false
+	}
+	// 旧证据复用条件：文件仍可播放且时长在可处理范围内。是否超过单次上传上限
+	// 不再决定复用——超过时由转录路径分块上传，证据本身不需要重新转码。
+	if fi.Size() > maxTranscriptionUploadBytes {
+		if dur, derr := audioDuration(path); derr != nil || dur <= 0 || dur > maxChunkedEvidenceDurationSeconds {
+			return "", false
+		}
 	}
 	hash, err := filehash.SHA256(path)
 	if err != nil || hash != ev.SHA256 {
@@ -886,6 +907,7 @@ func (w *Worker) transcodeEvidence(ctx context.Context, job *models.ProcessingJo
 	if err != nil {
 		return "", fmt.Errorf("读取音频时长: %w", err)
 	}
+	// 证据音频只按播放音质选择码率；ASR 上传限制由 transcribeAudioPath 分块解决。
 	bitrate, err := evidenceBitrateKbps(duration)
 	if err != nil {
 		return "", err

@@ -166,7 +166,7 @@ func (s *Store) EnqueueIngestionJobWithSnapshot(ctx context.Context, sourceType 
 
 // enqueueJobWithSnapshot 是 enqueueJob 的快照扩展；旧 enqueueJob 走空快照保持兼容。
 func (s *Store) enqueueJobWithSnapshot(ctx context.Context, sourceType models.SourceType, sourceID string, jobType models.JobType, automated bool, inputSnapshotJSON string) (*models.ProcessingJob, error) {
-	job, err := s.enqueueJob(ctx, sourceType, sourceID, jobType, automated)
+	job, err := s.enqueueJob(ctx, sourceType, sourceID, jobType, automated, false)
 	if err != nil || job == nil {
 		return job, err
 	}

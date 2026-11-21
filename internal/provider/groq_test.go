@@ -230,8 +230,8 @@ func TestGroq_AnswerNoChunks(t *testing.T) {
 	}
 }
 
-// TestGroq_AnswerParseFallback 验证 Answer 输出非 JSON 时退化为直接展示原文。
-// 覆盖 Answer 中 parseJSONLoose 失败 → return &QAResult{Answer: content} 分支。
+// TestGroq_AnswerParseFallback 验证 Answer 输出非 JSON 时不给无来源结论。
+// ADR-0008：无法解析出引用就没有可核验来源，答案必须为空，由上层按证据不足拒答。
 func TestGroq_AnswerParseFallback(t *testing.T) {
 	g := NewGroqProvider("key")
 	g.chatCompleteFn = func(messages []map[string]string, jsonMode string) (string, int, error) {
@@ -242,8 +242,26 @@ func TestGroq_AnswerParseFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Answer: %v", err)
 	}
-	if res.Answer != "这不是 JSON 内容" {
-		t.Errorf("解析失败应退化为原文，实际 %q", res.Answer)
+	if res.Answer != "" || len(res.Sources) != 0 || HasReliableSources(res) {
+		t.Errorf("解析失败时不应给出无来源结论，实际 %+v", res)
+	}
+}
+
+// TestGroq_Answer_NoValidCited 验证模型未引用或引用全部无效时不返回答案。
+func TestGroq_Answer_NoValidCited(t *testing.T) {
+	for _, payload := range []string{`{"answer":"没有引用的结论","cited":[]}`, `{"answer":"越界引用","cited":[99]}`} {
+		g := NewGroqProvider("key")
+		g.chatCompleteFn = func(messages []map[string]string, jsonMode string) (string, int, error) {
+			return payload, 200, nil
+		}
+		segs := []Segment{{ID: "seg-0001", Start: 0, End: 5, Text: "通胀是物价上升"}}
+		res, err := g.Answer("通胀是什么", segs)
+		if err != nil {
+			t.Fatalf("Answer: %v", err)
+		}
+		if res.Answer != "" || len(res.Sources) != 0 || HasReliableSources(res) {
+			t.Errorf("无有效引用时不得给出结论（%s），实际 %+v", payload, res)
+		}
 	}
 }
 
@@ -702,5 +720,162 @@ func TestGroq_Transcribe_PassesThroughSpeaker(t *testing.T) {
 	b1, _ := json.Marshal(res.Segments[1])
 	if !strings.Contains(string(b0), `"speaker":"SPEAKER_00"`) || strings.Contains(string(b1), "speaker") {
 		t.Errorf("序列化: %s %s", b0, b1)
+	}
+}
+
+// TestGroq_AnalyzeMultiWindowPreservesChaptersQuotesMentions 验证多窗口归并后保留章节、金句、提及物与问题，且通过 ValidateCard。
+func TestGroq_AnalyzeMultiWindowPreservesChaptersQuotesMentions(t *testing.T) {
+	var segs []Segment
+	for i := 1; i <= 20; i++ {
+		segs = append(segs, Segment{
+			ID:    fmt.Sprintf("seg-%04d", i),
+			Start: float64(i * 10),
+			End:   float64(i*10 + 9),
+			Text:  fmt.Sprintf("第%d段讨论长期复利与证据核验方法论以及系统架构演进实践经验分享，这里包含充足长度以触发多窗口切分机制。", i) + strings.Repeat("架构演进与核验细节说明", 30),
+		})
+	}
+	callIdx := 0
+	g := NewGroqProvider("test-key")
+	g.sleepFn = func(time.Duration) {}
+	g.chatCompleteFn = func(messages []map[string]string, jsonMode string) (string, int, error) {
+		callIdx++
+		if strings.Contains(messages[0]["content"], "播客内容编辑") {
+			return `{"title":"整集归并标题","summary":{"text":"归并摘要","citations":["seg-0001","seg-0018"]},"keyPoints":[{"content":"归并要点","description":"说明","citations":["seg-0001","seg-0018"]}],"chapters":[],"quotes":[],"tags":[]}`, 200, nil
+		}
+		cite := "seg-0001"
+		quote := "第1段讨论长期复利与证据核验方法论"
+		if callIdx > 1 {
+			cite = "seg-0018"
+			quote = "第18段讨论长期复利与证据核验方法论"
+		}
+		return fmt.Sprintf(`{"title":"窗口标题","summary":{"text":"窗口摘要","citations":[%q]},"keyPoints":[{"content":"要点","description":"d","citations":[%q]}],"chapters":[{"title":"章节","gist":"g","citations":[%q]}],"quotes":[{"text":%q,"citations":[%q]}],"mentions":[{"name":"《反脆弱》","kind":"book","note":"提及书籍","citations":[%q]}],"tags":["复利"],"suggestedQuestions":["如何核验？"]}`, cite, cite, cite, quote, cite, cite), 200, nil
+	}
+	res, err := g.Analyze("", segs)
+	if err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	if len(res.Card.Chapters) < 2 || len(res.Card.Quotes) < 2 || len(res.Card.Mentions) != 1 || len(res.Card.SuggestedQuestions) != 1 || len(res.Card.Tags) != 1 {
+		t.Fatalf("多窗口归并丢失字段: %+v", res.Card)
+	}
+	// 归并真正控制要点上限：即使归并模型输出超额，整集卡片也不得超过上限。
+	if len(res.Card.KeyPoints) > knowledgeCardMaxKeyPoints {
+		t.Fatalf("整集要点上限应为 %d，实际 %d", knowledgeCardMaxKeyPoints, len(res.Card.KeyPoints))
+	}
+	if _, err := ValidateCard(res.Card, segs); err != nil {
+		t.Fatalf("归并后的卡片必须通过 ValidateCard: %v", err)
+	}
+}
+
+// TestGroq_WindowCoverageReachesLastWindow 验证高光与练习问题在超长节目上
+// 调用每个窗口（含节目后半段），并在全部窗口完成后才裁剪数量。
+func TestGroq_WindowCoverageReachesLastWindow(t *testing.T) {
+	var segs []Segment
+	for i := 1; i <= 40; i++ {
+		segs = append(segs, Segment{
+			ID:    fmt.Sprintf("seg-%04d", i),
+			Start: float64(i * 60),
+			End:   float64(i*60 + 55),
+			Text:  strings.Repeat("超长节目后半段也必须被高光与练习问题覆盖。", 30),
+		})
+	}
+	windows := splitAnalysisWindows(segs, longTaskWindowCharBudget)
+	if len(windows) < 3 {
+		t.Fatalf("夹具应产生至少 3 个窗口，实际 %d", len(windows))
+	}
+	lastSeg := windows[len(windows)-1][len(windows[len(windows)-1])-1].ID
+
+	g := NewGroqProvider("test-key")
+	g.sleepFn = func(time.Duration) {}
+	highlightCalls, practiceCalls := 0, 0
+	g.chatCompleteFn = func(messages []map[string]string, jsonMode string) (string, int, error) {
+		user := messages[1]["content"]
+		if strings.Contains(user, "高光区间") {
+			highlightCalls++
+			ids := segmentIDsIn(user)
+			return fmt.Sprintf(`{"highlights":[{"gist":"高光%d","citations":[%q]}]}`, highlightCalls, ids[len(ids)-1]), 200, nil
+		}
+		practiceCalls++
+		ids := segmentIDsIn(user)
+		return fmt.Sprintf(`{"items":[{"question":"问题%d","citations":[%q],"answerHint":"提示"}]}`, practiceCalls, ids[len(ids)-1]), 200, nil
+	}
+
+	hs, err := g.GenerateHighlights(segs)
+	if err != nil {
+		t.Fatalf("GenerateHighlights: %v", err)
+	}
+	if highlightCalls != len(windows) {
+		t.Fatalf("高光必须调用全部 %d 个窗口，实际 %d", len(windows), highlightCalls)
+	}
+	if len(hs.Highlights) != min(len(windows), highlightMaxItems) {
+		t.Fatalf("高光数量应受上限控制且覆盖全部窗口: %d / %d", len(hs.Highlights), len(windows))
+	}
+	foundLast := false
+	for _, h := range hs.Highlights {
+		if len(h.Citations) == 1 && h.Citations[0] == lastSeg {
+			foundLast = true
+		}
+	}
+	if !foundLast {
+		t.Fatalf("高光结果必须包含末窗片段 %s: %+v", lastSeg, hs.Highlights)
+	}
+
+	ps, err := g.ReviewQuestions(segs, 6)
+	if err != nil {
+		t.Fatalf("ReviewQuestions: %v", err)
+	}
+	if practiceCalls != len(windows) {
+		t.Fatalf("练习问题必须调用全部 %d 个窗口，实际 %d", len(windows), practiceCalls)
+	}
+	if len(ps.Items) != 6 {
+		t.Fatalf("练习问题应受 limit 控制，实际 %d", len(ps.Items))
+	}
+}
+
+// segmentIDsIn 从提示文本中按出现顺序提取片段 ID。
+func segmentIDsIn(text string) []string {
+	var ids []string
+	for i := 0; i < len(text); i++ {
+		if !strings.HasPrefix(text[i:], "[seg-") {
+			continue
+		}
+		end := strings.IndexByte(text[i:], ']')
+		if end < 0 {
+			break
+		}
+		ids = append(ids, text[i+1:i+end])
+		i += end
+	}
+	return ids
+}
+
+// TestGroq_WindowedHighlightsAndReviewQuestions 验证超长节目高光与练习题自动分窗与去重。
+func TestGroq_WindowedHighlightsAndReviewQuestions(t *testing.T) {
+	var segs []Segment
+	for i := 1; i <= 30; i++ {
+		segs = append(segs, Segment{
+			ID:    fmt.Sprintf("seg-%04d", i),
+			Start: float64(i * 10),
+			End:   float64(i*10 + 9),
+			Text:  strings.Repeat("超长节目转录内容用于覆盖多窗口高光与练习问题提取逻辑。", 22),
+		})
+	}
+	g := NewGroqProvider("test-key")
+	g.sleepFn = func(time.Duration) {}
+	winCalls := 0
+	g.chatCompleteFn = func(messages []map[string]string, jsonMode string) (string, int, error) {
+		winCalls++
+		if strings.Contains(messages[1]["content"], "高光区间") {
+			c := fmt.Sprintf("seg-%04d", winCalls)
+			return fmt.Sprintf(`{"highlights":[{"gist":"高光","citations":[%q]}]}`, c), 200, nil
+		}
+		return fmt.Sprintf(`{"items":[{"question":"问题%d","citations":["seg-0001"],"answerHint":"提示"}]}`, winCalls), 200, nil
+	}
+	hs, err := g.GenerateHighlights(segs)
+	if err != nil || len(hs.Highlights) < 2 {
+		t.Fatalf("多窗口高光异常: %+v %v", hs, err)
+	}
+	ps, err := g.ReviewQuestions(segs, 4)
+	if err != nil || len(ps.Items) < 2 {
+		t.Fatalf("多窗口练习题异常: %+v %v", ps, err)
 	}
 }
