@@ -129,30 +129,36 @@ func decodeEmbeddingVector(blob []byte, dimensions int) ([]float32, error) {
 		return nil, ErrInvalidEditorialState
 	}
 	out := make([]float32, dimensions)
-	if err := decodeEmbeddingVectorInto(blob, out); err != nil {
+	if _, err := decodeEmbeddingVectorInto(blob, out); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
 // Decode into an owned bounded arena; no SQL RawBytes aliases escape the current row.
-func decodeEmbeddingVectorInto(blob []byte, out []float32) error {
+// The largest magnitude is returned so callers that compact the vector quantize it
+// without a second scan of the decoded components.
+func decodeEmbeddingVectorInto(blob []byte, out []float32) (float32, error) {
 	if len(out) < 1 || len(out) > provider.EmbeddingMaxDimensions || len(blob) != len(out)*4 {
-		return ErrInvalidEditorialState
+		return 0, ErrInvalidEditorialState
 	}
 	var norm float64
+	var maxAbs float32
 	for i := range out {
 		v := math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:]))
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return ErrInvalidEditorialState
+			return 0, ErrInvalidEditorialState
 		}
 		out[i] = v
 		norm += float64(v) * float64(v)
+		if a := float32(math.Abs(float64(v))); a > maxAbs {
+			maxAbs = a
+		}
 	}
 	if math.Abs(norm-1) > .0001 {
-		return ErrInvalidEditorialState
+		return 0, ErrInvalidEditorialState
 	}
-	return nil
+	return maxAbs, nil
 }
 
 func (s *Store) commitKnowledgeQueryEmbedding(ctx context.Context, id string, in KnowledgeEmbeddingJobInput, result *provider.EmbeddingResult) error {

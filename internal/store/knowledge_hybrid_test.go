@@ -315,7 +315,7 @@ func TestKnowledgeHybridRetrieveCandidateAndCancellationBounds(t *testing.T) {
 	matrix := &knowledgeEmbeddingMatrix{Objects: 205}
 	for i := 0; i < 205; i++ {
 		matrix.Documents = append(matrix.Documents, semanticDocumentRank{Key: fmt.Sprintf("object:%03d", i), Revision: 1})
-		matrix.Entries = append(matrix.Entries, embeddingMatrixEntry{Key: fmt.Sprintf("object:%03d", i), Revision: 1, Document: i, Vector: []float32{1, 0}})
+		matrix.Entries = append(matrix.Entries, embeddingMatrixEntry{Key: fmt.Sprintf("object:%03d", i), Revision: 1, Document: i, Compact: testCompactSemanticVector(1, 0)})
 	}
 	ranks, err := semanticRanks(t.Context(), matrix, []float32{1, 0})
 	if err != nil || len(ranks) != knowledgeSemanticCandidateLimit || ranks[0].Key != "object:000" {
@@ -326,7 +326,7 @@ func TestKnowledgeHybridRetrieveCandidateAndCancellationBounds(t *testing.T) {
 	if _, err = semanticRanks(ctx, matrix, []float32{1, 0}); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	matrix.Entries[0].Vector = []float32{1}
+	matrix.Entries[0].Compact = testCompactSemanticVector(1)
 	if _, err = semanticRanks(t.Context(), matrix, []float32{1, 0}); !errors.Is(err, ErrInvalidEditorialState) {
 		t.Fatal(err)
 	}

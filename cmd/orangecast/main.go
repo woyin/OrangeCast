@@ -7,9 +7,12 @@
 //   - mcp：只读 MCP 服务（stdio），让 Claude Desktop 等 AI 客户端检索与读取你的资料库。
 //   - tts-check [--text <文本>] [--voice <音色>] [--output <wav>]：解说引擎预检；
 //     给出 --output 时用真实引擎合成一段短句试听（D03）。
+//   - reencode-embeddings [--limit N]：显式本地维护命令；把旧 float32 语义向量按批
+//     改写为紧凑载荷。不随 serve 自动运行，不触发网络或 embedding 调用。
 //
-// 核心逻辑被提取到可测试的 backupCore/restoreCore/ttsCheckCore 函数；main/runBackup/runRestore/runTTSCheck
-// 负责参数解析、配置加载与退出码，便于在单元测试中覆盖分发与错误分支。
+// 核心逻辑被提取到可测试的 backupCore/restoreCore/ttsCheckCore/reencodeCore 函数；
+// main/runBackup/runRestore/runTTSCheck/runReencode 负责参数解析、配置加载与退出码，
+// 便于在单元测试中覆盖分发与错误分支。
 package main
 
 import (
@@ -43,10 +46,12 @@ func main() {
 		runTTSCheck(rest)
 	case "mcp":
 		runMCP()
+	case "reencode-embeddings":
+		runReencode(rest)
 	case "serve", "":
 		runServe()
 	default:
-		fmt.Fprintf(os.Stderr, "未知命令 %q。可用命令：serve（默认）、backup <目标文件>、restore <备份包> [--force]、mcp、tts-check [--output <wav>]\n", cmd)
+		fmt.Fprintf(os.Stderr, "未知命令 %q。可用命令：serve（默认）、backup <目标文件>、restore <备份包> [--force]、mcp、tts-check [--output <wav>]、reencode-embeddings [--limit N]\n", cmd)
 		os.Exit(2)
 	}
 }

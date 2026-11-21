@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -346,17 +345,22 @@ func (s *Store) adoptKnowledgeEmbeddings(ctx context.Context, id string, windows
 		}
 		seen[key] = true
 		var norm float64
-		vectors[i] = make([]byte, 4*len(vec))
-		for j, v := range vec {
+		var maxAbs float32
+		for _, v := range vec {
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
 				return 0, ErrInvalidEditorialState
 			}
 			norm += float64(v) * float64(v)
-			binary.LittleEndian.PutUint32(vectors[i][j*4:], math.Float32bits(v))
+			if a := float32(math.Abs(float64(v))); a > maxAbs {
+				maxAbs = a
+			}
 		}
 		if math.Abs(norm-1) > .0001 {
 			return 0, ErrInvalidEditorialState
 		}
+		// Adopt the versioned compact payload: 4x fewer stored bytes and no
+		// quantize pass on later loads. Rows written earlier stay readable.
+		vectors[i] = encodeStoredSemanticVector(vec, maxAbs)
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {

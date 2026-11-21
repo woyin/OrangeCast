@@ -196,10 +196,17 @@ func TestKnowledgeSemanticParallelScoresExactAndCancelGate(t *testing.T) {
 		vector := make([]float32, len(query))
 		for j := range vector {
 			vector[j] = float32((i+j)%11-5) / 32
-			want[i] += float64(vector[j]) * float64(query[j])
 		}
+		compact := testCompactSemanticVector(vector...)
+		// The query stays float32 and only stored codes lose precision, so the
+		// expected value decodes int8 codes without calling the scoring helper.
+		var sum float32
+		for j, code := range compact.Codes {
+			sum += float32(code) * query[j]
+		}
+		want[i] = float64(sum * compact.Scale)
 		matrix.Documents = append(matrix.Documents, semanticDocumentRank{Key: fmt.Sprint(i), Revision: 1})
-		matrix.Entries = append(matrix.Entries, embeddingMatrixEntry{Vector: vector, Document: i})
+		matrix.Entries = append(matrix.Entries, embeddingMatrixEntry{Compact: compact, Document: i})
 	}
 	got, err := semanticWindowScores(t.Context(), matrix, query)
 	if err != nil || !reflect.DeepEqual(got, want) {
@@ -214,7 +221,7 @@ func TestKnowledgeSemanticParallelScoresExactAndCancelGate(t *testing.T) {
 	if runtime.GOMAXPROCS(0) > 1 && !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
-	matrix.Entries[len(matrix.Entries)-1].Vector = []float32{1}
+	matrix.Entries[len(matrix.Entries)-1].Compact = testCompactSemanticVector(1)
 	if _, err = semanticWindowScores(t.Context(), matrix, query); !errors.Is(err, ErrInvalidEditorialState) {
 		t.Fatal(err)
 	}

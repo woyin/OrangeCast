@@ -78,6 +78,7 @@ func runServe() {
 	srv.StartAutomaticDiscovery(workerCtx)
 	srv.StartKnowledgeArticles(workerCtx)
 	srv.StartLearningReviews(workerCtx)
+	go reportKnowledgePrewarm(workerCtx, s.PrewarmKnowledgeEmbeddingMatrixReport, log.Printf)
 	// 运行期清理：过期会话与登录限流记录（启动即清理一次，之后每小时）。
 	go runPeriodicCleanup(workerCtx, runtimeCleanupInterval, func(ctx context.Context) error {
 		srv.CleanupLoginLimiter()
@@ -111,6 +112,31 @@ func runServe() {
 	if err := httpServer.Shutdown(ctx); err != nil {
 		log.Printf("HTTP 服务关闭失败: %v", err)
 	}
+}
+
+// prewarmKnowledge 抽象启动期语义索引预热调用，便于测试预热账目分支。
+type prewarmKnowledge func(context.Context) (*store.EmbeddingPrewarmReport, error)
+
+// reportKnowledgePrewarm 记录启动期语义索引预热结局：取消、失败、无已授权索引、
+// 质量门禁跳过与成功。跳过只写各自原因，不与成功混淆。
+func reportKnowledgePrewarm(ctx context.Context, prewarm prewarmKnowledge, logf func(string, ...any)) {
+	report, err := prewarm(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	if err != nil {
+		logf("语义索引预热跳过: %v", err)
+		return
+	}
+	if report == nil {
+		return
+	}
+	if report.Skipped != "" {
+		logf("语义索引预热跳过: %s", report.Skipped)
+		return
+	}
+	// 预热只改善首次检索的 warm 路径，冷加载延迟仍需单独测量。
+	logf("语义索引预热完成: 窗口=%d 对象=%d 编码=%s 用时=%s", report.Windows, report.Objects, report.Encoding, report.Duration.Round(time.Millisecond))
 }
 
 // runtimeCleanupInterval 运行期清理周期：过期会话与登录限流记录。

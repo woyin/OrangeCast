@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,12 +15,20 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/woyin/orangecast/internal/provider"
 )
 
 const knowledgeSemanticCandidateLimit = 200
 
 // KnowledgeFusionVersion binds quality reports to the actual ranking policy.
 const KnowledgeFusionVersion = "rrf-k60-lexical-prefix-v2"
+
+// semanticVectorEncoding names the compact in-memory vector form. Quality reports
+// bind to it because int8 codes make similarity scores approximate: the exact
+// float32 dot product is only reproduced to within one quantization step.
+const semanticVectorEncoding = "int8-per-vector-scale-v1"
 
 var errEmbeddingCapacity = errors.New("embedding matrix exceeds capacity")
 
@@ -27,8 +37,100 @@ type embeddingMatrixEntry struct {
 	Key              string
 	Revision, Window int
 	Document         int
-	Vector           []float32
+	Compact          compactSemanticVector
 }
+
+// compactSemanticVector stores one unit-normalized window as int8 codes plus a
+// single scale, so the cached matrix keeps 1 byte per dimension instead of 4.
+// Codes decode at scoring time; rows written in the older float32 layout are still
+// readable and are quantized while loading.
+type compactSemanticVector struct {
+	Codes []int8
+	Scale float32
+}
+
+// encodeSemanticVector quantizes validated components into dst. maxAbs is the
+// largest magnitude of values; it fixes the int8 range so every window keeps full
+// precision independently of the corpus. Rounding is inlined because this runs
+// once per dimension during cold loading.
+func encodeSemanticVector(dst []int8, values []float32, maxAbs float32) compactSemanticVector {
+	inverse := float32(127 / float64(maxAbs))
+	for i, v := range values {
+		scaled := v * inverse
+		// Add half a step with the sign of scaled, then truncate: branchless
+		// rounding keeps this loop predictable for mixed-sign components.
+		half := math.Float32frombits(math.Float32bits(scaled)&(1<<31) | 0x3f000000)
+		dst[i] = int8(int32(scaled + half))
+	}
+	return compactSemanticVector{Codes: dst, Scale: 1 / inverse}
+}
+
+// compactSemanticScore reproduces the cosine numerator from int8 codes. The query
+// stays float32 and the sum stays float32: single-precision accumulation is
+// measurably faster and its error stays below one quantization step.
+func compactSemanticScore(vector compactSemanticVector, query []float32) float64 {
+	var sum float32
+	for j, code := range vector.Codes {
+		sum += float32(code) * query[j]
+	}
+	return float64(sum * vector.Scale)
+}
+
+// The stored column keeps a versioned compact payload next to the original
+// float32 layout: rows written before this encoding stay readable, so an existing
+// index needs no migration or backfill.
+var semanticVectorMagic = [4]byte{'O', 'C', 'V', '1'}
+
+const semanticVectorHeaderBytes = 4 + 2 + 4 + 4
+
+// encodeStoredSemanticVector freezes a validated unit vector as the compact row
+// payload: magic, dimensions, scale, original norm and int8 codes.
+func encodeStoredSemanticVector(values []float32, maxAbs float32) []byte {
+	compact := encodeSemanticVector(make([]int8, len(values)), values, maxAbs)
+	var norm float64
+	for _, v := range values {
+		norm += float64(v) * float64(v)
+	}
+	blob := make([]byte, semanticVectorHeaderBytes+len(values))
+	copy(blob, semanticVectorMagic[:])
+	binary.LittleEndian.PutUint16(blob[4:], uint16(len(values)))
+	binary.LittleEndian.PutUint32(blob[6:], math.Float32bits(compact.Scale))
+	binary.LittleEndian.PutUint32(blob[10:], math.Float32bits(float32(norm)))
+	for i, code := range compact.Codes {
+		blob[semanticVectorHeaderBytes+i] = byte(code)
+	}
+	return blob
+}
+
+// decodeStoredSemanticVector validates a compact row into dst. The recorded norm
+// keeps the same admission check as the float32 layout, and the code squares must
+// reproduce it within one quantization budget.
+func decodeStoredSemanticVector(blob []byte, dst []int8) (compactSemanticVector, error) {
+	dimensions := len(dst)
+	if dimensions < 1 || dimensions > provider.EmbeddingMaxDimensions || len(blob) != semanticVectorHeaderBytes+dimensions || int(binary.LittleEndian.Uint16(blob[4:])) != dimensions {
+		return compactSemanticVector{}, ErrInvalidEditorialState
+	}
+	scale := math.Float32frombits(binary.LittleEndian.Uint32(blob[6:]))
+	norm := math.Float32frombits(binary.LittleEndian.Uint32(blob[10:]))
+	if !(scale > 0) || math.IsInf(float64(scale), 0) || math.IsNaN(float64(norm)) || math.IsInf(float64(norm), 0) || math.Abs(float64(norm)-1) > .0001 {
+		return compactSemanticVector{}, ErrInvalidEditorialState
+	}
+	var squares int64
+	for i := range dst {
+		dst[i] = int8(blob[semanticVectorHeaderBytes+i])
+		squares += int64(dst[i]) * int64(dst[i])
+	}
+	if math.Abs(float64(scale)*float64(scale)*float64(squares)-float64(norm)) > .001 {
+		return compactSemanticVector{}, ErrInvalidEditorialState
+	}
+	return compactSemanticVector{Codes: dst, Scale: scale}, nil
+}
+
+// storedSemanticVector reports whether a row uses the compact payload.
+func storedSemanticVector(blob []byte, dimensions int) bool {
+	return len(blob) == semanticVectorHeaderBytes+dimensions && bytes.Equal(blob[:4], semanticVectorMagic[:])
+}
+
 type knowledgeEmbeddingMatrix struct {
 	CacheKey  string
 	Entries   []embeddingMatrixEntry
@@ -149,11 +251,16 @@ func (s *Store) loadEmbeddingMatrix(ctx context.Context, cfg *KnowledgeEmbedding
 	if err != nil {
 		return nil, err
 	}
-	// Decode each row once, avoiding a retained second full 400MiB blob corpus.
+	// Decode each row once into a bounded scratch vector.
 	// No unsafe aliasing: the SQL driver's reusable buffer never enters the cache.
 	matrix := &knowledgeEmbeddingMatrix{CacheKey: key, Entries: make([]embeddingMatrixEntry, 0, globalWindows)}
 	objects := make(map[string]int, globalWindows)
-	var vectorArena []float32
+	// Rows hold either the compact payload or the older float32 layout. The float32
+	// path decodes into one bounded scratch vector, validates it, and quantizes into
+	// the cached int8 arena; retaining the float32 corpus here would cost 4x the
+	// memory for no extra ranking information.
+	scratch := make([]float32, cfg.Dimensions)
+	var codeArena []int8
 	for rows.Next() {
 		if len(matrix.Entries)%256 == 0 && ctx.Err() != nil {
 			rows.Close()
@@ -170,7 +277,7 @@ func (s *Store) loadEmbeddingMatrix(ctx context.Context, cfg *KnowledgeEmbedding
 			rows.Close()
 			return nil, ErrInvalidEditorialState
 		}
-		if len(vectorArena) < dimensions {
+		if len(codeArena) < dimensions {
 			windows := 256
 			if remaining := globalWindows - len(matrix.Entries); remaining < windows {
 				windows = remaining
@@ -178,15 +285,23 @@ func (s *Store) loadEmbeddingMatrix(ctx context.Context, cfg *KnowledgeEmbedding
 			if windows < 1 {
 				windows = 1
 			}
-			vectorArena = make([]float32, windows*dimensions)
+			codeArena = make([]int8, windows*dimensions)
 		}
-		item.Vector = vectorArena[:dimensions:dimensions]
-		vectorArena = vectorArena[dimensions:]
-		err = decodeEmbeddingVectorInto(blob, item.Vector)
+		codes := codeArena[:dimensions:dimensions]
+		if storedSemanticVector(blob, dimensions) {
+			item.Compact, err = decodeStoredSemanticVector(blob, codes)
+		} else {
+			var maxAbs float32
+			maxAbs, err = decodeEmbeddingVectorInto(blob, scratch)
+			if err == nil {
+				item.Compact = encodeSemanticVector(codes, scratch, maxAbs)
+			}
+		}
 		if err != nil {
 			rows.Close()
 			return nil, err
 		}
+		codeArena = codeArena[dimensions:]
 		document, exists := objects[item.Key]
 		if !exists {
 			document = len(matrix.Documents)
@@ -283,14 +398,10 @@ func semanticWindowScores(ctx context.Context, matrix *knowledgeEmbeddingMatrix,
 				return ctx.Err()
 			}
 			entry := matrix.Entries[i]
-			if len(entry.Vector) != len(query) || entry.Document < 0 || entry.Document >= len(matrix.Documents) {
+			if len(entry.Compact.Codes) != len(query) || entry.Document < 0 || entry.Document >= len(matrix.Documents) {
 				return ErrInvalidEditorialState
 			}
-			var dot float64
-			for j, v := range entry.Vector {
-				dot += float64(v) * float64(query[j])
-			}
-			scores[i] = dot
+			scores[i] = compactSemanticScore(entry.Compact, query)
 		}
 		return nil
 	}
@@ -559,4 +670,65 @@ func protectKnowledgeLexicalRanks(ranks []fusedKnowledgeRank, lexical []Knowledg
 		}
 	}
 	return out
+}
+
+// EmbeddingPrewarmReport records what startup prewarming actually loaded, and why
+// it stopped. A prewarmed matrix is the warm path; it never counts as a cold load.
+type EmbeddingPrewarmReport struct {
+	ConfigID string
+	Skipped  string
+	Encoding string
+	Objects  int
+	Windows  int
+	Duration time.Duration
+}
+
+// PrewarmKnowledgeEmbeddingMatrix 保留启动期只关心错误的调用约定；需要预热账目时用
+// PrewarmKnowledgeEmbeddingMatrixReport。
+func (s *Store) PrewarmKnowledgeEmbeddingMatrix(ctx context.Context) error {
+	_, err := s.PrewarmKnowledgeEmbeddingMatrixReport(ctx)
+	return err
+}
+
+// PrewarmKnowledgeEmbeddingMatrixReport 在服务启动后异步预热当前授权、已准入且通过质量
+// 报告的语义向量矩阵，降低首次检索的加载延迟。无已授权索引时返回 nil 报告；语义检索未准入
+// 或报告失效时返回带 Skipped 原因的报告且不加载向量，因此预热不会绕过质量门禁。
+func (s *Store) PrewarmKnowledgeEmbeddingMatrixReport(ctx context.Context) (*EmbeddingPrewarmReport, error) {
+	started := time.Now()
+	var id string
+	err := s.DB.QueryRowContext(ctx, `SELECT id FROM knowledge_embedding_configs WHERE enabled=1 ORDER BY updated_at DESC LIMIT 1`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := s.GetKnowledgeEmbeddingConfig(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	report := &EmbeddingPrewarmReport{ConfigID: cfg.ID, Encoding: semanticVectorEncoding}
+	if !cfg.SemanticEnabled {
+		report.Skipped = "语义检索未通过质量准入并开启；不预热向量矩阵。"
+		return report, nil
+	}
+	if _, reason, gerr := s.KnowledgeEmbeddingQualityGate(ctx, cfg.ID); gerr != nil {
+		return nil, gerr
+	} else if reason != "" {
+		report.Skipped = reason
+		return report, nil
+	}
+	epoch, err := s.embeddingEpoch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	matrix, err := s.embeddingMatrixFor(ctx, cfg, KnowledgeSearchQuery{}, epoch)
+	if err != nil {
+		return nil, err
+	}
+	report.Windows, report.Objects, report.Duration = len(matrix.Entries), matrix.Objects, time.Since(started)
+	return report, nil
 }

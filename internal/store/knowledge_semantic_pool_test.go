@@ -70,14 +70,18 @@ func TestKnowledgeSemanticExactTopMatchesFullSort(t *testing.T) {
 			if (i+window)%5 == 0 {
 				vector[1] = -vector[1]
 			}
-			matrix.Entries = append(matrix.Entries, embeddingMatrixEntry{Key: key, Revision: 1, Window: window, Document: i, Vector: vector})
-			var score float64
-			for j, v := range vector {
-				score += float64(v) * float64(query[j])
+			compact := testCompactSemanticVector(vector...)
+			matrix.Entries = append(matrix.Entries, embeddingMatrixEntry{Key: key, Revision: 1, Window: window, Document: i, Compact: compact})
+			// Expected scores decode the stored int8 codes independently of the
+			// scoring helper, so the heap and tie-break order are still verified.
+			var score float32
+			for j, code := range compact.Codes {
+				score += float32(code) * query[j]
 			}
+			var decoded = float64(score * compact.Scale)
 			old, exists := best[key]
-			if !exists || score > old.Score {
-				best[key] = semanticDocumentRank{Key: key, Revision: 1, Score: score}
+			if !exists || decoded > old.Score {
+				best[key] = semanticDocumentRank{Key: key, Revision: 1, Score: decoded}
 			}
 		}
 	}
@@ -111,7 +115,7 @@ func TestKnowledgeSemanticExactTopMatchesFullSort(t *testing.T) {
 		t.Fatal("invalid document index accepted")
 	}
 	matrix.Entries[0].Document = 0
-	matrix.Entries[0].Vector = []float32{1}
+	matrix.Entries[0].Compact = testCompactSemanticVector(1)
 	if _, err = semanticRanks(t.Context(), matrix, query); err == nil {
 		t.Fatal("bad dimensions accepted")
 	}

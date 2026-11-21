@@ -200,7 +200,9 @@ func embeddingQualityIdentity(ctx context.Context, q reviewReader, id string) (s
 	if err != nil {
 		return "", err
 	}
-	payload, _ := json.Marshal([]any{runtimeIdentity, understandings, cfg.ID, cfg.ConnectionID, cfg.Provider, cfg.Model, cfg.Dimensions, cfg.Unit, cfg.Enabled, cfg.Revision, cfg.WindowCapacity, index, del, price, updated, KnowledgeFusionVersion})
+	// semanticVectorEncoding binds the report to the compact scoring form, so a
+	// measurement taken on another form cannot authorize retrieval.
+	payload, _ := json.Marshal([]any{runtimeIdentity, understandings, semanticVectorEncoding, cfg.ID, cfg.ConnectionID, cfg.Provider, cfg.Model, cfg.Dimensions, cfg.Unit, cfg.Enabled, cfg.Revision, cfg.WindowCapacity, index, del, price, updated, KnowledgeFusionVersion})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:]), nil
 }
