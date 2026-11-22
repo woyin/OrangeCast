@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -575,88 +578,75 @@ func TestParseTTSCheckArgs(t *testing.T) {
 	}
 }
 
-// TestTTSCheckCore_Unavailable D03：引擎不可用时预检显式报错，不落文件。
+// TestTTSCheckCore_Unavailable 未配置凭证时预检显式报错，不落文件。
 func TestTTSCheckCore_Unavailable(t *testing.T) {
-	cfg := &config.Config{
-		KokoroBinary:         "definitely-not-a-real-binary-xyz",
-		KokoroVoice:          "zf_xiaobei",
-		KokoroLanguage:       "zh",
-		KokoroTimeoutSeconds: 120,
-	}
+	cfg := &config.Config{TTSVoice: "Kore", TTSTimeoutSeconds: 120, TTSMaxChars: 600}
 	if _, err := ttsCheckCore(cfg, ttsCheckOptions{output: filepath.Join(t.TempDir(), "o.wav")}); err == nil {
-		t.Fatal("引擎不可用应报错")
+		t.Fatal("缺少 TTS_API_KEY/TTS_MODEL 应报错")
 	}
 }
 
-// TestTTSCheckCore_SuccessPaths D03：预检与真实合成两条成功路径。
-// KOKORO_BINARY 指向假引擎脚本（--output 位置写文件），不依赖真实引擎。
+// TestTTSCheckCore_SuccessPaths 用本地 httptest 代替真实供应商：
+// 预检不发请求，试听只发一次，音色覆盖生效。
 func TestTTSCheckCore_SuccessPaths(t *testing.T) {
 	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-kokoro")
-	// 假引擎：把 --text 参数写到 --output 指定的文件（$6）。
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf \"%s\" \"$2\" > \"$6\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cfg := &config.Config{
-		KokoroBinary:         script,
-		KokoroVoice:          "zf_xiaobei",
-		KokoroLanguage:       "zh",
-		KokoroTimeoutSeconds: 30,
-	}
-	// 仅预检：不落文件。
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.Header.Get("x-goog-api-key") != "test-key" {
+			t.Errorf("请求应带 TTS_API_KEY")
+		}
+		wav := make([]byte, 108)
+		copy(wav[0:4], "RIFF")
+		copy(wav[8:12], "WAVE")
+		copy(wav[12:16], "fmt ")
+		copy(wav[36:40], "data")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"steps": []any{map[string]any{"type": "model_output", "content": []any{map[string]any{"type": "audio", "data": base64.StdEncoding.EncodeToString(wav)}}}},
+		})
+	}))
+	defer srv.Close()
+	cfg := &config.Config{TTSAPIKey: "test-key", TTSModel: "gemini-tts-x", TTSVoice: "Kore", TTSBaseURL: srv.URL, TTSTimeoutSeconds: 30, TTSMaxChars: 600}
 	summary, err := ttsCheckCore(cfg, ttsCheckOptions{})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !strings.Contains(summary, "预检通过") {
+		t.Fatalf("预检应通过: %q %v", summary, err)
 	}
-	if !strings.Contains(summary, "预检通过") || !strings.Contains(summary, "配置一致") {
-		t.Fatalf("预检结论不符: %s", summary)
+	if hits != 0 {
+		t.Fatalf("仅预检不得发起请求，实际 %d", hits)
 	}
-	// 预检 + 试听：默认样本，产物存在且非空。
 	out := filepath.Join(dir, "audition.wav")
 	summary2, err := ttsCheckCore(cfg, ttsCheckOptions{output: out})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(summary2, "试听完成") || !strings.Contains(summary2, "AI 解说") == true {
-		_ = summary2
+	if hits != 1 {
+		t.Fatalf("试听应只发一次请求，实际 %d", hits)
 	}
-	info, err := os.Stat(out)
-	if err != nil || info.Size() == 0 {
+	if !strings.Contains(summary2, "试听完成") || !strings.Contains(summary2, "gemini-tts-x") {
+		t.Fatalf("试听结论不符: %s", summary2)
+	}
+	if info, err := os.Stat(out); err != nil || info.Size() == 0 {
 		t.Fatalf("试听产物应为非空文件: %v", err)
 	}
-	if !strings.Contains(summary2, "zf_xiaobei") {
-		t.Fatalf("试听结论应含音色: %s", summary2)
-	}
-	// 音色覆盖：--voice 显式传 zm_yunyang。
-	out2 := filepath.Join(dir, "audition2.wav")
-	summary3, err := ttsCheckCore(cfg, ttsCheckOptions{voice: "zm_yunyang", output: out2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(summary3, "zm_yunyang") {
-		t.Fatalf("音色覆盖应生效: %s", summary3)
+	summary3, err := ttsCheckCore(cfg, ttsCheckOptions{voice: "Puck", output: filepath.Join(dir, "a2.wav")})
+	if err != nil || !strings.Contains(summary3, "Puck") {
+		t.Fatalf("音色覆盖应生效: %s %v", summary3, err)
 	}
 }
 
-// TestTTSCheckCore_SynthFailure D03：合成失败（引擎产出为空）时显式报错。
+// TestTTSCheckCore_SynthFailure 响应没有音频块时显式报错。
 func TestTTSCheckCore_SynthFailure(t *testing.T) {
-	dir := t.TempDir()
-	script := filepath.Join(dir, "empty-kokoro")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cfg := &config.Config{
-		KokoroBinary:         script,
-		KokoroVoice:          "af_heart",
-		KokoroLanguage:       "en",
-		KokoroTimeoutSeconds: 30,
-	}
-	if _, err := ttsCheckCore(cfg, ttsCheckOptions{output: filepath.Join(dir, "o.wav")}); err == nil {
-		t.Fatal("空产物应报错")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"steps":[]}`))
+	}))
+	defer srv.Close()
+	cfg := &config.Config{TTSAPIKey: "k", TTSModel: "m", TTSVoice: "Kore", TTSBaseURL: srv.URL, TTSTimeoutSeconds: 30}
+	if _, err := ttsCheckCore(cfg, ttsCheckOptions{output: filepath.Join(t.TempDir(), "o.wav")}); err == nil {
+		t.Fatal("无音频块应报错")
 	}
 }
 
-// TestRunTTSCheck_EngineUnavailableExits D03：引擎不可用时 runTTSCheck 退出码 1。
+// TestRunTTSCheck_EngineUnavailableExits 未配置 TTS 凭证时 runTTSCheck 退出码 1。
 func TestRunTTSCheck_EngineUnavailableExits(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		cmd := exec.Command(os.Args[0], "-test.run=TestRunTTSCheck_EngineUnavailableExits")
@@ -664,11 +654,12 @@ func TestRunTTSCheck_EngineUnavailableExits(t *testing.T) {
 			"GO_WANT_HELPER_PROCESS=1",
 			"SESSION_SECRET=test",
 			"DATA_DIR="+t.TempDir(),
-			"KOKORO_BINARY=definitely-not-a-real-binary-xyz",
+			"TTS_API_KEY=",
+			"TTS_MODEL=",
 		)
 		err := cmd.Run()
 		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
-			t.Fatalf("引擎不可用应退出码 1，实际 %v", err)
+			t.Fatalf("缺少凭证应退出码 1，实际 %v", err)
 		}
 		return
 	}

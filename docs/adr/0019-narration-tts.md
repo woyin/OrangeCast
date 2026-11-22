@@ -1,6 +1,6 @@
 # ADR-0019：Narration 解说音轨——为 Highlight 引入 TTS
 
-状态：已确认
+状态：已被取代（2026-11：解说引擎从自托管 Kokoro 换成 Gemini TTS；本文的信息分层与「AI 解说」听觉分级规则仍然适用）
 日期：2026-08-08
 关联：推翻 ADR-0016 第 5 节"明确拒绝 TTS 朗读"的决定；在 ADR-0018 信息分层（PrimarySource / Derivative / CitedDerivative / GeneratedDerivative）之上扩展。
 

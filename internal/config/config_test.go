@@ -142,42 +142,57 @@ func TestEnsureDirs_Error(t *testing.T) {
 	}
 }
 
-// TestLoad_KokoroNarrationConfig D03：解说引擎配置解析与默认值。
-func TestLoad_KokoroNarrationConfig(t *testing.T) {
+// TestLoad_TTSConfig 验证 Gemini TTS 配置解析与默认值（TTS_MODEL / TTS_API_KEY 等）。
+func TestLoad_TTSConfig(t *testing.T) {
 	os.Setenv("SESSION_SECRET", "test-secret")
 	defer os.Unsetenv("SESSION_SECRET")
-	// 默认：PATH 查找 kokoro、英文音色、120s 超时。
-	t.Setenv("KOKORO_BINARY", "")
-	t.Setenv("KOKORO_VOICE", "")
-	t.Setenv("KOKORO_LANGUAGE", "")
-	os.Unsetenv("KOKORO_TIMEOUT_SECONDS")
+	// 默认：无凭证即不可用；音色 Kore、120s 超时、单次 600 字、每来源 1 次调用。
+	t.Setenv("TTS_MODEL", "")
+	t.Setenv("TTS_API_KEY", "")
+	t.Setenv("TTS_VOICE", "")
+	t.Setenv("TTS_STYLE", "")
+	t.Setenv("TTS_BASE_URL", "")
+	os.Unsetenv("TTS_TIMEOUT_SECONDS")
+	os.Unsetenv("TTS_MAX_CHARS")
+	os.Unsetenv("TTS_MAX_CALLS_PER_SOURCE")
 	c, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.KokoroBinary != "kokoro" || c.KokoroVoice != "af_heart" || c.KokoroLanguage != "en" || c.KokoroTimeoutSeconds != 120 {
+	if c.TTSModel != "" || c.TTSAPIKey != "" || c.TTSVoice != "Kore" || c.TTSTimeoutSeconds != 120 || c.TTSMaxChars != 600 || c.TTSCallsPerSource != 1 {
 		t.Fatalf("默认值不符: %+v", c)
 	}
-	// 显式配置：中文运行时（scripts/kokoro 包装 + 中文音色 + 30s 超时）。
-	t.Setenv("KOKORO_BINARY", "scripts/kokoro")
-	t.Setenv("KOKORO_VOICE", "zf_xiaobei")
-	t.Setenv("KOKORO_LANGUAGE", "zh")
-	t.Setenv("KOKORO_TIMEOUT_SECONDS", "30")
+	if !strings.HasPrefix(c.TTSBaseURL, "https://generativelanguage.googleapis.com") {
+		t.Fatalf("默认端点不符: %q", c.TTSBaseURL)
+	}
+	// 显式配置。
+	t.Setenv("TTS_MODEL", "gemini-3.8-flash-lite-tts")
+	t.Setenv("TTS_API_KEY", "test-key")
+	t.Setenv("TTS_VOICE", "Puck")
+	t.Setenv("TTS_STYLE", "calm and informative")
+	t.Setenv("TTS_BASE_URL", "https://example.test/")
+	t.Setenv("TTS_TIMEOUT_SECONDS", "30")
+	t.Setenv("TTS_MAX_CHARS", "300")
+	t.Setenv("TTS_MAX_CALLS_PER_SOURCE", "2")
 	c2, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c2.KokoroBinary != "scripts/kokoro" || c2.KokoroVoice != "zf_xiaobei" || c2.KokoroLanguage != "zh" || c2.KokoroTimeoutSeconds != 30 {
+	if c2.TTSModel != "gemini-3.8-flash-lite-tts" || c2.TTSAPIKey != "test-key" || c2.TTSVoice != "Puck" ||
+		c2.TTSStyle != "calm and informative" || c2.TTSBaseURL != "https://example.test" ||
+		c2.TTSTimeoutSeconds != 30 || c2.TTSMaxChars != 300 || c2.TTSCallsPerSource != 2 {
 		t.Fatalf("显式配置不符: %+v", c2)
 	}
-	// 非法超时回退默认 120s。
-	t.Setenv("KOKORO_TIMEOUT_SECONDS", "not-a-number")
+	// 非法数值回退默认，不静默归零。
+	t.Setenv("TTS_TIMEOUT_SECONDS", "not-a-number")
+	t.Setenv("TTS_MAX_CHARS", "0")
+	t.Setenv("TTS_MAX_CALLS_PER_SOURCE", "-3")
 	c3, err := Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c3.KokoroTimeoutSeconds != 120 {
-		t.Fatalf("非法超时应回退 120: %d", c3.KokoroTimeoutSeconds)
+	if c3.TTSTimeoutSeconds != 120 || c3.TTSMaxChars != 600 || c3.TTSCallsPerSource != 1 {
+		t.Fatalf("非法数值应回退默认: %+v", c3)
 	}
 }
 

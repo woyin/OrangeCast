@@ -52,7 +52,14 @@ type Config struct {
 	BackupDir                                string   // 备份输出目录（DATA_DIR/backups）
 	NarrationDir                             string   // Narration 解说音轨目录（DATA_DIR/narrations，ADR-0019）
 	ClipDir                                  string   // 高光片段音频目录（DATA_DIR/clips，按源音频 sha256 缓存）
-	KokoroBinary                             string   // Kokoro TTS 二进制路径（默认 PATH 查找 kokoro，ADR-0019）
+	TTSAPIKey                                string   // Gemini TTS 的 API key（TTS_API_KEY；为空则解说音轨不可用）
+	TTSModel                                 string   // Gemini TTS 模型（TTS_MODEL，例如 gemini-3.8-flash-lite-tts）
+	TTSVoice                                 string   // 默认音色（TTS_VOICE，默认 Kore）
+	TTSStyle                                 string   // 朗读风格（TTS_STYLE，可选）
+	TTSBaseURL                               string   // 端点（TTS_BASE_URL，默认 generativelanguage.googleapis.com）
+	TTSTimeoutSeconds                        int      // 单次合成超时秒数（TTS_TIMEOUT_SECONDS，默认 120）
+	TTSMaxChars                              int      // 单次请求字符预算（TTS_MAX_CHARS，默认 600）
+	TTSCallsPerSource                        int      // 每个来源允许的 TTS 调用次数（TTS_MAX_CALLS_PER_SOURCE，默认 1）
 	NotifyWebhookURL                         string   // 处理完成时 POST JSON 的 Webhook（可选）
 	TelegramBotToken, TelegramChatID         string   // 处理完成时发 Telegram 消息（两项都填才启用）
 	ReadwiseToken                            string   // Readwise API token（空则不显示“推送到 Readwise”）
@@ -60,10 +67,6 @@ type Config struct {
 	NotionToken                              string   // Notion Integration Secret（与 NotionDatabaseID 同填启用推送）
 	NotionDatabaseID                         string   // Notion 目标数据库 ID
 	YtDlpBinary                              string   // yt-dlp 路径（链接导入 YouTube/小宇宙等，默认 PATH 查找）
-	KokoroVoice                              string   // Kokoro 默认音色（默认 af_heart）
-	KokoroModel                              string   // Kokoro 模型文件路径（可选，某些发行版需要）
-	KokoroLanguage                           string   // 语言（en|zh，D03；中文音色 zf_/zm_ 需 misaki[zh]）
-	KokoroTimeoutSeconds                     int      // 单次合成超时秒数（D03，默认 120）
 }
 
 // Load 从环境变量加载配置。缺失关键项返回错误（生产不静默回退）。
@@ -104,7 +107,6 @@ func Load() (*Config, error) {
 	c.BackupDir = filepath.Join(c.DataDir, "backups")
 	c.NarrationDir = envOrDefault("NARRATION_DIR", filepath.Join(c.DataDir, "narrations"))
 	c.ClipDir = envOrDefault("CLIP_DIR", filepath.Join(c.DataDir, "clips"))
-	c.KokoroBinary = envOrDefault("KOKORO_BINARY", "kokoro")
 	c.YtDlpBinary = envOrDefault("YTDLP_BINARY", "yt-dlp")
 	c.ReadwiseToken = strings.TrimSpace(os.Getenv("READWISE_TOKEN"))
 	c.NotifyWebhookURL = strings.TrimSpace(os.Getenv("NOTIFY_WEBHOOK_URL"))
@@ -113,13 +115,23 @@ func Load() (*Config, error) {
 	c.ObsidianExportDir = strings.TrimSpace(os.Getenv("OBSIDIAN_EXPORT_DIR"))
 	c.NotionToken = strings.TrimSpace(os.Getenv("NOTION_TOKEN"))
 	c.NotionDatabaseID = strings.TrimSpace(os.Getenv("NOTION_DATABASE_ID"))
-	c.KokoroVoice = envOrDefault("KOKORO_VOICE", "af_heart")
-	c.KokoroModel = os.Getenv("KOKORO_MODEL")
-	c.KokoroLanguage = envOrDefault("KOKORO_LANGUAGE", "en")
-	// 默认 120s；显式配置仅在合法正整数时覆盖（非法值不静默归零）。
-	c.KokoroTimeoutSeconds = 120
-	if v, err := strconv.Atoi(os.Getenv("KOKORO_TIMEOUT_SECONDS")); err == nil && v > 0 {
-		c.KokoroTimeoutSeconds = v
+	c.TTSAPIKey = strings.TrimSpace(os.Getenv("TTS_API_KEY"))
+	c.TTSModel = strings.TrimSpace(os.Getenv("TTS_MODEL"))
+	c.TTSVoice = envOrDefault("TTS_VOICE", "Kore")
+	c.TTSStyle = strings.TrimSpace(os.Getenv("TTS_STYLE"))
+	c.TTSBaseURL = strings.TrimRight(envOrDefault("TTS_BASE_URL", "https://generativelanguage.googleapis.com"), "/")
+	// 正整数才覆盖默认值；非法值不静默归零。
+	c.TTSTimeoutSeconds = 120
+	if v, err := strconv.Atoi(os.Getenv("TTS_TIMEOUT_SECONDS")); err == nil && v > 0 {
+		c.TTSTimeoutSeconds = v
+	}
+	c.TTSMaxChars = 600
+	if v, err := strconv.Atoi(os.Getenv("TTS_MAX_CHARS")); err == nil && v > 0 {
+		c.TTSMaxChars = v
+	}
+	c.TTSCallsPerSource = 1
+	if v, err := strconv.Atoi(os.Getenv("TTS_MAX_CALLS_PER_SOURCE")); err == nil && v > 0 {
+		c.TTSCallsPerSource = v
 	}
 
 	if c.SessionSecret == "" {

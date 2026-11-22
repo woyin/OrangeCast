@@ -29,7 +29,9 @@ func newTestWorker(t *testing.T) (*store.Store, *Worker) {
 	}
 	t.Cleanup(func() { s.Close() })
 	sel := provider.NewSelector("fake-groq", "fake-openai")
-	w := NewWorker(s, sel, filepath.Join(dir, "tmp"), filepath.Join(dir, "evidence"), filepath.Join(dir, "narrations"))
+	// 测试关注合成机制而不是配额：放宽预算，让多段合成用例照常断言。
+	// 配额行为由 TestNarrationTask_CallBudget 单独覆盖。
+	w := NewWorker(s, sel, filepath.Join(dir, "tmp"), filepath.Join(dir, "evidence"), filepath.Join(dir, "narrations")).WithNarrationCallBudget(50)
 	os.MkdirAll(filepath.Join(dir, "tmp"), 0o755)
 	os.MkdirAll(filepath.Join(dir, "evidence"), 0o755)
 	return s, w

@@ -198,7 +198,7 @@ type ttsCheckOptions struct {
 }
 
 // defaultTTSSampleText 短句试听默认样本（D03）：专名、数字、停顿、中英混合。
-const defaultTTSSampleText = "2026年9月，张伟在北京用 Kokoro 引擎听《硅谷钢铁侠》——这是第一段 AI 解说试听。"
+const defaultTTSSampleText = "2026年9月，张伟在北京用 Gemini TTS 听《硅谷钢铁侠》——这是第一段 AI 解说试听。"
 
 // runTTSCheck orangecast tts-check [--text <文本>] [--voice <音色>] [--output <wav>]
 // 解说引擎预检（引擎可用性、语言/音色一致性）；给出 --output 时用真实引擎
@@ -223,12 +223,19 @@ func runTTSCheck(args []string) {
 // ttsCheckCore 执行预检与可选试听核心逻辑（可测试，不调用 os.Exit）。
 // 返回人读结论；试听成功时结论含产物路径与字节数。
 func ttsCheckCore(cfg *config.Config, opts ttsCheckOptions) (string, error) {
-	p := provider.NewKokoroProvider(cfg.KokoroBinary, cfg.KokoroVoice, cfg.KokoroModel).
-		WithLanguage(cfg.KokoroLanguage).
-		WithSynthTimeout(time.Duration(cfg.KokoroTimeoutSeconds) * time.Second)
+	p := provider.NewGeminiTTSProvider(cfg.TTSAPIKey, cfg.TTSModel, cfg.TTSVoice, cfg.TTSStyle).
+		WithBaseURL(cfg.TTSBaseURL).
+		WithSynthTimeout(time.Duration(cfg.TTSTimeoutSeconds) * time.Second)
 	voice := opts.voice
 	if voice == "" {
-		voice = cfg.KokoroVoice
+		voice = cfg.TTSVoice
+	}
+	// 单次请求预算：试听文本同样按预算裁剪，避免超出供应商上限。
+	if opts.text != "" {
+		if clipped, cut := provider.TruncateToBudget(opts.text, cfg.TTSMaxChars); cut {
+			opts.text = clipped
+			fmt.Printf("注意：试听文本超过单次预算 %d 字，已按句末截断\n", cfg.TTSMaxChars)
+		}
 	}
 	msg, err := p.Preflight()
 	if err != nil {
@@ -254,7 +261,7 @@ func parseTTSCheckArgs(args []string) (ttsCheckOptions, error) {
 	fs.SetOutput(io.Discard)
 	var opts ttsCheckOptions
 	fs.StringVar(&opts.text, "text", "", "试听文本（默认中文样本：专名/数字/停顿/中英混合）")
-	fs.StringVar(&opts.voice, "voice", "", "音色覆盖（默认用配置 KOKORO_VOICE）")
+	fs.StringVar(&opts.voice, "voice", "", "音色覆盖（默认用配置 TTS_VOICE）")
 	fs.StringVar(&opts.output, "output", "", "试听 wav 输出路径（缺省仅预检不合成）")
 	if err := fs.Parse(args); err != nil {
 		return opts, err

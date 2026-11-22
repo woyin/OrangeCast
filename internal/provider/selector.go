@@ -24,7 +24,7 @@ type Selector struct {
 	openaiAPIKey                               string
 	openaiBaseURL                              string
 	podAPIKey, podBaseURL, podModel            string
-	narration                                  NarrationProvider // 自托管 Kokoro（独立于 groq/openai 开关，ADR-0019）
+	narration                                  NarrationProvider // Gemini TTS（独立于 groq/openai 开关）
 }
 
 // NewSelector 构造一个 Selector，初始 key 来自环境变量；URL/baseURL 留空走各 Provider 默认。
@@ -39,7 +39,7 @@ func (sel *Selector) WithPod(key, baseURL, model string) *Selector {
 	return sel
 }
 
-// WithNarration 注入 Narration Provider（自托管 Kokoro，独立于 groq/openai 切换）。
+// WithNarration 注入 Narration Provider（Gemini TTS，独立于 groq/openai 切换）。
 func (sel *Selector) WithNarration(np NarrationProvider) *Selector {
 	sel.narration = np
 	return sel

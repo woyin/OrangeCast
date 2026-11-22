@@ -438,13 +438,13 @@ type NarrationResult struct {
 }
 
 // NarrationProvider 将文字合成为解说音轨（GeneratedDerivative 的音频形态，ADR-0019）。
-// 默认实现是自托管的免费 TTS（Kokoro CLI），付费 TTS 作为可选实现（按 ADR-0009 单次授权）。
+// 当前实现是 Gemini TTS（云端，按次计费）；每次合成对应一次供应商调用。
 // Narration 永不读可核验内容（Summary/KeyPoint/Quote），只读 GeneratedDerivative（Gist）。
 type NarrationProvider interface {
 	// Synthesize 将 text 合成为 wav，写入 outPath（调用方提供，确保目录存在）。
 	// voice 为空时用 Provider 默认音色。返回合成结果含时长/字符数。
 	Synthesize(text, voice, outPath string) (*NarrationResult, error)
-	// Available 探测引擎是否可用（如 kokoro 二进制是否安装）；不可用时 worker 跳过合成、不阻塞。
+	// Available 只探测本地配置（密钥/模型是否填写），不发网络请求；不可用时 worker 跳过合成、不阻塞。
 	Available() bool
 	Name() string
 }

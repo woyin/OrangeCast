@@ -49,13 +49,13 @@ func runServe() {
 	if st, err := s.GetSettings(context.Background()); err == nil {
 		selector.ApplySettingsFrom(st)
 	}
-	// Narration 解说音轨（ADR-0019）：自托管 Kokoro TTS，独立于 groq/openai。
+	// Narration 解说音轨：Gemini TTS，独立于 groq/openai；调用预算由 TTSCallsPerSource 控制。
 	// 引擎未安装时 Available()==false，worker 跳过合成、不阻塞主流程。
 	// D03：语言与单次合成超时来自配置（KOKORO_LANGUAGE / KOKORO_TIMEOUT_SECONDS）。
-	selector.WithNarration(provider.NewKokoroProvider(cfg.KokoroBinary, cfg.KokoroVoice, cfg.KokoroModel).
-		WithLanguage(cfg.KokoroLanguage).
-		WithSynthTimeout(time.Duration(cfg.KokoroTimeoutSeconds) * time.Second))
-	worker := queue.NewWorker(s, selector, cfg.TempDir, cfg.EvidenceDir, cfg.NarrationDir).WithClipDir(cfg.ClipDir).WithVoice(cfg.VoiceDir, cfg.VoiceASRProvider, cfg.VoiceASRModel, cfg.VoiceASRBaseURL, cfg.VoiceASRAPIKey)
+	selector.WithNarration(provider.NewGeminiTTSProvider(cfg.TTSAPIKey, cfg.TTSModel, cfg.TTSVoice, cfg.TTSStyle).
+		WithBaseURL(cfg.TTSBaseURL).
+		WithSynthTimeout(time.Duration(cfg.TTSTimeoutSeconds) * time.Second))
+	worker := queue.NewWorker(s, selector, cfg.TempDir, cfg.EvidenceDir, cfg.NarrationDir).WithClipDir(cfg.ClipDir).WithNarrationCallBudget(cfg.TTSCallsPerSource).WithNarrationMaxChars(cfg.TTSMaxChars).WithVoice(cfg.VoiceDir, cfg.VoiceASRProvider, cfg.VoiceASRModel, cfg.VoiceASRBaseURL, cfg.VoiceASRAPIKey)
 	refresher := rss.NewRefresher(s)
 	refresher.Start()
 	defer refresher.Stop()

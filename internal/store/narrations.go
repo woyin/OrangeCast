@@ -56,6 +56,16 @@ func (s *Store) CreateNarration(ctx context.Context, sourceType models.SourceTyp
 	return version, nil
 }
 
+// CountNarrationsForSource 统计某个来源已成功合成的解说音轨条数。
+//
+// 每次成功合成对应一次供应商调用（缓存命中不产生新行），因此该计数可直接
+// 作为"本来源已用掉多少次 TTS 调用"的保守上界，供配额守卫使用。
+func (s *Store) CountNarrationsForSource(ctx context.Context, sourceType models.SourceType, sourceID string) (int, error) {
+	var n int
+	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM narrations WHERE source_type=? AND source_id=?`, string(sourceType), sourceID).Scan(&n)
+	return n, err
+}
+
 // GetCurrentNarration 取某 Highlight 当前采用的 Narration（MAX(version) per highlight_id，ADR-0019 R4）。
 // 无版本返回 ErrNotFound。
 func (s *Store) GetCurrentNarration(ctx context.Context, sourceType models.SourceType, sourceID, highlightID string) (*NarrationRow, error) {

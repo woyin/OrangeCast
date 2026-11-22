@@ -2,260 +2,347 @@ package provider
 
 import (
 	"context"
-	"fmt"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// TestKokoroProvider_SynthesizePrependsOpeningLabel (ADR-0019 听觉分级)
-// Synthesize 必须在文本前加固定开场白"AI 解说："，让 Owner 一耳朵可辨这是 AI 串场。
-func TestKokoroProvider_SynthesizePrependsOpeningLabel(t *testing.T) {
-	var capturedText string
-	k := NewKokoroProvider("kokoro", "af_heart", "").
-		WithSynthFunc(func(ctx context.Context, text, voice, outPath string) error {
-			capturedText = text
-			// 写一个占位 wav 让 outPath 存在
-			return os.WriteFile(outPath, []byte("fake-wav"), 0o644)
+// testWAV 构造一个合法的最小 WAV（44 字节头 + 少量静音数据）。
+func testWAV(payloadLen int) []byte {
+	buf := make([]byte, 44+payloadLen)
+	copy(buf[0:4], "RIFF")
+	copy(buf[8:12], "WAVE")
+	copy(buf[12:16], "fmt ")
+	copy(buf[36:40], "data")
+	return buf
+}
+
+// TestGeminiTTS_AvailableOnlyFromConfig 验证可用性只看本地配置，不发网络请求。
+func TestGeminiTTS_AvailableOnlyFromConfig(t *testing.T) {
+	if NewGeminiTTSProvider("", "gemini-x", "Kore", "").Available() {
+		t.Error("缺 key 时应不可用")
+	}
+	if NewGeminiTTSProvider("k", "", "Kore", "").Available() {
+		t.Error("缺模型时应不可用")
+	}
+	if !NewGeminiTTSProvider("k", "gemini-x", "Kore", "").Available() {
+		t.Error("配置齐全时应可用")
+	}
+}
+
+// TestGeminiTTS_PreflightErrors 验证预检给出可操作提示且不发请求。
+func TestGeminiTTS_PreflightErrors(t *testing.T) {
+	if _, err := NewGeminiTTSProvider("", "m", "Kore", "").Preflight(); err == nil || !strings.Contains(err.Error(), "TTS_API_KEY") {
+		t.Errorf("缺 key 的预检错误应点名 TTS_API_KEY: %v", err)
+	}
+	if _, err := NewGeminiTTSProvider("k", "", "Kore", "").Preflight(); err == nil || !strings.Contains(err.Error(), "TTS_MODEL") {
+		t.Errorf("缺模型的预检错误应点名 TTS_MODEL: %v", err)
+	}
+	msg, err := NewGeminiTTSProvider("k", "gemini-x", "Kore", "calm").Preflight()
+	if err != nil || !strings.Contains(msg, "gemini-x") || !strings.Contains(msg, "calm") {
+		t.Fatalf("预检结论异常: %q %v", msg, err)
+	}
+}
+
+// TestGeminiTTS_SynthesizeSingleRequest 验证一次 Synthesize 只发一次请求，
+// 请求体含模型/音色/音频格式与开场白，并把返回音频落盘。
+func TestGeminiTTS_SynthesizeSingleRequest(t *testing.T) {
+	var hits int32
+	var gotKey, gotModel, gotVoice, gotText string
+	var gotFormat map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		if r.URL.Path != "/v1beta/interactions" {
+			t.Errorf("路径应为 /v1beta/interactions，实际 %s", r.URL.Path)
+		}
+		gotKey = r.Header.Get("x-goog-api-key")
+		var body struct {
+			Model          string         `json:"model"`
+			ResponseFormat map[string]any `json:"response_format"`
+			GenerationCfg  map[string]any `json:"generation_config"`
+			Input          []struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("请求体不是合法 JSON: %v", err)
+		}
+		gotModel = body.Model
+		gotFormat = body.ResponseFormat
+		if len(body.Input) > 0 && len(body.Input[0].Content) > 0 {
+			gotText = body.Input[0].Content[0].Text
+		}
+		if cfg, ok := body.GenerationCfg["speech_config"].([]any); ok && len(cfg) > 0 {
+			if m, ok := cfg[0].(map[string]any); ok {
+				gotVoice, _ = m["voice"].(string)
+			}
+		}
+		wav := testWAV(64)
+		resp := map[string]any{
+			"steps": []any{map[string]any{
+				"type": "model_output",
+				"content": []any{map[string]any{
+					"type": "audio",
+					"data": base64.StdEncoding.EncodeToString(wav),
+				}},
+			}},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	p := NewGeminiTTSProvider("secret-key", "gemini-tts-x", "Kore", "calm").WithBaseURL(srv.URL)
+	out := filepath.Join(t.TempDir(), "n.wav")
+	res, err := p.SynthesizeContext(context.Background(), "这是一段解说", "", out)
+	if err != nil {
+		t.Fatalf("合成失败: %v", err)
+	}
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("必须只发一次请求，实际 %d", hits)
+	}
+	if gotKey != "secret-key" || gotModel != "gemini-tts-x" || gotVoice != "Kore" {
+		t.Errorf("请求字段异常 key=%q model=%q voice=%q", gotKey, gotModel, gotVoice)
+	}
+	if gotFormat["type"] != "audio" || gotFormat["mime_type"] != "audio/wav" {
+		t.Errorf("response_format 异常: %v", gotFormat)
+	}
+	if !strings.HasPrefix(gotText, "AI 解说") || !strings.Contains(gotText, "这是一段解说") {
+		t.Errorf("请求文本应带固定开场白: %q", gotText)
+	}
+	if res.CharCount != len([]rune(gotText)) || res.Voice != "Kore" || res.Model != "gemini-tts-x" {
+		t.Errorf("结果字段异常: %+v", res)
+	}
+	info, statErr := os.Stat(out)
+	if statErr != nil || info.Size() == 0 {
+		t.Fatalf("产物未落盘: %v", statErr)
+	}
+}
+
+// TestGeminiTTS_NoRetryOnQuota 验证 429 只发一次、错误原样返回，不做自动重试。
+func TestGeminiTTS_NoRetryOnQuota(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"quota exceeded"}}`))
+	}))
+	defer srv.Close()
+	p := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(srv.URL)
+	_, err := p.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav"))
+	if err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("应返回 429 错误: %v", err)
+	}
+	if atomic.LoadInt32(&hits) != 1 {
+		t.Fatalf("不得重试，实际请求 %d 次", hits)
+	}
+}
+
+// TestGeminiTTS_MissingAudioBlock 验证响应没有音频块时明确报错。
+func TestGeminiTTS_MissingAudioBlock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"steps":[]}`))
+	}))
+	defer srv.Close()
+	p := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(srv.URL)
+	_, err := p.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav"))
+	if err == nil || !strings.Contains(err.Error(), "音频块") {
+		t.Fatalf("应报缺音频块: %v", err)
+	}
+}
+
+// TestGeminiTTS_EmptyTextRejected 验证空文本不发起请求。
+func TestGeminiTTS_EmptyTextRejected(t *testing.T) {
+	p := NewGeminiTTSProvider("k", "m", "Kore", "")
+	if _, err := p.SynthesizeContext(context.Background(), "   ", "", filepath.Join(t.TempDir(), "x.wav")); err == nil {
+		t.Fatal("空文本应报错")
+	}
+}
+
+// TestGeminiTTS_GetNameAndVoice 验证审计字段。
+func TestGeminiTTS_GetNameAndVoice(t *testing.T) {
+	p := NewGeminiTTSProvider("k", "m", "", "")
+	if p.Name() != "gemini-tts" || p.DefaultVoice() != "Kore" {
+		t.Errorf("Name/DefaultVoice 异常: %q %q", p.Name(), p.DefaultVoice())
+	}
+}
+
+// TestTruncateToBudget 验证单次请求预算的确定性截断规则。
+func TestTruncateToBudget(t *testing.T) {
+	if got, cut := TruncateToBudget("短文本", 100); got != "短文本" || cut {
+		t.Errorf("未超预算不应裁剪: %q %v", got, cut)
+	}
+	long := "第一句话。第二句话。第三句话。"
+	got, cut := TruncateToBudget(long, 8)
+	if !cut || got != "第一句话。" {
+		t.Errorf("应在句末断开: %q %v", got, cut)
+	}
+	noEnd := strings.Repeat("字", 20)
+	got, cut = TruncateToBudget(noEnd, 7)
+	if !cut || len([]rune(got)) != 7 {
+		t.Errorf("无句末时应按字符截断且不裂开字符: %q %v", got, cut)
+	}
+	if got, _ := TruncateToBudget(noEnd, 0); got != noEnd {
+		t.Errorf("预算为 0 表示不限制: %q", got)
+	}
+}
+
+// TestGeminiTTS_WithSynthFuncAndOptions 验证测试注入与可选配置分支。
+func TestGeminiTTS_WithSynthFuncAndOptions(t *testing.T) {
+	injected := func(ctx context.Context, text, voice, outPath string) error {
+		return os.WriteFile(outPath, testWAV(8), 0o600)
+	}
+	p := NewGeminiTTSProvider("", "", "Kore", "").WithSynthTimeout(5 * time.Second).WithSynthFunc(injected)
+	if !p.Available() {
+		t.Fatal("注入合成函数后应可用")
+	}
+	msg, err := p.Preflight()
+	if err != nil || !strings.Contains(msg, "注入") {
+		t.Fatalf("注入模式的预检结论异常: %q %v", msg, err)
+	}
+	out := filepath.Join(t.TempDir(), "x.wav")
+	res, err := p.Synthesize("文本", "", out)
+	if err != nil || res.Voice != "Kore" {
+		t.Fatalf("注入合成失败: %+v %v", res, err)
+	}
+	// 非正超时保持原值（不归零）。
+	p2 := NewGeminiTTSProvider("k", "m", "Kore", "").WithSynthTimeout(0)
+	if p2.timeout <= 0 {
+		t.Fatalf("超时应保持正值: %v", p2.timeout)
+	}
+	// 空 baseURL 不覆盖默认端点。
+	p3 := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL("  ")
+	if !strings.HasPrefix(p3.baseURL, "https://generativelanguage.googleapis.com") {
+		t.Fatalf("空 baseURL 不应覆盖默认: %q", p3.baseURL)
+	}
+}
+
+// TestGeminiTTS_SynthFuncMissingFile 验证注入函数不落盘时报错。
+func TestGeminiTTS_SynthFuncMissingFile(t *testing.T) {
+	p := NewGeminiTTSProvider("", "", "Kore", "").WithSynthFunc(func(ctx context.Context, text, voice, outPath string) error { return nil })
+	if _, err := p.Synthesize("文本", "", filepath.Join(t.TempDir(), "none.wav")); err == nil {
+		t.Fatal("产物不存在应报错")
+	}
+}
+
+// TestGeminiTTS_UnavailableSynthesize 验证缺凭证时合成直接报错且不发请求。
+func TestGeminiTTS_UnavailableSynthesize(t *testing.T) {
+	p := NewGeminiTTSProvider("", "m", "Kore", "")
+	if _, err := p.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav")); err == nil || !strings.Contains(err.Error(), "不可用") {
+		t.Fatalf("缺凭证应报不可用: %v", err)
+	}
+}
+
+// TestGeminiTTS_CustomHTTPClientAndBadPayloads 覆盖自定义客户端与异常响应分支。
+func TestGeminiTTS_CustomHTTPClientAndBadPayloads(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"non-json", "not json at all", "不是合法 JSON"},
+		{"bad-base64", `{"steps":[{"type":"model_output","content":[{"type":"audio","data":"!!!"}]}]}`, "base64"},
+		{"not-wav", `{"steps":[{"type":"model_output","content":[{"type":"audio","data":"aGVsbG8="}]}]}`, "WAV"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			p := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(srv.URL)
+			p.httpClient = srv.Client()
+			_, err := p.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav"))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("应报 %q: %v", tc.want, err)
+			}
 		})
-	dir := t.TempDir()
-	out := filepath.Join(dir, "n1.wav")
-	res, err := k.Synthesize("通胀就是钱越来越不值钱", "", out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(capturedText, "AI 解说：") {
-		t.Errorf("合成文本应以'AI 解解：'开头，实际：%q", capturedText)
-	}
-	if res.CharCount == 0 {
-		t.Error("应返回非零字符数")
-	}
-	if res.Voice != "af_heart" {
-		t.Errorf("默认音色应为 af_heart，实际 %s", res.Voice)
 	}
 }
 
-// TestKokoroProvider_AvailableWithoutBinary (ADR-0019 R1)
-// 未注入 synthFn 且 kokoro 二进制不在 PATH 时，Available() 应返回 false。
-func TestKokoroProvider_AvailableWithoutBinary(t *testing.T) {
-	k := NewKokoroProvider("definitely-not-a-real-binary-xyz", "af_heart", "")
-	if k.Available() {
-		t.Error("不存在的二进制应 Available()==false")
-	}
-	// 注入 synthFn 后应视为可用。
-	k2 := k.WithSynthFunc(func(ctx context.Context, text, voice, outPath string) error { return nil })
-	if !k2.Available() {
-		t.Error("注入 synthFn 后应 Available()==true")
-	}
-}
-
-// TestKokoroProvider_SynthesizeEmptyTextRejected
-func TestKokoroProvider_SynthesizeEmptyTextRejected(t *testing.T) {
-	k := NewKokoroProvider("kokoro", "af_heart", "").
-		WithSynthFunc(func(ctx context.Context, text, voice, outPath string) error { return nil })
-	if _, err := k.Synthesize("   ", "", "/tmp/x.wav"); err == nil {
-		t.Error("空文本应报错")
-	}
-}
-
-// TestKokoroProvider_Getters 验证 Name/DefaultVoice 返回配置值。
-func TestKokoroProvider_Getters(t *testing.T) {
-	k := NewKokoroProvider("kokoro", "af_heart", "model.bin")
-	if k.Name() != "kokoro" {
-		t.Errorf("Name() = %q", k.Name())
-	}
-	if k.DefaultVoice() != "af_heart" {
-		t.Errorf("DefaultVoice() = %q", k.DefaultVoice())
-	}
-}
-
-// TestNewKokoroProvider_Defaults 验证空参数时应用默认值。
-func TestNewKokoroProvider_Defaults(t *testing.T) {
-	k := NewKokoroProvider("", "", "model.bin")
-	if k.binaryPath != "kokoro" {
-		t.Errorf("binaryPath 应默认 kokoro，实际 %q", k.binaryPath)
-	}
-	if k.defaultVoice != "af_heart" {
-		t.Errorf("defaultVoice 应默认 af_heart，实际 %q", k.defaultVoice)
-	}
-	if k.model != "model.bin" {
-		t.Errorf("model 应保留，实际 %q", k.model)
-	}
-}
-
-// TestKokoroProvider_RunCLI 验证 runCLI 调用外部二进制并成功生成文件。
-func TestKokoroProvider_RunCLI(t *testing.T) {
-	// 用 shell 脚本模拟 kokoro CLI：写入输出文件并成功退出。
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-kokoro.sh")
-	outPath := filepath.Join(dir, "out.wav")
-	// 脚本取最后一个参数（--output 的路径）创建输出文件
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf x > \"$6\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	k := NewKokoroProvider(filepath.Join(dir, "fake-kokoro.sh"), "af_heart", "model.bin")
-	if err := k.runCLI(context.Background(), "text", "voice", outPath); err != nil {
-		t.Fatalf("runCLI: %v", err)
-	}
-	if _, err := os.Stat(outPath); err != nil {
-		t.Errorf("输出文件应被创建: %v", err)
-	}
-}
-
-// TestKokoroProvider_RunCLIError 验证二进制失败时返回错误。
-func TestKokoroProvider_RunCLIError(t *testing.T) {
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fail.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	k := NewKokoroProvider(script, "af_heart", "model.bin")
-	if err := k.runCLI(context.Background(), "text", "voice", filepath.Join(dir, "x.wav")); err == nil {
-		t.Fatal("失败脚本应返回错误")
-	}
-}
-
-// TestKokoroProvider_SynthesizeSynthFnError 验证 synthFn 返回错误时 Synthesize 传播该错误。
-func TestKokoroProvider_SynthesizeSynthFnError(t *testing.T) {
-	k := NewKokoroProvider("kokoro", "af_heart", "").
-		WithSynthFunc(func(ctx context.Context, text, voice, outPath string) error {
-			return fmt.Errorf("合成失败")
+// TestGeminiTTS_OutputAudioFallback 验证 output_audio 顶层字段的兼容读取。
+func TestGeminiTTS_OutputAudioFallback(t *testing.T) {
+	wav := testWAV(16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"output_audio": map[string]any{"data": base64.StdEncoding.EncodeToString(wav)},
 		})
-	if _, err := k.Synthesize("文本", "voice", "/tmp/x.wav"); err == nil {
-		t.Fatal("synthFn 报错时 Synthesize 应返回错误")
+	}))
+	defer srv.Close()
+	p := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(srv.URL)
+	out := filepath.Join(t.TempDir(), "x.wav")
+	if _, err := p.SynthesizeContext(context.Background(), "文本", "", out); err != nil {
+		t.Fatalf("output_audio 回退应成功: %v", err)
+	}
+	if info, err := os.Stat(out); err != nil || info.Size() == 0 {
+		t.Fatalf("产物异常: %v", err)
 	}
 }
 
-// TestKokoroProvider_SynthesizeRunCLI 验证 Synthesize 走 runCLI 分支（synthFn 为 nil）。
-// 覆盖 Synthesize 中 else → runCLI 分支。
-func TestKokoroProvider_SynthesizeRunCLI(t *testing.T) {
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-kokoro.sh")
-	outPath := filepath.Join(dir, "out.wav")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf x > \"$6\"\n"), 0o755); err != nil {
-		t.Fatal(err)
+// TestGeminiTTS_TimeoutAndShortAudio 覆盖超时分支与短音频边界。
+func TestGeminiTTS_TimeoutAndShortAudio(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"steps":[]}`))
+	}))
+	defer slow.Close()
+	p := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(slow.URL).WithSynthTimeout(time.Millisecond)
+	_, err := p.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav"))
+	if err == nil || !strings.Contains(err.Error(), "超时") {
+		t.Fatalf("应报超时: %v", err)
 	}
-	k := NewKokoroProvider(script, "af_heart", "model.bin")
-	res, err := k.Synthesize("合成文本", "", outPath)
-	if err != nil {
-		t.Fatalf("Synthesize: %v", err)
-	}
-	if _, err := os.Stat(outPath); err != nil {
-		t.Errorf("输出文件应被创建: %v", err)
-	}
-	// 空 voice 用默认音色；开场白计入字符数
-	if res.Voice != "af_heart" {
-		t.Errorf("默认音色应为 af_heart，实际 %q", res.Voice)
-	}
-	if res.CharCount == 0 {
-		t.Error("字符数不应为 0")
-	}
-}
 
-// TestKokoroProvider_SynthesizeRunCLIError 验证 Synthesize 走 runCLI 且二进制失败时报错。
-// 覆盖 Synthesize 中 runCLI err → return nil, err 分支。
-func TestKokoroProvider_SynthesizeRunCLIError(t *testing.T) {
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fail.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	k := NewKokoroProvider(script, "af_heart", "model.bin")
-	if _, err := k.Synthesize("文本", "voice", filepath.Join(dir, "x.wav")); err == nil {
-		t.Fatal("runCLI 失败时 Synthesize 应返回错误")
-	}
-}
-
-// TestKokoroProvider_D03PreflightAndGuards D03：预检配置一致性、空产物拒绝、
-// 超时传播、自定义参数模板、错误脱敏。
-func TestKokoroProvider_D03PreflightAndGuards(t *testing.T) {
-	// 预检：语言 zh + 英文音色 → 提示但不失败（引擎用存在的假脚本满足探测）
-	dir0 := t.TempDir()
-	fake := filepath.Join(dir0, "fake-engine.sh")
-	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	k := NewKokoroProvider(fake, "af_heart", "").WithLanguage("zh")
-	msg, err := k.Preflight()
-	if err != nil || !strings.Contains(msg, "注意") {
-		t.Fatalf("中文+英文音色应提示: %q %v", msg, err)
-	}
-	// 预检：引擎不可用
-	k2 := NewKokoroProvider(filepath.Join(t.TempDir(), "no-such-engine"), "af_heart", "")
-	if _, err := k2.Preflight(); err == nil {
-		t.Fatal("引擎不可用应显式报错")
-	}
-	// 空产物拒绝
-	k3 := NewKokoroProvider("kokoro", "af_heart", "").
-		WithSynthFunc(func(ctx context.Context, text, voice, outPath string) error {
-			return os.WriteFile(outPath, nil, 0o644)
+	short := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"steps": []any{map[string]any{"type": "model_output", "content": []any{map[string]any{"type": "audio", "data": base64.StdEncoding.EncodeToString([]byte("RI"))}}}},
 		})
-	if _, err := k3.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "o.wav")); err == nil || !strings.Contains(err.Error(), "空文件") {
-		t.Fatalf("空产物应拒绝: %v", err)
-	}
-	// 自定义参数模板（KokoroArgs）：{output} 被替换
-	var gotArgs []string
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fake.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nfor a in \"$@\"; do printf x >> \""+dir+"/args.log\"; printf %s \"$a\" >> \""+dir+"/args.log\"; done\nprintf x > \"$6\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	k4 := NewKokoroProvider(script, "zf_xiaobei", "m.bin")
-	k4.KokoroArgs = []string{"--text", "{text}", "--voice", "{voice}", "--out", "{output}", "--model", "{model}"}
-	if _, err := k4.SynthesizeContext(context.Background(), "你好", "", filepath.Join(dir, "o.wav")); err != nil {
-		t.Fatalf("自定义参数应可用: %v", err)
-	}
-	logged, _ := os.ReadFile(filepath.Join(dir, "args.log"))
-	gotArgs = nil
-	_ = gotArgs
-	if !strings.Contains(string(logged), "--out") || !strings.Contains(string(logged), "zf_xiaobei") {
-		t.Fatalf("参数模板应生效: %s", string(logged))
+	}))
+	defer short.Close()
+	p2 := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(short.URL)
+	if _, err := p2.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav")); err == nil {
+		t.Fatal("过短音频应报错")
 	}
 }
 
-// TestKokoroProvider_D03PreflightVoiceMatch D03：预检的语言/音色一致性提示。
-func TestKokoroProvider_D03PreflightVoiceMatch(t *testing.T) {
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-kokoro")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// zh + zf_ 音色：配置一致，无告警。
-	k := NewKokoroProvider(script, "zf_xiaobei", "").WithLanguage("zh")
-	msg, err := k.Preflight()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(msg, "配置一致") {
-		t.Fatalf("zh+zf_ 应一致: %s", msg)
-	}
-	// zh + 非 zf_/zm_ 音色：显式提示可能不成立，但不报错（软提示）。
-	k2 := NewKokoroProvider(script, "af_heart", "").WithLanguage("zh")
-	msg2, err := k2.Preflight()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(msg2, "注意") || !strings.Contains(msg2, "zf_") {
-		t.Fatalf("zh+af_ 应给出告警: %s", msg2)
+// TestGeminiTTS_LongNonJSONResponseIsTruncated 验证错误信息被截断（不回显整段响应）。
+func TestGeminiTTS_LongNonJSONResponseIsTruncated(t *testing.T) {
+	long := strings.Repeat("x", 500)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(long))
+	}))
+	defer srv.Close()
+	p := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(srv.URL)
+	_, err := p.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav"))
+	if err == nil || !strings.Contains(err.Error(), "…") || strings.Contains(err.Error(), long) {
+		t.Fatalf("错误信息应被截断: %v", err)
 	}
 }
 
-// TestKokoroProvider_D03SynthTimeout D03：超时受控——引擎卡住时在时限内返回
-// 可读错误，不悬挂（错误信息含引擎名与超时秒数，不含完整参数与路径配置）。
-func TestKokoroProvider_D03SynthTimeout(t *testing.T) {
-	dir := t.TempDir()
-	script := filepath.Join(dir, "slow-kokoro")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 10\n"), 0o755); err != nil {
-		t.Fatal(err)
+// TestGeminiTTS_RequestFailureAndWriteFailure 覆盖连接失败与写盘失败分支。
+func TestGeminiTTS_RequestFailureAndWriteFailure(t *testing.T) {
+	p := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL("http://127.0.0.1:1").WithSynthTimeout(2 * time.Second)
+	if _, err := p.SynthesizeContext(context.Background(), "文本", "", filepath.Join(t.TempDir(), "x.wav")); err == nil || !strings.Contains(err.Error(), "请求失败") {
+		t.Fatalf("应报请求失败: %v", err)
 	}
-	k := NewKokoroProvider(script, "zf_xiaobei", "").WithSynthTimeout(150 * time.Millisecond)
-	_, err := k.SynthesizeContext(context.Background(), "超时样本", "", filepath.Join(dir, "o.wav"))
-	if err == nil {
-		t.Fatal("引擎卡住应返回超时错误")
-	}
-	if !strings.Contains(err.Error(), "超时") {
-		t.Fatalf("错误应说明超时: %v", err)
+
+	wav := testWAV(16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"steps": []any{map[string]any{"type": "model_output", "content": []any{map[string]any{"type": "audio", "data": base64.StdEncoding.EncodeToString(wav)}}}},
+		})
+	}))
+	defer srv.Close()
+	p2 := NewGeminiTTSProvider("k", "m", "Kore", "").WithBaseURL(srv.URL)
+	bad := filepath.Join(t.TempDir(), "missing-dir", "x.wav")
+	if _, err := p2.SynthesizeContext(context.Background(), "文本", "", bad); err == nil || !strings.Contains(err.Error(), "写入") {
+		t.Fatalf("应报写盘失败: %v", err)
 	}
 }

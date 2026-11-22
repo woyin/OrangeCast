@@ -15,7 +15,7 @@
 - **音频上传**：mp3/m4a/wav，每个 Source 持久保存标准化 EvidenceAudio（SHA256 校验）
 - **AI 转录**：默认 Groq `whisper-large-v3`，带稳定 Segment ID 的逐句时间戳；也可指向自托管的 Whisper 服务（见下方“本地转录”）
 - **知识卡片**：不可变 ArtifactVersion；摘要/要点/章节/金句全部携带真实 Citation；金句逐字校验
-- **高光片段（AI DJ）**：AI 自动选出最值得听的高光区间，播放清单页面（AI 解说音轨 Narration + 原音区间交替播放；Narration 由自托管 Kokoro TTS 合成，默认零成本）
+- **高光片段（AI DJ）**：AI 自动选出最值得听的高光区间，播放清单页面（AI 解说音轨 Narration + 原音区间交替播放；Narration 由 Gemini TTS 合成，按次计费并受季度配额限制，默认每集 1 次调用）
 - **片段音频下载**：每个高光按程序计算的真实区间从 EvidenceAudio 切出 MP3/WAV，按源音频 SHA256 缓存，可单独播放与保存（/api/clip/…）
 - **练习问题**：从真实转录片段生成可自我检验的问题（挂 Citation），提示标为 AI 生成、非原文；先自己回答再展开
 - **对齐译文**：按 Segment 对齐翻译转录稿，属 CitedDerivative，不覆盖原语言；未译片段保留原文并标注
@@ -98,7 +98,7 @@
 - Go 1.25+
 - ffmpeg 和 ffprobe（原音处理、长音频分块转录和片段导出）
 - Groq API key（https://console.groq.com/keys）
-- Kokoro TTS（可选，仅 Narration 解说音轨需要；未安装时 Narration 自动跳过、不影响其他功能）
+- Gemini TTS 凭证（可选，仅 Narration 解说音轨需要；未配置 `TTS_MODEL`/`TTS_API_KEY` 时 Narration 自动跳过、不影响其他功能）
 
 直接启动二进制也会读取当前目录 `.env`（已有进程环境变量优先）。`POD_*` 必须三项同时填写；已有月预算时，需要在内容工作台的模型价格表中登记 `pod` Provider 对应模型的价格。
 
@@ -207,18 +207,22 @@ docker compose up -d
 | `OBSIDIAN_EXPORT_DIR` | 否 | Obsidian vault 内的导出目录；填写后来源页出现“写入 Obsidian vault”（Docker 需挂载 vault，见 docker-compose.yml） | — |
 | `NOTION_TOKEN` / `NOTION_DATABASE_ID` | 否 | 两项都填时，来源页支持将摘要、要点、金句、Snip 与个人笔记推送到 Notion 数据库 | — |
 | `YTDLP_BINARY` | 否 | 链接导入用的 yt-dlp 路径（YouTube、小宇宙、B 站、SoundCloud；Docker 镜像已内置） | `yt-dlp`（PATH 查找） |
-| `KOKORO_BINARY` | 否 | 解说 TTS 可执行文件（推荐 `scripts/kokoro` 包装，见 [生产部署「解说音轨」](docs/production-deployment.md)） | `kokoro`（PATH 查找） |
-| `KOKORO_VOICE` | 否 | Narration 默认音色（中文 `zf_xiaobei`/`zm_yunyang`；英文 `af_heart`） | `af_heart` |
-| `KOKORO_MODEL` / `KOKORO_MODEL_DIR` | 否 | 权重：完整 onnx 路径 / 目录（取其中 `kokoro-v1.0.onnx` + `voices-v1.0.bin`） | 空 |
-| `KOKORO_LANGUAGE` | 否 | `en`/`zh`；仅用于 `tts-check` 预检一致性提示，实际语言按音色前缀推断 | `en` |
-| `KOKORO_TIMEOUT_SECONDS` | 否 | 单次合成超时秒数 | 120 |
+| `TTS_MODEL` / `TTS_API_KEY` | 否 | Gemini TTS（Google AI Studio）的模型与密钥；两项都填才启用解说音轨 | 空 |
+| `TTS_VOICE` | 否 | 解说默认音色 | `Kore` |
+| `TTS_STYLE` | 否 | 朗读风格（如 `calm and informative`），空为默认 | 空 |
+| `TTS_BASE_URL` | 否 | 端点（自建代理时才改） | `https://generativelanguage.googleapis.com` |
+| `TTS_TIMEOUT_SECONDS` | 否 | 单次合成超时秒数 | 120 |
+| `TTS_MAX_CHARS` | 否 | 单次请求字符预算；超出按句末截断，不拆成第二次请求 | 600 |
+| `TTS_MAX_CALLS_PER_SOURCE` | 否 | 每个来源允许的真实调用次数（云端按次计费） | 1 |
 
-解说引擎未安装时 Narration 自动跳过、不影响原音；预检与短句试听：
+未配置 `TTS_MODEL`/`TTS_API_KEY` 时解说音轨自动跳过、不影响原音。预检（不发请求、不计费）与短句试听（1 次真实调用）：
 
 ```sh
-orangecast tts-check                    # 仅预检
-orangecast tts-check --output /tmp/a.wav # 预检 + 真实合成试听
+orangecast tts-check                     # 仅预检：报告模型、音色、端点
+orangecast tts-check --output /tmp/a.wav # 预检 + 真实合成试听（计 1 次调用）
 ```
+
+云端 TTS 按次计费并受配额限制，因此每个来源默认只允许 1 次真实调用（`TTS_MAX_CALLS_PER_SOURCE`）。在这 1 次里合成的是**本集总结语音**：取当前知识卡片的标题、摘要与最多 5 条要点拼成一段口播稿，按 `TTS_MAX_CHARS`（默认 600 字）在句末截断。逐段高光解说与 DJ 清单脚本在该模式下不再合成，任务结果记录 `summary_narration` 与 `tts_calls.limit/used/skipped_for_budget`；失败不会自动重试，避免重复消耗。把 `TTS_MAX_CALLS_PER_SOURCE` 调大即可恢复逐段解说。
 
 ---
 
@@ -306,7 +310,7 @@ CONTEXT.md              领域词汇表
 | **EvidenceQA** | 查证型问答，挂 Citation、无可靠引用拒答 |
 | **StudyChat** | 学习型对话（GeneratedDerivative），两条硬约束防脱稿 |
 | **StudySession** | 一次 StudyChat 交互的会话容器 |
-| **Narration** | 高光 Gist 的 TTS 解说音轨（GeneratedDerivative 音频形态，自托管 Kokoro） |
+| **Narration** | 高光 Gist 的 TTS 解说音轨（GeneratedDerivative 音频形态，Gemini TTS，每来源默认 1 次调用） |
 | **Annotation** | Owner 在 Citation 上的个人标注 |
 | **Pin** | Owner 标记 Citation 值得记住 |
 | **Collection** | Owner 把跨 Source 的 Citation 按主题组织成的集合 |

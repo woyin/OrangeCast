@@ -1,6 +1,6 @@
 # 部署手册（Docker / Compose / 裸二进制）
 
-本文是可直接照做的部署操作手册。解说音轨（Kokoro TTS）安装细节、验收记录等专项内容见
+本文是可直接照做的部署操作手册。解说音轨（Gemini TTS）配置细节、验收记录等专项内容见
 [`docs/production-deployment.md`](../production-deployment.md)；产品目标与边界见
 [`docs/product-goal.md`](../product-goal.md)。
 
@@ -98,7 +98,7 @@ export PUBLIC_URL="https://cwp.example.com"
 | 功能 | 变量 |
 |---|---|
 | 自动知识文章 | `POD_BASE_URL` / `POD_API_KEY` / `POD_MODEL`（三项齐全）及 `POD_*_MODEL` 分阶段覆盖 |
-| AI 解说音轨 | `KOKORO_BINARY` / `KOKORO_VOICE` / `KOKORO_MODEL`（或 `_MODEL_DIR`） |
+| AI 解说音轨 | `TTS_MODEL` / `TTS_API_KEY`（`TTS_VOICE` / `TTS_MAX_CALLS_PER_SOURCE` 按需） |
 | 语音笔记独立 ASR | `VOICE_ASR_PROVIDER` / `VOICE_ASR_MODEL`（或成对的 `_BASE_URL` / `_API_KEY`） |
 | 语义检索与重排 | `LEARNING_EMBEDDING_*`、`LEARNING_RERANK_*`（成组配置，默认关闭） |
 

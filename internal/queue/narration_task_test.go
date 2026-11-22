@@ -61,10 +61,12 @@ type taskNarration struct {
 	synthErr  error
 	garbage   bool
 	calls     int
+	lastText  string
 }
 
 func (f *taskNarration) Synthesize(text, voice, outPath string) (*provider.NarrationResult, error) {
 	f.calls++
+	f.lastText = text
 	if f.synthErr != nil {
 		return nil, f.synthErr
 	}
@@ -388,5 +390,73 @@ func TestNarrationTask_ScriptPartialFailure(t *testing.T) {
 	got, _ := s.GetJob(ctx, job.ID)
 	if got.Status != models.StatusSucceeded {
 		t.Fatalf("任务应成功终结: %+v", got)
+	}
+}
+
+// TestNarrationTask_CallBudget 验证每来源调用预算：预算为 1 时只合成 1 段，
+// 其余段落跳过，并在任务结果里记录账目（云端 TTS 按次计费、配额受限）。
+func TestNarrationTask_CallBudget(t *testing.T) {
+	s, w := newTestWorker(t)
+	w.WithNarrationCallBudget(1)
+	ctx := context.Background()
+	sourceID := seedEpisode(t, s)
+	seedCurrentHighlight(t, s, models.SourceEpisode, sourceID, twoHighlights())
+	// 单次调用模式用当前知识卡片合成总结语音，因此需要一张当前卡片。
+	cardJob, err := s.EnqueueJob(ctx, models.SourceEpisode, sourceID, models.JobAnalyze)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// EnqueueJob 对已存在任务可能返回 nil（去重）：此时复用该来源已有的任务 ID。
+	jobID := ""
+	if cardJob != nil {
+		jobID = cardJob.ID
+	}
+	if jobID == "" {
+		if err := s.DB.QueryRowContext(ctx, `SELECT id FROM processing_jobs WHERE source_id=? LIMIT 1`, sourceID).Scan(&jobID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cardVer, err := s.CreateArtifactVersion(ctx, models.SourceEpisode, sourceID, store.KindKnowledgeCard, "fake", "m", "1", jobID,
+		`{"title":"总结标题","summary":{"text":"这是本期摘要。"},"keyPoints":[{"content":"要点一","description":"说明一","citations":["seg-0001"]}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetCurrentVersion(ctx, models.SourceEpisode, sourceID, store.KindKnowledgeCard, cardVer); err != nil {
+		t.Fatal(err)
+	}
+	completeSeedJobs(t, s)
+
+	nar := &taskNarration{available: true}
+	w.bundleFor = func(*models.ProcessingJob) (*provider.ProviderBundle, error) {
+		return &provider.ProviderBundle{Narration: nar}, nil
+	}
+	job, err := w.EnqueueNarrationJob(ctx, models.SourceEpisode, sourceID, "", "zh")
+	if err != nil || job == nil {
+		t.Fatalf("入队失败: %v %v", job, err)
+	}
+	if err := w.ProcessOne(ctx); err != nil {
+		t.Fatalf("解说任务失败: %v", err)
+	}
+	if nar.calls != 1 {
+		t.Fatalf("预算为 1 时只能合成 1 次，实际 %d", nar.calls)
+	}
+	rows, err := s.ListCurrentNarrationsForSource(ctx, models.SourceEpisode, sourceID)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("应只产出 1 段解说: %v %+v", err, rows)
+	}
+	if _, ok := rows[episodeSummaryItemID]; !ok {
+		t.Fatalf("单次调用模式应产出本集总结语音（%s），实际 %+v", episodeSummaryItemID, rows)
+	}
+	if !strings.Contains(nar.lastText, "总结标题") {
+		t.Fatalf("合成文本应来自知识卡片摘要: %q", nar.lastText)
+	}
+	exec, _ := s.GetJobExecution(ctx, job.ID)
+	if exec.ResultState != models.JobResultComplete {
+		t.Fatalf("预算跳过不应让任务失败: %+v", exec)
+	}
+	for _, want := range []string{`"limit":1`, `"summary_narration":true`, `"skipped_for_budget":2`} {
+		if !strings.Contains(exec.ResultJSON, want) {
+			t.Fatalf("结果应记录预算账目 %s: %s", want, exec.ResultJSON)
+		}
 	}
 }

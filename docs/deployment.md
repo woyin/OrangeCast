@@ -150,11 +150,12 @@ After the next 30-minute cron tick, logs should include `RSS refresh cron comple
 
 | 环境变量 | 必填 | 说明 | 默认值 |
 |---|---|---|---|
-| `KOKORO_BINARY` | 否 | Kokoro TTS 二进制路径（自托管，零成本） | `kokoro`（PATH 查找） |
-| `KOKORO_VOICE` | 否 | Narration 默认音色（中文用 `zf_`/`zm_` 前缀，如 `zf_xiaobei`） | `af_heart` |
-| `KOKORO_MODEL` | 否 | Kokoro 模型文件路径（某些发行版需要） | 空 |
-| `KOKORO_LANGUAGE` | 否 | 语言（`en`/`zh`；中文需发行版安装 `misaki[zh]`） | `en` |
-| `KOKORO_TIMEOUT_SECONDS` | 否 | 单次合成超时秒数 | `120` |
+
+| `TTS_MODEL` / `TTS_API_KEY` | 否 | Gemini TTS 的模型与密钥（Google AI Studio） | 空 |
+| `TTS_VOICE` | 否 | 解说默认音色 | `Kore` |
+| `TTS_STYLE` | 否 | 朗读风格，空为默认 | 空 |
+| `TTS_TIMEOUT_SECONDS` | 否 | 单次合成超时秒数 | `120` |
+| `TTS_MAX_CHARS` / `TTS_MAX_CALLS_PER_SOURCE` | 否 | 单次请求字符预算 / 每来源真实调用次数 | `600` / `1` |
 
 ### TTS 预检与试听
 

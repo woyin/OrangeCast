@@ -103,7 +103,36 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 	providerName := bundle.Narration.Name()
 	narrated := 0
 	var firstErr error
+	// 云端 TTS 配额守卫：每个来源最多 budget 次真实合成调用。
+	// 已存在的行只可能由成功合成产生（缓存命中不建新行），因此用它作为已用次数的保守上界。
+	// 构造器与 WithNarrationCallBudget 都保证 >= 1。
+	budget := w.narrationCallBudget
+	used, countErr := w.store.CountNarrationsForSource(ctx, job.SourceType, job.SourceID)
+	if countErr != nil {
+		used = 0
+	}
+	budgetSkipped := 0
+	// 单次调用模式（默认 budget=1）：用当前知识卡片合成"本集唯一一段总结语音"，
+	// 而不是让第一条高光吃掉这次调用。卡片不存在时回落到逐段解说路径。
+	summaryDone := false
+	if budget <= 1 {
+		called, done, sumErr := w.synthesizeEpisodeSummary(ctx, job, bundle, snapshot, providerName, used, budget)
+		if sumErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("总结语音合成失败: %w", sumErr)
+		}
+		if done {
+			summaryDone = true
+			if called {
+				used++
+			}
+			narrated++
+		}
+	}
 	for _, h := range hs.Highlights {
+		if summaryDone {
+			budgetSkipped++
+			continue
+		}
 		if h.ID == "" || h.Gist == "" {
 			continue
 		}
@@ -117,6 +146,10 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 		relPath := fmt.Sprintf("%s_%s_%s_%d.wav", job.SourceType, job.SourceID, h.ID, nextVersion)
 		finalPath := filepath.Join(w.narrationDir, relPath)
 		tmpPath := finalPath + ".tmp"
+		if used >= budget {
+			budgetSkipped++
+			continue
+		}
 		result, err := bundle.Narration.Synthesize(h.Gist, snapshot.Voice, tmpPath)
 		if err != nil {
 			os.Remove(tmpPath) // 失败清理临时文件
@@ -153,12 +186,19 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 			continue
 		}
 		w.recordCallUsage(ctx, job, "narration:"+h.ID, providerName, result.Model, provider.TaskUsage{InputUnits: result.CharCount, OutputUnits: int(duration)})
+		used++
 		narrated++
 	}
 	result, _ := json.Marshal(map[string]any{
 		"highlight_version": snapshot.HighlightVersion,
 		"narrated":          narrated,
 		"total":             len(hs.Highlights),
+		"summary_narration": summaryDone,
+		"tts_calls": map[string]any{
+			"limit":              budget,
+			"used":               used,
+			"skipped_for_budget": budgetSkipped,
+		},
 	})
 	if err := w.store.SaveJobResult(ctx, job.ID, string(result), models.JobResultComplete); err != nil {
 		return err
@@ -169,7 +209,9 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 	}
 	// R10：清单脚本项目（开场/过渡/收尾/无解说 Gist）按计划身份数成进队，
 	// 失败只记入 firstErr，不阻塞解说任务与其余段落。
-	w.synthesizePlanScripts(ctx, job, bundle, snapshot, &narrated, &firstErr)
+	if !summaryDone {
+		w.synthesizePlanScripts(ctx, job, bundle, snapshot, &narrated, &firstErr)
+	}
 	if firstErr != nil {
 		_ = w.store.SaveJobCheckpoint(ctx, job.ID, fmt.Sprintf(`{"partial_failure":%q}`, firstErr.Error()))
 	}
@@ -241,4 +283,94 @@ func (w *Worker) synthesizePlanScripts(ctx context.Context, job *models.Processi
 		w.recordCallUsage(ctx, job, "narration:"+itemID, providerName, result.Model, provider.TaskUsage{InputUnits: result.CharCount, OutputUnits: int(duration)})
 		*narrated++
 	}
+}
+
+// episodeSummaryItemID 是本集唯一一段总结语音的稳定身份。
+const episodeSummaryItemID = "episode-summary"
+
+// episodeSummaryText 把知识卡片拼成一段适合单次 TTS 请求的口播稿：
+// 标题 + 摘要 + 最多 5 条要点，最后按字符预算在句末截断。
+func episodeSummaryText(card provider.KnowledgeCard, maxChars int) string {
+	var b strings.Builder
+	if title := strings.TrimSpace(card.Title); title != "" {
+		b.WriteString("《" + title + "》。")
+	}
+	if summary := strings.TrimSpace(card.Summary.Text); summary != "" {
+		b.WriteString(summary)
+		if !strings.HasSuffix(summary, "。") && !strings.HasSuffix(summary, "！") && !strings.HasSuffix(summary, "？") {
+			b.WriteString("。")
+		}
+	}
+	points := 0
+	for _, kp := range card.KeyPoints {
+		if points >= 5 {
+			break
+		}
+		content := strings.TrimSpace(kp.Content)
+		if content == "" {
+			continue
+		}
+		b.WriteString("要点：" + content)
+		if desc := strings.TrimSpace(kp.Description); desc != "" {
+			b.WriteString("，" + desc)
+		}
+		b.WriteString("。")
+		points++
+	}
+	clipped, _ := provider.TruncateToBudget(b.String(), maxChars)
+	return clipped
+}
+
+// synthesizeEpisodeSummary 用当前知识卡片合成"本集唯一一段总结语音"（最多 1 次真实调用）。
+//
+// 返回值：called 表示是否真的发起了一次供应商调用（缓存命中为 false），
+// done 表示总结语音已就绪（新建或缓存命中）。无卡片或卡片为空时 done=false，
+// 调用方回落到逐段解说路径。
+func (w *Worker) synthesizeEpisodeSummary(ctx context.Context, job *models.ProcessingJob, bundle *provider.ProviderBundle, snapshot narrationTaskSnapshot, providerName string, used, budget int) (called, done bool, err error) {
+	if used >= budget {
+		return false, false, nil
+	}
+	cardVersion, cardErr := w.store.GetCurrentVersion(ctx, job.SourceType, job.SourceID, store.KindKnowledgeCard)
+	if cardErr != nil || cardVersion == nil {
+		return false, false, nil
+	}
+	var card provider.KnowledgeCard
+	if unmarshalErr := json.Unmarshal([]byte(cardVersion.Payload), &card); unmarshalErr != nil {
+		return false, false, fmt.Errorf("解析知识卡片: %w", unmarshalErr)
+	}
+	text := episodeSummaryText(card, w.narrationMaxChars)
+	if text == "" {
+		return false, false, nil
+	}
+	cacheKey := narrationCacheKey(text, episodeSummaryItemID, cardVersion.Version, providerName, "", snapshot.Voice, snapshot.Language)
+	if row, hitErr := w.store.GetNarrationByCacheKey(ctx, job.SourceType, job.SourceID, episodeSummaryItemID, cacheKey); hitErr == nil && row != nil {
+		return false, true, nil // 相同输入已合成过：不再消耗调用
+	}
+	nextVersion := w.nextNarrationVersion(ctx, job.SourceType, job.SourceID, episodeSummaryItemID)
+	relPath := fmt.Sprintf("%s_%s_%s_%d.wav", job.SourceType, job.SourceID, episodeSummaryItemID, nextVersion)
+	finalPath := filepath.Join(w.narrationDir, relPath)
+	tmpPath := finalPath + ".tmp"
+	result, synthErr := bundle.Narration.Synthesize(text, snapshot.Voice, tmpPath)
+	if synthErr != nil {
+		os.Remove(tmpPath)
+		return true, false, synthErr
+	}
+	duration, durErr := audioDuration(tmpPath)
+	if durErr != nil || duration <= 0 {
+		os.Remove(tmpPath)
+		return true, false, fmt.Errorf("总结语音音频校验失败（半写文件已清理）")
+	}
+	if renameErr := os.Rename(tmpPath, finalPath); renameErr != nil {
+		os.Remove(tmpPath)
+		return true, false, fmt.Errorf("总结语音音频发布失败: %w", renameErr)
+	}
+	voice := snapshot.Voice
+	if voice == "" {
+		voice = result.Voice
+	}
+	if _, _, storeErr := w.store.CreateNarrationCached(ctx, job.SourceType, job.SourceID, episodeSummaryItemID, cacheKey, voice, result.Model, relPath, duration, result.CharCount, providerName); storeErr != nil {
+		return true, false, fmt.Errorf("总结语音写库失败: %w", storeErr)
+	}
+	w.recordCallUsage(ctx, job, "narration:"+episodeSummaryItemID, providerName, result.Model, provider.TaskUsage{InputUnits: result.CharCount, OutputUnits: int(duration)})
+	return true, true, nil
 }

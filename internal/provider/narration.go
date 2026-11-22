@@ -1,193 +1,301 @@
-// Package provider：Narration（解说音轨）TTS 合成（ADR-0019）。
-//
-// 默认实现 KokoroProvider 通过进程外 CLI 调用 Kokoro TTS 引擎（os/exec），
-// 与 audio.go 调用 ffmpeg/ffprobe 同构。Narration 只读 GeneratedDerivative（Gist），
-// 永不读可核验内容（Summary/KeyPoint/Quote/原音区间）。
+// Package provider：解说音轨 TTS 合成（Gemini TTS，云端单次调用）。
 //
 // 设计要点：
-//   - 引擎未安装时 Available() 返回 false，worker 跳过合成、不阻塞主流程。
-//   - 接口抽象为 NarrationProvider，将来换引擎（Piper / 付费 OpenAI TTS）只改实现。
-//   - 每段 Narration 强制以固定开场白"AI 解说："开头（听觉分级，ADR-0019 第 2 节）。
+//   - 每次调用都要计费并受供应商配额限制，因此 Provider 本身不做重试；
+//     429/5xx/401 一律原样报错，由调用方显式决定是否重试。
+//   - 接口抽象为 NarrationProvider，Provider 名与模型写入 narrations 表，便于审计。
+//   - 每段解说仍以固定开场白"AI 解说："开头（听觉分级）。
+//   - 单次请求有字符预算；超出时用 TruncateToBudget 做确定性截断，绝不拆成第二次请求。
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 )
 
-// KokoroProvider 通过 kokoro CLI 合成解说音轨（自托管、免费、Apache 2.0，ADR-0019）。
-//
-// kokoro 二进制预期用法（兼容 kokoro-cli / piper 风格）：
-//
-//	kokoro --text <text> --voice <voice> --output <wav> [--model <path>]
-//
-// 若 kokoro CLI 的参数风格不同，可通过 KokoroArgs 自定义。
-type KokoroProvider struct {
-	binaryPath   string        // kokoro 可执行文件路径（默认 "kokoro"）
-	defaultVoice string        // 默认音色（中文用 zf_/zm_ 前缀，如 zf_xiaobei；英文 af_heart）
-	model        string        // 模型文件路径（可选，某些发行版需要）
-	language     string        // 语言（en|zh；中文需发行版安装 misaki[zh] G2P）
-	synthTimeout time.Duration // 单次合成超时（D03；默认 120s）
+// narrationOpeningLabel 是固定开场白（听觉分级，ADR-0019 第 2 节）。
+const narrationOpeningLabel = "AI 解说："
 
-	// KokoroArgs 自定义 CLI 参数模板（D03）：不同发行版参数风格不同；
-	// 占位符 {text} {voice} {output} {model}；nil 时用默认 --text/--voice/--output。
-	KokoroArgs []string
+// geminiTTSDefaultBaseURL 是 Google AI Studio / Gemini API 的默认端点。
+const geminiTTSDefaultBaseURL = "https://generativelanguage.googleapis.com"
 
-	// synthFn 可注入的合成函数（测试用）；nil 时用真实 exec.Command。
+// GeminiTTSProvider 通过 Gemini TTS 的 interactions 接口合成解说音轨。
+//
+// 一次 Synthesize 只发一次 HTTP 请求：不解码重试、不自动分片。
+// 需要更长文本时由调用方用 TruncateToBudget 先裁剪到预算内。
+type GeminiTTSProvider struct {
+	apiKey       string
+	model        string
+	defaultVoice string
+	style        string
+	baseURL      string
+	timeout      time.Duration
+	httpClient   *http.Client
+
+	// synthFn 可注入的合成函数（测试用）；非空时跳过真实网络请求。
 	synthFn func(ctx context.Context, text, voice, outPath string) error
 }
 
-// NewKokoroProvider 构造一个 Kokoro TTS Provider。
-func NewKokoroProvider(binaryPath, defaultVoice, model string) *KokoroProvider {
-	if binaryPath == "" {
-		binaryPath = "kokoro"
-	}
+// NewGeminiTTSProvider 构造 Gemini TTS Provider。
+// apiKey 或 model 为空时 Available() 返回 false，调用方应跳过合成并给出可操作提示。
+func NewGeminiTTSProvider(apiKey, model, defaultVoice, style string) *GeminiTTSProvider {
 	if defaultVoice == "" {
-		defaultVoice = "af_heart"
+		defaultVoice = "Kore"
 	}
-	return &KokoroProvider{binaryPath: binaryPath, defaultVoice: defaultVoice, model: model, synthTimeout: 120 * time.Second}
-}
-
-// WithLanguage 设置语言（D03）：zh 时建议 zf_/zm_ 音色（官方 v1.0 中文音色，
-// 需发行版安装 misaki[zh]）；配置不匹配由 Preflight 显式提示。
-func (k *KokoroProvider) WithLanguage(lang string) *KokoroProvider {
-	k.language = lang
-	return k
-}
-
-// WithSynthTimeout 设置单次合成超时（D03）。
-func (k *KokoroProvider) WithSynthTimeout(d time.Duration) *KokoroProvider {
-	k.synthTimeout = d
-	return k
-}
-
-// Preflight 预检（D03）：引擎可用性、中文语音配置一致性；返回人读结论，
-// 不调用付费服务、不落任何文件。
-func (k *KokoroProvider) Preflight() (string, error) {
-	if !k.Available() {
-		return "", fmt.Errorf("解说引擎 %q 不可用：未安装或不在 PATH；Narration 标记为不可用，原音与学习功能不受影响", k.binaryPath)
+	return &GeminiTTSProvider{
+		apiKey:       strings.TrimSpace(apiKey),
+		model:        strings.TrimSpace(model),
+		defaultVoice: defaultVoice,
+		style:        strings.TrimSpace(style),
+		baseURL:      geminiTTSDefaultBaseURL,
+		timeout:      120 * time.Second,
 	}
-	msg := fmt.Sprintf("引擎 %q 可用；音色 %q", k.binaryPath, k.defaultVoice)
-	if k.language == "zh" && !strings.HasPrefix(k.defaultVoice, "zf_") && !strings.HasPrefix(k.defaultVoice, "zm_") {
-		return msg + "；注意：语言配置为中文但音色非 zf_/zm_ 前缀（Kokoro v1.0 中文音色），中文合成可能不成立", nil
+}
+
+// WithBaseURL 覆盖端点（测试或代理场景）。
+func (g *GeminiTTSProvider) WithBaseURL(baseURL string) *GeminiTTSProvider {
+	if strings.TrimSpace(baseURL) != "" {
+		g.baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	}
-	return msg + "；配置一致", nil
+	return g
 }
 
-// Available 探测 kokoro 二进制是否可执行（PATH 查找或绝对路径存在）。
-// 不可用时 worker 跳过 Narration 合成、不阻塞主流程（ADR-0019 R1）。
-func (k *KokoroProvider) Available() bool {
-	if k.synthFn != nil {
-		return true // 测试注入的合成函数总是可用
+// WithSynthTimeout 设置单次合成超时。
+func (g *GeminiTTSProvider) WithSynthTimeout(d time.Duration) *GeminiTTSProvider {
+	if d > 0 {
+		g.timeout = d
 	}
-	_, err := exec.LookPath(k.binaryPath)
-	return err == nil
+	return g
 }
 
-// Synthesize 将 text 合成为 wav 写入 outPath。
-// 强制在文本前加固定开场白"AI 解说："（听觉分级，让 Owner 一耳朵可辨这是 AI 串场，ADR-0019 第 2 节）。
-func (k *KokoroProvider) Synthesize(text, voice, outPath string) (*NarrationResult, error) {
-	return k.SynthesizeContext(context.Background(), text, voice, outPath)
+// WithSynthFunc 注入测试用合成函数（生产代码不用）。
+func (g *GeminiTTSProvider) WithSynthFunc(fn func(ctx context.Context, text, voice, outPath string) error) *GeminiTTSProvider {
+	clone := *g
+	clone.synthFn = fn
+	return &clone
 }
 
-// SynthesizeContext 带上下文的合成（D03）：超时受控；合成后校验输出文件存在
-// 且非空（半写文件不可发布，最终时长校验由调用方 ffprobe 复核）；
-// 错误信息只含引擎名与退出原因，不回显完整命令与配置。
-func (k *KokoroProvider) SynthesizeContext(ctx context.Context, text, voice, outPath string) (*NarrationResult, error) {
+// Available 只检查本地配置，不发网络请求、不计费。
+func (g *GeminiTTSProvider) Available() bool {
+	if g.synthFn != nil {
+		return true
+	}
+	return g.apiKey != "" && g.model != ""
+}
+
+// Name 返回 Provider 名（写入 narrations.provider 便于审计）。
+func (g *GeminiTTSProvider) Name() string { return "gemini-tts" }
+
+// DefaultVoice 返回默认音色标识。
+func (g *GeminiTTSProvider) DefaultVoice() string { return g.defaultVoice }
+
+// Preflight 预检：只报告本地配置是否可用，不调用付费服务、不落任何文件。
+func (g *GeminiTTSProvider) Preflight() (string, error) {
+	if g.synthFn != nil {
+		return fmt.Sprintf("使用注入的合成函数（测试）；音色 %q", g.defaultVoice), nil
+	}
+	if strings.TrimSpace(g.apiKey) == "" {
+		return "", fmt.Errorf("未配置 TTS_API_KEY：解说音轨不可用；原音与学习功能不受影响")
+	}
+	if strings.TrimSpace(g.model) == "" {
+		return "", fmt.Errorf("未配置 TTS_MODEL：解说音轨不可用；请在 Google AI Studio 取得支持语音输出的模型名")
+	}
+	msg := fmt.Sprintf("Gemini TTS 已配置：模型 %q，音色 %q，端点 %s", g.model, g.defaultVoice, g.baseURL)
+	if g.style != "" {
+		msg += fmt.Sprintf("，风格 %q", g.style)
+	}
+	return msg + "；预检不发起请求，试听请加 --output", nil
+}
+
+// Synthesize 将 text 合成为 wav 写入 outPath（单次请求）。
+func (g *GeminiTTSProvider) Synthesize(text, voice, outPath string) (*NarrationResult, error) {
+	return g.SynthesizeContext(context.Background(), text, voice, outPath)
+}
+
+// SynthesizeContext 带上下文的单次合成。
+// 不重试：任何非 2xx 都原样返回，避免在配额受限时重复消耗。
+func (g *GeminiTTSProvider) SynthesizeContext(ctx context.Context, text, voice, outPath string) (*NarrationResult, error) {
 	if strings.TrimSpace(text) == "" {
 		return nil, fmt.Errorf("合成文本为空")
 	}
 	if voice == "" {
-		voice = k.defaultVoice
+		voice = g.defaultVoice
 	}
-	// 听觉分级：固定开场白。用换行分隔，让引擎在开场白后略停顿。
-	fullText := "AI 解说：\n" + strings.TrimSpace(text)
+	fullText := narrationOpeningLabel + "\n" + strings.TrimSpace(text)
 	charCount := len([]rune(fullText))
 
-	if k.synthFn != nil {
-		if err := k.synthFn(ctx, fullText, voice, outPath); err != nil {
+	if g.synthFn != nil {
+		if err := g.synthFn(ctx, fullText, voice, outPath); err != nil {
 			return nil, err
 		}
 	} else {
-		if err := k.runCLI(ctx, fullText, voice, outPath); err != nil {
+		if !g.Available() {
+			return nil, fmt.Errorf("Gemini TTS 不可用：缺少 TTS_API_KEY 或 TTS_MODEL")
+		}
+		if err := g.request(ctx, fullText, voice, outPath); err != nil {
 			return nil, err
 		}
 	}
 	info, err := os.Stat(outPath)
 	if err != nil {
-		return nil, fmt.Errorf("合成产物不存在（引擎未生成输出文件）")
+		return nil, fmt.Errorf("合成产物不存在（响应中无音频块）")
 	}
 	if info.Size() == 0 {
 		return nil, fmt.Errorf("合成产物为空文件")
 	}
-	// 时长探测交给调用方（worker 已有 audioDuration 助手，复用避免重复实现）。
-	return &NarrationResult{
-		AudioPath: outPath,
-		CharCount: charCount,
-		Voice:     voice,
-		Model:     "kokoro-82m",
-	}, nil
+	return &NarrationResult{AudioPath: outPath, CharCount: charCount, Voice: voice, Model: g.model}, nil
 }
 
-// runCLI 调用 kokoro 二进制合成（D03）：context 超时受控；错误脱敏
-// （截断输出、不回显参数与路径配置）。
-func (k *KokoroProvider) runCLI(ctx context.Context, text, voice, outPath string) error {
-	timeout := k.synthTimeout
+// request 发起唯一一次 HTTP 请求并把音频写到 outPath。
+func (g *GeminiTTSProvider) request(ctx context.Context, text, voice, outPath string) error {
+	content := map[string]any{"type": "text", "text": text}
+	if g.style != "" {
+		content["annotations"] = []map[string]any{{"type": "speech_metadata", "style": g.style}}
+	}
+	body := map[string]any{
+		"model":           g.model,
+		"input":           []map[string]any{{"type": "user_input", "content": []any{content}}},
+		"response_format": map[string]any{"type": "audio", "mime_type": "audio/wav"},
+		"generation_config": map[string]any{
+			"speech_config": []map[string]any{{"voice": voice}},
+		},
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	timeout := g.timeout
 	if timeout <= 0 {
 		timeout = 120 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	args := k.KokoroArgs
-	if len(args) == 0 {
-		args = []string{"--text", "{text}", "--voice", "{voice}", "--output", "{output}"}
-	}
-	resolved := make([]string, 0, len(args)+2)
-	for _, a := range args {
-		switch a {
-		case "{text}":
-			resolved = append(resolved, text)
-		case "{voice}":
-			resolved = append(resolved, voice)
-		case "{output}":
-			resolved = append(resolved, outPath)
-		case "{model}":
-			if k.model != "" {
-				resolved = append(resolved, k.model)
-			}
-		default:
-			resolved = append(resolved, a)
-		}
-	}
-	cmd := exec.CommandContext(ctx, k.binaryPath, resolved...)
-	out, err := cmd.CombinedOutput()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, g.baseURL+"/v1beta/interactions", bytes.NewReader(raw))
 	if err != nil {
-		reason := strings.TrimSpace(string(out))
-		if len(reason) > 200 {
-			reason = reason[:200] + "…"
+		return fmt.Errorf("构造请求失败: %w", err)
+	}
+	req.Header.Set("content-type", "application/json")
+	req.Header.Set("x-goog-api-key", g.apiKey)
+
+	client := g.httpClient
+	if client == nil {
+		client = &http.Client{}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if reqCtx.Err() != nil {
+			return fmt.Errorf("Gemini TTS 请求超时（>%ds）或被取消；可能已计费，请核对后再显式重试", int(timeout.Seconds()))
 		}
-		if ctx.Err() != nil {
-			return fmt.Errorf("kokoro 合成超时（>%ds）或被取消；引擎输出末段：%s", int(timeout.Seconds()), reason)
+		return fmt.Errorf("Gemini TTS 请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	payload, readErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if readErr != nil {
+		return fmt.Errorf("读取 Gemini TTS 响应失败: %w", readErr)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		reason := strings.TrimSpace(string(payload))
+		if len(reason) > 400 {
+			reason = reason[:400] + "…"
 		}
-		return fmt.Errorf("kokoro 合成失败：%v；引擎输出末段：%s", err, reason)
+		return fmt.Errorf("Gemini TTS 返回 %d：%s", resp.StatusCode, reason)
+	}
+	audio, err := extractInteractionAudio(payload)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(outPath, audio, 0o600); err != nil {
+		return fmt.Errorf("写入合成产物失败: %w", err)
 	}
 	return nil
 }
 
-// Name 返回 Provider 名（用于 narrations 表记录 provider 字段）。
-func (k *KokoroProvider) Name() string { return "kokoro" }
-
-// DefaultVoice 返回默认音色标识。
-func (k *KokoroProvider) DefaultVoice() string { return k.defaultVoice }
-
-// WithSynthFunc 注入测试用合成函数（生产代码不用）。
-func (k *KokoroProvider) WithSynthFunc(fn func(ctx context.Context, text, voice, outPath string) error) *KokoroProvider {
-	return &KokoroProvider{
-		binaryPath: k.binaryPath, defaultVoice: k.defaultVoice, model: k.model, language: k.language, synthFn: fn,
+// extractInteractionAudio 从 interactions 响应中取出音频字节。
+func extractInteractionAudio(payload []byte) ([]byte, error) {
+	var doc struct {
+		Steps []struct {
+			Type    string `json:"type"`
+			Content []struct {
+				Type string `json:"type"`
+				Data string `json:"data"`
+			} `json:"content"`
+		} `json:"steps"`
+		OutputAudio struct {
+			Data string `json:"data"`
+		} `json:"output_audio"`
 	}
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return nil, fmt.Errorf("Gemini TTS 响应不是合法 JSON：%s", truncateForError(string(payload), 300))
+	}
+	encoded := ""
+	for _, step := range doc.Steps {
+		if step.Type != "model_output" {
+			continue
+		}
+		for _, block := range step.Content {
+			if block.Type == "audio" && block.Data != "" {
+				encoded = block.Data
+			}
+		}
+	}
+	if encoded == "" {
+		encoded = doc.OutputAudio.Data
+	}
+	if encoded == "" {
+		return nil, fmt.Errorf("Gemini TTS 响应中没有音频块：%s", truncateForError(string(payload), 300))
+	}
+	audio, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("音频块不是合法 base64: %w", err)
+	}
+	if len(audio) < 44 || string(audio[:4]) != "RIFF" {
+		return nil, fmt.Errorf("音频块不是 WAV（前 4 字节 %q）", string(audio[:minInt(4, len(audio))]))
+	}
+	return audio, nil
+}
+
+// TruncateToBudget 把文本裁剪到 maxChars 个字符以内，优先在句末断开。
+// 返回裁剪后的文本与是否发生裁剪。绝不把一个句子拆成两次请求——裁剪后仍是单次请求的输入。
+func TruncateToBudget(text string, maxChars int) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if maxChars <= 0 {
+		return trimmed, false
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxChars {
+		return trimmed, false
+	}
+	cut := runes[:maxChars]
+	// 句末标点后断开，避免半句。找不到就退回到预算处。
+	sentenceEnds := map[rune]bool{'。': true, '！': true, '？': true, '；': true, '.': true, '!': true, '?': true, ';': true}
+	for i := len(cut) - 1; i >= 0; i-- {
+		if sentenceEnds[cut[i]] {
+			return strings.TrimSpace(string(cut[:i+1])), true
+		}
+	}
+	return strings.TrimSpace(string(cut)), true
+}
+
+func truncateForError(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return string(r[:n]) + "…"
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

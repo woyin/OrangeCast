@@ -40,16 +40,21 @@ const (
 // SQLite 驱动（ADR-0006）：启动时回收 running 任务，周期领取 queued 任务，
 // 领取时设置租约，处理中心跳续约；失败/中断后任务可被重新领取（至少一次执行）。
 type Worker struct {
-	store         *store.Store
-	selector      *provider.Selector
-	tempDir       string
-	evidenceDir   string
-	narrationDir  string
-	clipDir       string
-	voiceDir      string
-	voiceSelector *provider.Selector
-	client        *http.Client
-	poll          time.Duration
+	store        *store.Store
+	selector     *provider.Selector
+	tempDir      string
+	evidenceDir  string
+	narrationDir string
+	// narrationCallBudget 是每个来源允许的真实 TTS 调用次数（默认 1）。
+	// 云端 TTS 按次数计费并受供应商配额限制，超出预算的段落不再合成。
+	narrationCallBudget int
+	// narrationMaxChars 是单次请求的字符预算：超出按句末截断，绝不拆成第二次请求。
+	narrationMaxChars int
+	clipDir             string
+	voiceDir            string
+	voiceSelector       *provider.Selector
+	client              *http.Client
+	poll                time.Duration
 	// bundleFor 选择本次任务的 provider bundle（ADR-0009 默认 Groq；测试可注入 fake）。
 	bundleFor func(*models.ProcessingJob) (*provider.ProviderBundle, error)
 	// rawAudioFor optionally substitutes the external media fetch boundary. The
@@ -61,6 +66,26 @@ type Worker struct {
 	localExport func(context.Context, *models.ProcessingJob) error
 	// onProcessed 在来源完成知识卡片并标记 processed 后调用（通知等旁路）；必须自行保证不阻塞、不 panic。
 	onProcessed func(ctx context.Context, sourceType models.SourceType, sourceID, title, summary string)
+}
+
+// WithNarrationMaxChars 设置单次 TTS 请求的字符预算（n<=0 时回落到 600）。
+// 预算决定"能说多久"：600 字约 2 分钟（实测约 4.5 字/秒）。
+func (w *Worker) WithNarrationMaxChars(n int) *Worker {
+	if n <= 0 {
+		n = 600
+	}
+	w.narrationMaxChars = n
+	return w
+}
+
+// WithNarrationCallBudget 设置每个来源允许的真实 TTS 调用次数（n<=0 时回落到 1）。
+// 云端 TTS 按次计费，默认 1 次/来源：超出的解说段落保持未合成，结果里会记录原因。
+func (w *Worker) WithNarrationCallBudget(n int) *Worker {
+	if n <= 0 {
+		n = 1
+	}
+	w.narrationCallBudget = n
+	return w
 }
 
 // WithClipDir sets where derived highlight clips live (default DATA_DIR/clips).
@@ -92,8 +117,10 @@ func NewWorker(s *store.Store, sel *provider.Selector, tempDir, evidenceDir, nar
 	client := safehttp.NewClient(10, maxAudioSize, 15*time.Minute)
 	w := &Worker{
 		store: s, selector: sel, tempDir: tempDir, evidenceDir: evidenceDir, narrationDir: narrationDir,
-		clipDir: filepath.Join(evidenceDir, "..", "clips"),
-		client:  client, poll: pollInterval,
+		clipDir:             filepath.Join(evidenceDir, "..", "clips"),
+		narrationCallBudget: 1,
+		narrationMaxChars:   600,
+		client:              client, poll: pollInterval,
 	}
 	w.taskConfigFor = func(job *models.ProcessingJob) (provider.TaskConfig, error) {
 		// R04：优先读取入队时冻结的任务配置；空（旧任务）走当前设置兼容路径，
@@ -1142,7 +1169,7 @@ func ptrStr(p *string) string {
 // 触发：紧接 doHighlight 成功后（analyze 流水线末尾），失败不阻塞主流程。
 // 依赖：读当前 Highlight 版本（取已校验的 Gist 与 Highlight.ID）。
 // 容错：
-//   - Narration Provider 不可用（如 Kokoro 未安装）→ 跳过、记 log、不阻塞。
+//   - Narration Provider 不可用（缺 TTS 凭证）→ 跳过、记 log、不阻塞。
 //   - 单段合成失败 → 跳过该段、继续其他段、记 log。
 //   - 已存在该 (highlight_id, voice, model) 的 Narration → 跳过（幂等，避免重复合成）。
 //
