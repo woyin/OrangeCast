@@ -5,7 +5,7 @@
  root.navigator.serviceWorker.addEventListener('message',event=>{
   if(event.data?.type==='OFFLINE_REVOKED'){for(const media of document.querySelectorAll('audio,video')){media.pause();media.removeAttribute('src');media.load();}return;}
   if(event.data?.type!=='OFFLINE_UPDATE_CHECK')return;
-  const recordingPanel=document.getElementById('voice-panel');
+  const recordingPanel=document.getElementById('voice-recorder');
   const safe=Array.from(document.querySelectorAll('audio,video')).every(media=>media.paused)
    && !(root.CWPVoice?.busy?.()) && !(root.CWPOfflineOperations?.busy?.())
    && !(recordingPanel&&!recordingPanel.hidden&&!root.CWPVoice?.busy);
