@@ -74,47 +74,56 @@ if(!view.querySelector('[data-view="podcast_detail"]'))return;
 });
 
 window.CWPViews.define(function(view,scope){
-if(!view.querySelector('[data-view="progress"]'))return;
+  if(!view.querySelector('[data-view="progress"]'))return;
 
-  const esc=window.CWPSafe.escapeHTML;
-  function jobTypeLabel(t) {
-    if (t === 'episode_digest') return '单集精读生成';
-    if (t === 'transcribe') return '音频转录';
-    if (t === 'analyze') return '知识卡片生成';
-    return esc(t);
-  }
-  async function refresh() {
-    if(document.hidden)return;
-    try {
-      const resp = await scope.fetch('/api/progress');
-      const data = await resp.json();
-      let html = '';
-      if (data.active) {
-        const a = data.active;
-        html += '<div class="status-bar processing"><span class="spinner"></span><div style="flex:1"><strong>正在处理：</strong><a href="/sources/' + encodeURIComponent(a.source_type) + '/' + encodeURIComponent(a.source_id) + '">' + esc(a.title) + '</a> <span class="meta">（' + esc(a.stage) + ' · ' + jobTypeLabel(a.job_type) + '）</span></div></div>';
-      } else {
-        html += '<div class="status-bar pending">当前没有正在处理的任务。</div>';
-      }
-      if (data.queued && data.queued.length > 0) {
-        html += '<h2>排队中（' + data.queued.length + '）</h2><div id="queued-list">';
-        data.queued.forEach(function(j) {
-          html += '<div class="list-item"><div class="ep-info" style="flex:1"><h3><a href="/sources/' + encodeURIComponent(j.source_type) + '/' + encodeURIComponent(j.source_id) + '">' + esc(j.title) + '</a></h3><p class="meta">' + esc(j.stage) + ' · ' + jobTypeLabel(j.job_type) + '</p></div></div>';
-        });
-        html += '</div>';
-      } else {
-        html += '<p class="empty">没有排队中的任务。</p>';
-      }
-      if (data.recent && data.recent.length > 0) {
-        html += '<h2 style="margin-top:1.5rem">最近完成</h2><div id="recent-list">';
-        data.recent.forEach(function(j) {
-          const icon = j.status === 'succeeded' ? '✅' : '❌';
-          html += '<div class="list-item"><div class="ep-info" style="flex:1"><h3><a href="/sources/' + encodeURIComponent(j.source_type) + '/' + encodeURIComponent(j.source_id) + '">' + esc(j.title) + '</a></h3><p class="meta">' + icon + (j.status === 'succeeded' ? ' 成功' : ' 失败') + ' · ' + jobTypeLabel(j.job_type) + ' · ' + (window.cwpLocalTime ? window.cwpLocalTime(j.updated_at) : j.updated_at) + '</p></div></div>';
-        });
-        html += '</div>';
-      }
-      view.querySelector('#' + 'progress-content').innerHTML = html;
-    } catch(e) {}
-  }
-  scope.interval(refresh, 5000);
+  const progress=view.querySelector('#progress-content');
+  const status=view.querySelector('#progress-update-status');
+  let pending=false;
 
+  function update(next){
+    next.querySelectorAll('[data-utc]').forEach(node=>{
+      if(window.cwpLocalTime){node.textContent=window.cwpLocalTime(node.dataset.utc);node.title=node.dataset.utc+' UTC';}
+    });
+    const focused=document.activeElement?.closest('[data-progress-job]');
+    const focusedID=focused?.dataset.progressJob;
+    const oldSections=progress.querySelectorAll('[data-progress-section]');
+    const newSections=next.querySelectorAll('[data-progress-section]');
+    oldSections.forEach((section,i)=>{
+      const incoming=newSections[i];
+      if(section.isEqualNode(incoming))return;
+      const jobs=new Map(Array.from(section.querySelectorAll('[data-progress-job]'),row=>[row.dataset.progressJob,row]));
+      incoming.querySelectorAll('[data-progress-job]').forEach(row=>{
+        const old=jobs.get(row.dataset.progressJob);
+        if(old?.isEqualNode(row))row.replaceWith(old);
+      });
+      section.replaceChildren(...incoming.childNodes);
+    });
+    if(focusedID&&!progress.contains(document.activeElement)){
+      const replacement=Array.from(progress.querySelectorAll('[data-progress-job]')).find(row=>row.dataset.progressJob===focusedID);
+      (replacement?.querySelector('a')||view).focus({preventScroll:true});
+    }
+  }
+
+  async function refresh(){
+    if(document.hidden||pending)return;
+    pending=true;
+    try{
+      const response=await scope.fetch('/progress',{headers:{'X-CWP-View':'1'},cache:'no-store'});
+      if(response.status===401||response.status===403||response.redirected&&/\/(login|register)$/.test(new URL(response.url).pathname)){
+        window.CWPNavigation.expire();return;
+      }
+      if(!response.ok)throw Error('progress unavailable');
+      const html=await response.text();
+      if(scope.signal.aborted)return;
+      const next=new DOMParser().parseFromString(html,'text/html').querySelector('#progress-content');
+      if(!next)throw Error('missing progress');
+      update(next);
+      status.hidden=true;
+    }catch(error){
+      if(scope.signal.aborted)return;
+      status.textContent='暂时无法刷新。当前显示上次获取的进度。';
+      status.hidden=false;
+    }finally{pending=false;}
+  }
+  scope.interval(refresh,5000);
 });

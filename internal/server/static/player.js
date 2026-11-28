@@ -50,7 +50,8 @@ window.CWPViews.define(function(view,scope) {
     bufferedEl.style.width = Math.round(Math.min(1, Math.max(0, ratio)) * 100) + '%';
   }
 
-  const segs = Array.from(view.querySelectorAll('.transcript .seg'));
+  const transcript = view.querySelector('#transcript');
+  const segs = Array.from(transcript?.querySelectorAll('.seg') || []);
   const chapters = Array.from(view.querySelectorAll('.chapter'));
   const quotes = Array.from(view.querySelectorAll('.quote'));
 
@@ -106,7 +107,13 @@ window.CWPViews.define(function(view,scope) {
       transport.play();
     }
   }
-  segs.forEach(s => on(s,'click', () => jumpTo(s)));
+  on(transcript, 'click', event => {
+    const seek = event.target.closest('.seg-seek');
+    if (seek) { jumpTo(seek.nextElementSibling); return; }
+    const segment = event.target.closest('.seg');
+    const selection = window.getSelection();
+    if (segment && (selection?.isCollapsed !== false || !selection.containsNode(segment, true))) jumpTo(segment);
+  });
   chapters.forEach(c => on(c,'click', event => {event.preventDefault();jumpTo(c);}));
   quotes.forEach(q => on(q,'click', () => jumpTo(q)));
 

@@ -90,15 +90,16 @@ func currentSourceJob(r *http.Request, srv *Server, sourceType models.SourceType
 	}
 	position := 0
 	for _, queued := range progress.Queued {
-		if queued.SourceType != sourceType {
-			continue
+		blocked := progress.Blocked[queued.ID]
+		if blocked == "" {
+			position++
 		}
-		position++
-		if queued.SourceID == sourceID {
-			return &sourceProgressJob{
-				Type: string(queued.JobType), Label: jobTypeLabel(queued.JobType), Status: "queued",
-				QueuedPosition: position,
+		if queued.SourceType == sourceType && queued.SourceID == sourceID {
+			job := &sourceProgressJob{Type: string(queued.JobType), Label: jobTypeLabel(queued.JobType), Status: "queued", QueuedPosition: position}
+			if blocked != "" {
+				job.Status, job.QueuedPosition = blocked, 0
 			}
+			return job
 		}
 	}
 	return nil
@@ -107,6 +108,9 @@ func currentSourceJob(r *http.Request, srv *Server, sourceType models.SourceType
 // nextStepHint 把状态翻成一句“接下来会发生什么”，避免页面停在旧进度上。
 func nextStepHint(status models.EpisodeProcessingStatus, job *sourceProgressJob) string {
 	if job != nil {
+		if label := blockedProgressLabel(job.Status); label != "" {
+			return label + "：" + job.Label
+		}
 		if job.QueuedPosition > 0 {
 			return "排队中：第 " + strconv.Itoa(job.QueuedPosition) + " 位，轮到后自动开始"
 		}

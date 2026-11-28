@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,17 @@ import (
 	"github.com/google/uuid"
 	"github.com/woyin/orangecast/internal/models"
 	"github.com/woyin/orangecast/internal/provider"
+	"modernc.org/sqlite"
 )
+
+func init() {
+	sqlite.MustRegisterDeterministicScalarFunction("cwp_snip_note_contains", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		return strings.Contains(strings.ToLower(fmt.Sprint(args[0])), fmt.Sprint(args[1])), nil
+	})
+	sqlite.MustRegisterDeterministicScalarFunction("cwp_snip_tag_equal", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		return strings.EqualFold(fmt.Sprint(args[0]), fmt.Sprint(args[1])), nil
+	})
+}
 
 // CreateLearningExcerpt accepts only a contiguous window from an existing,
 // immutable audio transcript. It never infers segments or downloads audio.
@@ -254,13 +265,58 @@ func (s *Store) ListLearningExcerpts(ctx context.Context, limit int) ([]ExcerptL
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	return s.listLearningExcerpts(ctx, "", nil, limit, 0)
+}
+
+// SearchLearningExcerpts matches the whole library before applying pagination.
+func (s *Store) SearchLearningExcerpts(ctx context.Context, tag, note string, limit, offset int) ([]ExcerptListing, error) {
+	var filters []string
+	var args []any
+	if tag != "" {
+		filters = append(filters, `EXISTS (SELECT 1 FROM json_each(e.tags_json) t WHERE t.type='text' AND cwp_snip_tag_equal(t.value,?))`)
+		args = append(args, tag)
+	}
+	if note != "" {
+		filters = append(filters, `cwp_snip_note_contains(e.note,?)`)
+		args = append(args, strings.ToLower(note))
+	}
+	return s.listLearningExcerpts(ctx, strings.Join(filters, " AND "), args, limit, offset)
+}
+
+// LearningExcerptTags returns tag choices across all saved excerpts.
+func (s *Store) LearningExcerptTags(ctx context.Context) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT DISTINCT t.value FROM learning_excerpts e, json_each(e.tags_json) t WHERE t.type='text' AND t.value!='' ORDER BY t.value`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tags []string
+	for rows.Next() {
+		var tag string
+		if err := rows.Scan(&tag); err != nil {
+			return nil, err
+		}
+		tags = append(tags, tag)
+	}
+	return tags, rows.Err()
+}
+
+// LearningExcerptListing loads a specific excerpt for an edit retry.
+func (s *Store) LearningExcerptListing(ctx context.Context, id string) ([]ExcerptListing, error) {
+	return s.listLearningExcerpts(ctx, "e.id=?", []any{id}, 1, 0)
+}
+
+func (s *Store) listLearningExcerpts(ctx context.Context, filter string, args []any, limit, offset int) ([]ExcerptListing, error) {
+	if filter != "" {
+		filter = " WHERE " + filter
+	}
 	rows, err := s.DB.QueryContext(ctx, `SELECT `+learningExcerptColumns+`,
  COALESCE(CASE e.source_type WHEN 'episode' THEN ep.title ELSE up.original_filename END,'')
  FROM learning_excerpts e
  LEFT JOIN source_snapshots s ON s.id=e.snapshot_id
  LEFT JOIN episodes ep ON e.source_type='episode' AND ep.id=e.source_id
  LEFT JOIN uploads up ON e.source_type='upload' AND up.id=e.source_id
- ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?`, limit)
+ `+filter+` ORDER BY e.created_at DESC, e.rowid DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, err
 	}

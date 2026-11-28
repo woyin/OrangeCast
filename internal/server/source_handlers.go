@@ -59,12 +59,14 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status, lastError := srv.sourceStatusAndError(r.Context(), sourceType, sourceID)
-	audioURL, err := srv.sourceAudioURL(r.Context(), sourceType, sourceID)
+	audio, _ := srv.store.GetEvidenceAudio(r.Context(), sourceType, sourceID)
+	audioURL, err := srv.sourceAudioURL(r.Context(), sourceType, sourceID, audio != nil)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	title, summary, segments, card := srv.sourceDetailContent(r.Context(), sourceType, sourceID, status)
+	transcript, _ := srv.store.GetCurrentVersion(r.Context(), sourceType, sourceID, store.KindTranscript)
+	title, summary, segments, card := srv.sourceDetailContent(r.Context(), sourceType, sourceID, status, transcript)
 
 	data := map[string]any{
 		"Title":      title,
@@ -78,10 +80,12 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 		"SourceID":   sourceID,
 		"CSRF":       auth.CSRFValue(r),
 	}
-	if audio, err := srv.store.GetEvidenceAudio(r.Context(), sourceType, sourceID); err == nil {
-		data["AudioSHA256"] = audio.SHA256
+	var audioSHA string
+	if audio != nil {
+		audioSHA = audio.SHA256
+		data["AudioSHA256"] = audioSHA
 	}
-	identity, checkErr := srv.store.CheckListeningIdentity(r.Context(), models.ListeningQueueItem{SourceType: sourceType, SourceID: sourceID, Mode: "original", AudioSHA256: srv.sourceAudioSHA(r.Context(), sourceType, sourceID)})
+	identity, checkErr := srv.store.CheckListeningIdentity(r.Context(), models.ListeningQueueItem{SourceType: sourceType, SourceID: sourceID, Mode: "original", AudioSHA256: audioSHA})
 	if checkErr != nil {
 		http.Error(w, "检查播放来源失败", 500)
 		return
@@ -136,7 +140,7 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 		data["PracticeQuestions"] = views
 	}
 	// 高光片段：区间由 Citation 解析，下载走 /api/clip（按源音频 sha256 缓存）。
-	if highlights, err := srv.highlightClipViews(r, sourceType, sourceID); err == nil {
+	if highlights, err := srv.highlightClipViews(r, sourceType, sourceID, segments); err == nil {
 		data["Highlights"] = highlights
 	}
 	// G07：本源的精读修订列表（生成/继续精读入口，持久身份不猜"最近一篇"）。
@@ -191,7 +195,7 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 当前转录版本下的说话人映射与页内双语对齐译文
-	if trVer, err := srv.store.GetCurrentVersion(r.Context(), sourceType, sourceID, store.KindTranscript); err == nil {
+	if trVer := transcript; trVer != nil {
 		data["CurrentTranscriptVersion"] = trVer.Version
 		speakerSet := map[string]bool{}
 		var speakers []string
@@ -235,17 +239,16 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 		data["ExportMsg"] = truncateRunes(msg, 200)
 		data["ExportFailed"] = r.URL.Query().Get("export_ok") != "1"
 	}
-	srv.tmpl.Render(w, "source_detail.html", data)
+	srv.tmpl.RenderView(w, r, "source_detail.html", data)
 }
 
 // highlightClipViews 把当前高光版本解析为可播放/可下载的片段视图。
 // 没有可解析区间的高光不出现在下载列表里，避免给出无法核验的片段。
-func (srv *Server) highlightClipViews(r *http.Request, sourceType models.SourceType, sourceID string) ([]map[string]any, error) {
-	version, err := srv.store.GetCurrentVersion(r.Context(), sourceType, sourceID, store.KindHighlight)
-	if err != nil {
-		return nil, err
+func (srv *Server) highlightClipViews(r *http.Request, sourceType models.SourceType, sourceID string, segments []provider.Segment) ([]map[string]any, error) {
+	if len(segments) == 0 {
+		return nil, nil
 	}
-	transcript, err := srv.store.GetCurrentVersion(r.Context(), sourceType, sourceID, store.KindTranscript)
+	version, err := srv.store.GetCurrentVersion(r.Context(), sourceType, sourceID, store.KindHighlight)
 	if err != nil {
 		return nil, err
 	}
@@ -253,13 +256,9 @@ func (srv *Server) highlightClipViews(r *http.Request, sourceType models.SourceT
 	if err := json.Unmarshal([]byte(version.Payload), &set); err != nil {
 		return nil, err
 	}
-	var payload provider.TranscriptPayload
-	if err := json.Unmarshal([]byte(transcript.Payload), &payload); err != nil {
-		return nil, err
-	}
 	out := make([]map[string]any, 0, len(set.Highlights))
 	for _, h := range set.Highlights {
-		start, end, ok := provider.ResolveCitationSpan(h.Citations, payload.Segments)
+		start, end, ok := provider.ResolveCitationSpan(h.Citations, segments)
 		if !ok || end <= start {
 			continue
 		}
@@ -273,9 +272,9 @@ func (srv *Server) highlightClipViews(r *http.Request, sourceType models.SourceT
 	return out, nil
 }
 
-func (srv *Server) sourceAudioURL(ctx context.Context, sourceType models.SourceType, sourceID string) (string, error) {
+func (srv *Server) sourceAudioURL(ctx context.Context, sourceType models.SourceType, sourceID string, hasEvidenceAudio bool) (string, error) {
 	audioURL := "/api/audio/" + string(sourceType) + "/" + sourceID
-	if _, err := srv.store.GetEvidenceAudio(ctx, sourceType, sourceID); err == nil {
+	if hasEvidenceAudio {
 		return audioURL, nil
 	}
 	if sourceType == models.SourceEpisode {
@@ -291,7 +290,7 @@ func (srv *Server) sourceAudioURL(ctx context.Context, sourceType models.SourceT
 	return audioURL, nil
 }
 
-func (srv *Server) sourceDetailContent(ctx context.Context, sourceType models.SourceType, sourceID string, status models.EpisodeProcessingStatus) (string, string, []provider.Segment, map[string]any) {
+func (srv *Server) sourceDetailContent(ctx context.Context, sourceType models.SourceType, sourceID string, status models.EpisodeProcessingStatus, transcript *models.ArtifactVersion) (string, string, []provider.Segment, map[string]any) {
 	segments := []provider.Segment(nil)
 	title, summary := titleForStatus(status), ""
 	if sourceType == models.SourceEpisode {
@@ -302,7 +301,7 @@ func (srv *Server) sourceDetailContent(ctx context.Context, sourceType models.So
 		title = upload.OriginalFilename
 	}
 	var card map[string]any
-	if transcript, err := srv.store.GetCurrentVersion(ctx, sourceType, sourceID, store.KindTranscript); err == nil {
+	if transcript != nil {
 		var payload provider.TranscriptPayload
 		if json.Unmarshal([]byte(transcript.Payload), &payload) == nil {
 			segments = payload.Segments

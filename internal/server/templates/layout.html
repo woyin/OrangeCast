@@ -1,3 +1,7 @@
+{{define "page-main"}}<main class="container" id="page-view" tabindex="-1">
+{{block "content" .}}{{end}}
+</main>{{end}}
+{{define "page-fragment"}}<title>{{template "title" .}}</title>{{template "page-main" .}}{{end}}
 {{define "layout"}}<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -146,9 +150,7 @@
 <label><input id="voice-keep-audio" type="checkbox">保存笔记后保留录音（默认删除录音）</label><button id="voice-save" type="button">保存为个人理解笔记</button><button id="voice-delete" type="button">删除语音草稿和录音</button>
 </aside>
 <p id="navigation-feedback" class="container" aria-live="polite" hidden></p>
-<main class="container" id="page-view" tabindex="-1">
-{{block "content" .}}{{end}}
-</main>
+{{template "page-main" .}}
 </div>
 </div>
 <script>

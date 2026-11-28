@@ -7,6 +7,7 @@ import (
 	"html/template"
 	"io"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,20 @@ func (t *Templates) Render(w io.Writer, name string, data any) error {
 		return fmt.Errorf("未知模板: %s", name)
 	}
 	return tmpl.ExecuteTemplate(w, "layout", data)
+}
+
+// RenderView sends just the title and main content for listening-preserving GET navigation.
+func (t *Templates) RenderView(w http.ResponseWriter, r *http.Request, name string, data any) error {
+	w.Header().Add("Vary", "X-CWP-View")
+	if r.Method != http.MethodGet || r.Header.Get("X-CWP-View") != "1" {
+		return t.Render(w, name, data)
+	}
+	tmpl, ok := t.pages[name]
+	if !ok {
+		return fmt.Errorf("未知模板: %s", name)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	return tmpl.ExecuteTemplate(w, "page-fragment", data)
 }
 
 // formatSeconds 把秒数格式化为 mm:ss 或 h:mm:ss。

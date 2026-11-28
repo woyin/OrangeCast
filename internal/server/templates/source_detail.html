@@ -254,7 +254,7 @@
         {{$mapped := ""}}{{if $.SpeakerMappings}}{{$mapped = index $.SpeakerMappings $seg.Speaker}}{{end}}
         <strong class="speaker">{{if $mapped}}{{$mapped}}（{{$seg.Speaker}}）{{else}}{{$seg.Speaker}}{{end}}</strong>
       {{end}}{{$speaker = $seg.Speaker}}
-      <span class="seg" data-id="{{$seg.ID}}" data-start="{{$seg.Start}}" data-end="{{$seg.End}}" data-idx="{{$i}}"><span class="seg-orig">{{$seg.Text}}</span>{{if $.Translations}}{{$tr := index $.Translations $seg.ID}}{{if $tr}}<span class="seg-trans" title="对齐译文（非原话）">{{$tr}}</span>{{else}}<span class="seg-trans missing" title="本段没有当前版本的译文">（本段尚无译文，显示原文）</span>{{end}}{{end}}</span><button type="button" class="note-segment" data-segment-id="{{$seg.ID}}" data-position="{{$seg.Start}}">记笔记</button><button class="seg-paraphrase-btn" title="用别的话重新讲解这段（AI 讲解·非原文）" data-seg-id="{{$seg.ID}}">重讲</button>
+      {{if $.AudioURL}}<button type="button" class="seg-seek player-chip" aria-label="从 {{formatTime $seg.Start}} 播放这句">{{formatTime $seg.Start}}</button>{{end}}<span class="seg" data-id="{{$seg.ID}}" data-start="{{$seg.Start}}" data-end="{{$seg.End}}" data-idx="{{$i}}"><span class="seg-orig">{{$seg.Text}}</span>{{if $.Translations}}{{$tr := index $.Translations $seg.ID}}{{if $tr}}<span class="seg-trans" title="对齐译文（非原话）">{{$tr}}</span>{{else}}<span class="seg-trans missing" title="本段没有当前版本的译文">（本段尚无译文，显示原文）</span>{{end}}{{end}}</span><button type="button" class="note-segment" data-segment-id="{{$seg.ID}}" data-position="{{$seg.Start}}">记笔记</button><button class="seg-paraphrase-btn" title="用别的话重新讲解这段（AI 讲解·非原文）" data-seg-id="{{$seg.ID}}">重讲</button>
     {{else}}
     <p class="empty">暂无转录稿，请先点击「处理」。</p>
     {{end}}
@@ -437,15 +437,10 @@
   <input type="hidden" name="source_id" value="{{.SourceID}}">
   <label>候选观点内容 <textarea name="content" rows="2" required placeholder="输入可独立表达的具体观点"></textarea></label>
   {{if .Segments}}
-  <fieldset class="evidence-picker">
-    <legend>选择依据片段（自动产生 Citation，无需手填标识）</legend>
-    {{range .Segments}}
-    <label class="evidence-option">
-      <input type="checkbox" data-candidate-citation value="{{.ID}}">
-      <span class="ts">{{formatTime .Start}}</span> {{.Text}}
-    </label>
-    {{end}}
-  </fieldset>
+  <details data-candidate-segments>
+    <summary>选择依据片段</summary>
+    <fieldset class="evidence-picker"><legend>原文片段</legend></fieldset>
+  </details>
   {{end}}
   <input type="hidden" name="citations_json" id="candidate-citations-json" value="[]">
   <p class="meta" id="candidate-citation-summary" aria-live="polite">尚未选择证据片段；先点选原文句子。</p>

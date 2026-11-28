@@ -43,21 +43,35 @@ window.CWPViews.define(function(view,scope){
  if(candidateForm){
   const citeInput=candidateForm.querySelector('[name=citations_json]');
   const boxes=Array.from(candidateForm.querySelectorAll('[data-candidate-citation]'));
-  const picker=candidateForm.querySelector('#candidate-segment-picker');
+  const picker=candidateForm.querySelector('[data-candidate-segments]');
   const summary=candidateForm.querySelector('#candidate-citation-summary');
   const sync=()=>{
    const chosen=boxes.filter(b=>b.checked).map(b=>b.value).filter(Boolean);
    if(citeInput)citeInput.value=JSON.stringify(chosen);
    if(summary)summary.textContent=chosen.length?'已选 '+chosen.length+' 段证据：'+chosen.join('、'):'尚未选择证据片段；先勾选原文句子或段落。';
   };
-  boxes.forEach(b=>scope.on(b,'change',sync));
-  if(picker)scope.on(picker,'change',()=>{
-   const chosen=new Set(Array.from(picker.selectedOptions).map(o=>o.value).filter(Boolean));
-   boxes.forEach(b=>{b.checked=chosen.has(b.value);});sync();
-  });
+  function loadSegments(){
+   if(!picker.open||boxes.length)return;
+   const options=document.createDocumentFragment();
+   for(const segment of view.querySelectorAll('.transcript .seg')){
+    const label=document.createElement('label');label.className='evidence-option';
+    const box=document.createElement('input');box.type='checkbox';box.value=segment.dataset.id;box.dataset.candidateCitation='';
+    const seek=segment.previousElementSibling;
+    const time=seek?.matches('.seg-seek')?' ['+seek.textContent+']':'';
+    label.append(box,time+' '+segment.querySelector('.seg-orig').textContent);
+    options.append(label);boxes.push(box);
+   }
+   picker.querySelector('fieldset').append(options);
+  }
+  if(picker){scope.on(picker,'toggle',loadSegments);loadSegments();}
+  scope.on(candidateForm,'change',event=>{if(event.target.matches('[data-candidate-citation]'))sync();});
   scope.on(candidateForm,'submit',event=>{
    sync();
-   if(!boxes.some(b=>b.checked)){event.preventDefault();if(summary)summary.textContent='请先选择至少一段原文作为 Citation，再记录候选观点。';}
+   if(!boxes.some(b=>b.checked)){
+    event.preventDefault();
+    if(picker){picker.open=true;loadSegments();picker.querySelector('summary').focus();}
+    if(summary)summary.textContent='请先选择至少一段原文作为 Citation，再记录候选观点。';
+   }
   });
   sync();
  }

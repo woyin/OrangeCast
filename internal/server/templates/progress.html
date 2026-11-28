@@ -2,10 +2,12 @@
 {{define "content"}}
 <div data-view="progress" hidden></div>
 <h1>处理进度</h1>
+<p id="progress-update-status" aria-live="polite" hidden></p>
 
 <div id="progress-content">
+<div data-progress-section>
 {{with .Active}}
-<div class="status-bar processing">
+<div class="status-bar processing" data-progress-job="{{.Job.ID}}">
   <span class="spinner"></span>
   <div class="grow">
     <strong>正在处理：</strong><a href="/sources/{{.Job.SourceType}}/{{.Job.SourceID}}">{{.Title}}</a>
@@ -16,12 +18,13 @@
 <div class="status-bar pending">当前没有正在处理的任务。</div>
 {{end}}
 
-<div id="queued-section">
+</div>
+<div id="queued-section" data-progress-section>
 {{if .Queued}}
 <h2>排队中（{{len .Queued}}）</h2>
 <div id="queued-list">
 {{range .Queued}}
-<div class="list-item">
+<div class="list-item" data-progress-job="{{.Job.ID}}">
   <div class="ep-info grow">
     <h3><a href="/sources/{{.Job.SourceType}}/{{.Job.SourceID}}">{{.Title}}</a></h3>
     <p class="meta">{{.Stage}} · {{if eq (printf "%s" .Job.JobType) "episode_digest"}}单集精读生成{{else if eq (printf "%s" .Job.JobType) "transcribe"}}音频转录{{else if eq (printf "%s" .Job.JobType) "analyze"}}知识卡片生成{{else}}{{.Job.JobType}}{{end}}</p>
@@ -34,11 +37,12 @@
 {{end}}
 </div>
 
+<div data-progress-section>
 {{if .Recent}}
 <h2>最近完成</h2>
 <div id="recent-list">
 {{range .Recent}}
-<div class="list-item">
+<div class="list-item" data-progress-job="{{.Job.ID}}">
   <div class="ep-info grow">
     <h3><a href="/sources/{{.Job.SourceType}}/{{.Job.SourceID}}">{{.Title}}</a></h3>
     <p class="meta">{{if eq (printf "%s" .Job.Status) "succeeded"}}✅ 成功{{else}}❌ 失败{{end}} · {{if eq (printf "%s" .Job.JobType) "episode_digest"}}单集精读生成{{else if eq (printf "%s" .Job.JobType) "transcribe"}}音频转录{{else if eq (printf "%s" .Job.JobType) "analyze"}}知识卡片生成{{else}}{{.Job.JobType}}{{end}} · <time data-utc="{{.Job.UpdatedAt}}">{{.Job.UpdatedAt}}</time></p>
@@ -47,6 +51,7 @@
 {{end}}
 </div>
 {{end}}
+</div>
 
 </div>
 

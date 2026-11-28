@@ -37,7 +37,7 @@
   <p class="meta"><a href="{{.Link}}">回到原文这一段</a> · <a href="{{.ClipURL}}" target="_blank" rel="noopener">独立试听原音</a></p>
 
   <div class="snip-actions">
-    <form method="post" action="/snips/action" class="inline-form">
+    <form method="post" action="{{$.Action}}" class="inline-form">
       <input type="hidden" name="_csrf" value="{{$.CSRF}}">
       <input type="hidden" name="id" value="{{.ID}}">
       <button type="submit" name="action" value="expand_start" class="player-chip" title="向前多包一句">+ 前一句</button>
@@ -47,7 +47,7 @@
       <button type="submit" name="action" value="enroll_review" class="player-chip">加入每日回顾</button>
       <button type="submit" name="action" value="delete" class="link-button">删除</button>
     </form>
-    <form method="post" action="/snips/action" class="inline-form">
+    <form method="post" action="{{$.Action}}" class="inline-form">
       <input type="hidden" name="_csrf" value="{{$.CSRF}}">
       <input type="hidden" name="id" value="{{.ID}}">
       <button type="submit" name="action" value="calibrate" class="player-chip" title="可选动作：让模型只从当前冻结的相邻句子给出建议边界；不会自动改动区间">AI 边界校准建议</button>
@@ -61,7 +61,7 @@
     <p class="hint">建议区间与现有区间 {{.BaseRange}} 分开记录；不点“采用”不会改变片段。</p>
     {{if .Rationale}}<p class="meta">{{.Rationale}}</p>{{end}}
     {{if eq .Status "proposed"}}
-    <form method="post" action="/snips/action" class="inline-form">
+    <form method="post" action="{{$.Action}}" class="inline-form">
       <input type="hidden" name="_csrf" value="{{$.CSRF}}">
       <input type="hidden" name="id" value="{{$snipID}}">
       <input type="hidden" name="calibration_id" value="{{.ID}}">
@@ -72,9 +72,9 @@
   </div>
   {{end}}
 
-  <details>
+  <details{{if .DraftError}} open{{end}}>
     <summary>备注、标签与提升素材</summary>
-    <form method="post" action="/snips/action" class="subform">
+    <form method="post" action="{{$.Action}}" class="subform">
       <input type="hidden" name="_csrf" value="{{$.CSRF}}">
       <input type="hidden" name="id" value="{{.ID}}">
       <input type="hidden" name="action" value="meta">
@@ -83,7 +83,7 @@
       <label>标签（逗号分隔）<input name="tags" value="{{if .DraftError}}{{.DraftTagsCSV}}{{else}}{{.TagsCSV}}{{end}}" placeholder="架构, 决策, 书单"></label>
       <button type="submit" class="btn btn-secondary">保存备注与标签</button>
     </form>
-    <form method="post" action="/snips/action" class="subform">
+    <form method="post" action="{{$.Action}}" class="subform">
       <input type="hidden" name="_csrf" value="{{$.CSRF}}">
       <input type="hidden" name="id" value="{{.ID}}">
       <input type="hidden" name="action" value="promote_candidate">
@@ -93,6 +93,9 @@
   </details>
 </article>
 {{else}}
-<p class="empty">还没有保存的片段。在任意节目播放时点击“✂ Snip”即可捕获。</p>
+{{if .Draft}}<p>片段已不可用。可复制下方内容。</p><label>个人备注<textarea readonly>{{.Draft.Note}}</textarea></label><label>标签<input value="{{.Draft.TagsCSV}}" readonly></label>
+{{else if or .FilterTag .FilterNote .Previous}}<p class="empty">本页没有匹配的片段。</p>
+{{else}}<p class="empty">还没有保存的片段。在任意节目播放时点击“✂ Snip”即可捕获。</p>{{end}}
 {{end}}
+{{if or .Previous .Next}}<nav aria-label="片段分页">{{if .Previous}}<a class="btn btn-secondary" href="{{.Previous}}">上一页</a>{{end}} {{if .Next}}<a class="btn btn-secondary" href="{{.Next}}">下一页</a>{{end}}</nav>{{end}}
 {{end}}

@@ -192,5 +192,5 @@ func (srv *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	data["ReadyArticles"], data["PendingArticles"] = ready, pending
-	srv.tmpl.Render(w, "dashboard.html", data)
+	srv.tmpl.RenderView(w, r, "dashboard.html", data)
 }

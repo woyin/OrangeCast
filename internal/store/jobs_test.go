@@ -199,6 +199,36 @@ func TestGetProcessingProgress(t *testing.T) {
 	}
 }
 
+func TestGetProcessingProgressMatchesClaimOrder(t *testing.T) {
+	s := newTestStore(t)
+	ctx := t.Context()
+	var ids []string
+	for _, kind := range []models.JobType{models.JobTranscribe, models.JobAnalyze, models.JobHighlight} {
+		job, err := s.EnqueueJob(ctx, models.SourceEpisode, seedEpisodeForJob(t, s), kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, job.ID)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE processing_jobs SET priority=5,created_at='9999-01-01' WHERE id=?`, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE processing_jobs SET priority=10,stop_requested=1 WHERE id=?`, ids[2]); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := s.GetProcessingProgress(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := s.ClaimNextJob(ctx, "60 seconds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(progress.Queued) != 3 || claimed == nil || claimed.ID != ids[1] || progress.Queued[0].ID != claimed.ID || progress.Queued[1].ID != ids[0] || progress.Blocked[ids[2]] != "stopping" {
+		t.Fatalf("进度顺序与可领取任务不一致：进度=%+v，领取=%+v", progress, claimed)
+	}
+}
+
 // TestSourceTitleAndStatus 验证 SourceTitle/SourceStatus 对 episode 与未知 source 的行为。
 func TestSourceTitleAndStatus(t *testing.T) {
 	s := newTestStore(t)

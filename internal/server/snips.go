@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/woyin/orangecast/internal/auth"
@@ -46,43 +48,43 @@ func (srv *Server) handleSnips(w http.ResponseWriter, r *http.Request) {
 }
 
 // snipDraft 是保存失败时保留的 Owner 草稿（只存在于本次响应，不写库）。
-type snipDraft struct{ Note, TagsCSV string }
+type snipDraft struct{ ID, Note, TagsCSV string }
 
-// renderSnipsPage 渲染片段页；drafts 非空时把草稿回填到对应片段，
-// 保证一次编辑失败不会丢掉 Owner 已经写下的内容。
-func (srv *Server) renderSnipsPage(w http.ResponseWriter, r *http.Request, drafts map[string]snipDraft, pageError string, status int) {
-	filterTag := strings.TrimSpace(r.URL.Query().Get("tag"))
-	filterNote := strings.TrimSpace(r.URL.Query().Get("q"))
-	list, err := srv.store.ListLearningExcerpts(r.Context(), 200)
+// renderSnipsPage 渲染一页筛选结果；保存失败时直接回填到被编辑的片段。
+func (srv *Server) renderSnipsPage(w http.ResponseWriter, r *http.Request, draft *snipDraft, pageError string, status int) {
+	const perPage = 50
+	page := pageParam(r)
+	query := snipFilters(r)
+	filterTag, filterNote := query.Get("tag"), query.Get("q")
+	var list []store.ExcerptListing
+	var err error
+	if draft == nil {
+		list, err = srv.store.SearchLearningExcerpts(r.Context(), filterTag, filterNote, perPage+1, min(page-1, math.MaxInt/perPage)*perPage)
+	} else {
+		list, err = srv.store.LearningExcerptListing(r.Context(), draft.ID)
+	}
 	if err != nil {
 		http.Error(w, "读取片段失败", http.StatusInternalServerError)
 		return
 	}
+	tagOptions, err := srv.store.LearningExcerptTags(r.Context())
+	if err != nil {
+		http.Error(w, "读取片段标签失败", http.StatusInternalServerError)
+		return
+	}
+	var previous, next string
+	if len(list) > perPage {
+		list = list[:perPage]
+		query.Set("page", strconv.Itoa(page+1))
+		next = "/snips?" + query.Encode()
+	}
+	if draft == nil && page > 1 {
+		query.Set("page", strconv.Itoa(page-1))
+		previous = "/snips?" + query.Encode()
+	}
 	segText := map[string]map[string]string{}
-	allTags := map[string]bool{}
 	views := make([]snipView, 0, len(list))
 	for _, e := range list {
-		for _, tg := range e.Tags {
-			if tg != "" {
-				allTags[tg] = true
-			}
-		}
-		if filterTag != "" {
-			matched := false
-			for _, tg := range e.Tags {
-				if strings.EqualFold(tg, filterTag) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		// 备注筛选按 Owner 自己写的备注做大小写不敏感的子串匹配。
-		if filterNote != "" && !strings.Contains(strings.ToLower(e.Note), strings.ToLower(filterNote)) {
-			continue
-		}
 		texts, ok := segText[e.SnapshotID]
 		if !ok {
 			texts = map[string]string{}
@@ -131,31 +133,45 @@ func (srv *Server) renderSnipsPage(w http.ResponseWriter, r *http.Request, draft
 			}
 		}
 	}
-	// 回填草稿：保存失败时页面仍显示 Owner 写下的备注与标签。
-	for i := range views {
-		if d, ok := drafts[views[i].ID]; ok {
-			views[i].DraftNote = d.Note
-			views[i].DraftTagsCSV = d.TagsCSV
-			views[i].DraftError = pageError
-		}
+	if draft != nil && len(views) > 0 {
+		views[0].DraftNote = draft.Note
+		views[0].DraftTagsCSV = draft.TagsCSV
+		views[0].DraftError = pageError
 	}
-	var tagOptions []string
-	for tg := range allTags {
-		tagOptions = append(tagOptions, tg)
-	}
+	query = snipFilters(r)
 	if status == 0 {
 		status = http.StatusOK
 	}
-	w.WriteHeader(status)
-	_ = srv.tmpl.Render(w, "snips.html", map[string]any{
+	if status != http.StatusOK {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+	}
+	_ = srv.tmpl.RenderView(w, r, "snips.html", map[string]any{
 		"Snips":      views,
 		"Tags":       tagOptions,
 		"FilterTag":  filterTag,
 		"FilterNote": filterNote,
+		"Previous":   previous,
+		"Next":       next,
+		"Action":     "/snips/action?" + query.Encode(),
+		"Draft":      draft,
 		"Msg":        strings.TrimSpace(r.URL.Query().Get("msg")),
 		"PageError":  pageError,
 		"CSRF":       auth.CSRFValue(r),
 	})
+}
+
+func snipFilters(r *http.Request) url.Values {
+	query := url.Values{}
+	for _, key := range []string{"tag", "q"} {
+		if value := strings.TrimSpace(r.URL.Query().Get(key)); value != "" {
+			query.Set(key, value)
+		}
+	}
+	if page := pageParam(r); page > 1 {
+		query.Set("page", strconv.Itoa(page))
+	}
+	return query
 }
 
 func (srv *Server) handleSnipAction(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +183,9 @@ func (srv *Server) handleSnipAction(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.FormValue("id"))
 	action := strings.TrimSpace(r.FormValue("action"))
 	back := func(msg string) {
-		http.Redirect(w, r, "/snips?msg="+url.QueryEscape(msg), http.StatusSeeOther)
+		query := snipFilters(r)
+		query.Set("msg", msg)
+		http.Redirect(w, r, "/snips?"+query.Encode(), http.StatusSeeOther)
 	}
 	switch action {
 	case "delete":
@@ -201,7 +219,7 @@ func (srv *Server) handleSnipAction(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, store.ErrConflict) {
 				status = http.StatusConflict
 			}
-			srv.renderSnipsPage(w, r, map[string]snipDraft{id: {Note: note, TagsCSV: r.FormValue("tags")}},
+			srv.renderSnipsPage(w, r, &snipDraft{ID: id, Note: note, TagsCSV: r.FormValue("tags")},
 				"保存片段备注失败："+err.Error()+"；你写下的内容仍保留在下面，可直接重试。", status)
 			return
 		}

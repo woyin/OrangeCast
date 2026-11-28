@@ -1,7 +1,7 @@
 // Conservative GET navigation. SSR remains authoritative; fetched scripts are never executed.
 (function(root){
  'use strict';
- const allowed=/^\/(?:dashboard|automation(?:\/[^/]+)?|voice-notes|listening-reflections(?:\/[^/]+)?|podcasts(?:\/[^/]+)?|sources\/(?:episode|upload)\/[^/]+(?:\/dj)?|search|evidence\/[^/]+|notes(?:\/[^/]+\/history)?|questions(?:\/[^/]+(?:\/(?:study|gaps|understandings))?)?|knowledge-updates(?:\/[^/]+)?|knowledge-articles(?:\/[^/]+(?:\/revisions\/[^/]+)?)?|review(?:\/daily)?|learning-exports(?:\/preview)?|quality-cases|listening-queue|documents(?:\/[^/]+)?|uploads)$/;
+ const allowed=/^\/(?:dashboard|automation(?:\/[^/]+)?|voice-notes|listening-reflections(?:\/[^/]+)?|podcasts(?:\/[^/]+)?|sources\/(?:episode|upload)\/[^/]+(?:\/dj)?|search|evidence\/[^/]+|notes(?:\/[^/]+\/history)?|questions(?:\/[^/]+(?:\/(?:study|gaps|understandings))?)?|knowledge-updates(?:\/[^/]+)?|knowledge-articles(?:\/[^/]+(?:\/revisions\/[^/]+)?)?|review(?:\/daily)?|learning-exports(?:\/preview)?|quality-cases|listening-queue|snips|progress|documents(?:\/[^/]+)?|uploads)$/;
  let seq=0,pending=null,expired=false;
  const feedback=document.getElementById('navigation-feedback');
  const privateClear=(broadcast=true)=>root.CWPPrivate.clear(broadcast);
@@ -37,6 +37,10 @@
   if(url.origin===location.origin&&url.pathname==='/logout'){root.CWPListening.stop();privateClear();return;}
   if(event.defaultPrevented||event.button!==0||event.metaKey||event.ctrlKey||event.altKey||event.shiftKey||link.target&&link.target!=='_self'||link.hasAttribute('download')||link.dataset.fullNavigation)return;
   if(url.origin!==location.origin||!allowed.test(url.pathname)||url.pathname===location.pathname&&url.search===location.search&&url.hash)return;
+  event.preventDefault();visit(url.href);
+ });
+ document.addEventListener('submit',event=>{const form=event.target;if(event.defaultPrevented||!form.matches('form.snip-filter'))return;
+  const url=new URL(form.action,location.href);url.search=new URLSearchParams(new FormData(form)).toString();
   event.preventDefault();visit(url.href);
  });
  root.addEventListener('popstate',event=>{if(!allowed.test(location.pathname)){root.location.reload();return;}visit(location.href,{pop:true,scroll:event.state?.scroll||[0,0]});});

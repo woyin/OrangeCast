@@ -10,7 +10,11 @@ import (
 )
 
 func (srv *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
-	progress, _ := srv.store.GetProcessingProgress(r.Context())
+	progress, err := srv.store.GetProcessingProgress(r.Context())
+	if err != nil {
+		http.Error(w, "读取处理进度失败", http.StatusInternalServerError)
+		return
+	}
 	// 给每个 job 补上 Source 标题
 	type jobView struct {
 		Job   *models.ProcessingJob
@@ -30,7 +34,7 @@ func (srv *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 		queuedViews = append(queuedViews, jobView{
 			Job:   j,
 			Title: srv.store.SourceTitle(r.Context(), j.SourceType, j.SourceID),
-			Stage: fmt.Sprintf("排队第 %d 位", i+1),
+			Stage: queuedProgressLabel(progress.Blocked[j.ID], i+1),
 		})
 	}
 	// 最近完成的 5 个任务
@@ -46,7 +50,7 @@ func (srv *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 			Title: srv.store.SourceTitle(r.Context(), j.SourceType, j.SourceID),
 		})
 	}
-	srv.tmpl.Render(w, "progress.html", map[string]any{
+	srv.tmpl.RenderView(w, r, "progress.html", map[string]any{
 		"Active": activeView,
 		"Queued": queuedViews,
 		"Recent": recentViews,
@@ -87,7 +91,7 @@ func (srv *Server) handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 			SourceID:   j.SourceID,
 			Title:      srv.store.SourceTitle(r.Context(), j.SourceType, j.SourceID),
 			JobType:    string(j.JobType),
-			Stage:      fmt.Sprintf("排队第 %d 位", i+1),
+			Stage:      queuedProgressLabel(progress.Blocked[j.ID], i+1),
 		})
 	}
 	// 最近完成的任务
@@ -118,6 +122,24 @@ func (srv *Server) handleProgressAPI(w http.ResponseWriter, r *http.Request) {
 		"queued": queued,
 		"recent": recent,
 	})
+}
+
+func blockedProgressLabel(status string) string {
+	switch status {
+	case "paused":
+		return "已暂停"
+	case "stopping":
+		return "已请求停止"
+	default:
+		return ""
+	}
+}
+
+func queuedProgressLabel(blocked string, position int) string {
+	if label := blockedProgressLabel(blocked); label != "" {
+		return label
+	}
+	return fmt.Sprintf("排队第 %d 位", position)
 }
 
 // stageLabel 把 Source 处理状态转成友好文字。

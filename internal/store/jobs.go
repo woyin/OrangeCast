@@ -404,26 +404,31 @@ func (s *Store) ListQueuedOrRunning(ctx context.Context) ([]*models.ProcessingJo
 
 // ProcessingProgress 描述全局处理进度（ADR-0015）。
 type ProcessingProgress struct {
-	Active *models.ProcessingJob   // 正在处理的任务（0 或 1 个，单 worker）
-	Queued []*models.ProcessingJob // 排队中的任务
+	Active  *models.ProcessingJob   // 正在处理的任务（0 或 1 个，单 worker）
+	Queued  []*models.ProcessingJob // 可执行任务排在暂停的任务之前
+	Blocked map[string]string       // 按任务 ID 索引的阻塞原因
 }
 
 // GetProcessingProgress 返回当前处理进度。
 func (s *Store) GetProcessingProgress(ctx context.Context) (*ProcessingProgress, error) {
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, source_type, source_id, job_type, status, attempt_count, last_error, lease_until, heartbeat_at, is_automated, created_at, updated_at, COALESCE(current_step,'')
+		`SELECT id, source_type, source_id, job_type, status, attempt_count, last_error, lease_until, heartbeat_at, is_automated, created_at, updated_at,
+		   CASE WHEN stop_requested<>0 THEN 'stopping' WHEN NOT (`+runAllowedSQL+`) THEN 'paused' ELSE '' END AS blocked
 		 FROM processing_jobs WHERE status IN ('running','queued') ORDER BY
-		   CASE WHEN status='running' THEN 0 ELSE 1 END, created_at`)
+		   CASE WHEN status='running' THEN 0 ELSE 1 END, blocked<>'', priority DESC, created_at, rowid`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	p := &ProcessingProgress{}
+	p := &ProcessingProgress{Blocked: make(map[string]string)}
 	for rows.Next() {
 		j := &models.ProcessingJob{}
-		var step string
-		if err := rows.Scan(&j.ID, &j.SourceType, &j.SourceID, &j.JobType, &j.Status, &j.AttemptCount, &j.LastError, &j.LeaseUntil, &j.HeartbeatAt, &j.Automated, &j.CreatedAt, &j.UpdatedAt, &step); err != nil {
+		var blocked string
+		if err := rows.Scan(&j.ID, &j.SourceType, &j.SourceID, &j.JobType, &j.Status, &j.AttemptCount, &j.LastError, &j.LeaseUntil, &j.HeartbeatAt, &j.Automated, &j.CreatedAt, &j.UpdatedAt, &blocked); err != nil {
 			return nil, err
+		}
+		if blocked != "" {
+			p.Blocked[j.ID] = blocked
 		}
 		if j.Status == models.StatusRunning && p.Active == nil {
 			p.Active = j
