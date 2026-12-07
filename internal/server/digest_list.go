@@ -12,7 +12,7 @@ func (srv *Server) handleDigestList(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	list, err := srv.store.ListEpisodeDigests(r.Context())
+	list, err := srv.store.ListEpisodeDigests(r.Context(), 0)
 	if err != nil {
 		http.Error(w, "加载精读文列表失败", http.StatusInternalServerError)
 		return

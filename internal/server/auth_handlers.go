@@ -137,12 +137,9 @@ func (srv *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 最近精读文。
-	digests, err := srv.store.ListEpisodeDigests(r.Context())
-	if err == nil && len(digests) > 3 {
-		digests = digests[:3]
-	}
-	if len(digests) > 0 {
+	// 最近精读文：只取最新 3 条，不必读完全表再截断。
+	digests, err := srv.store.ListEpisodeDigests(r.Context(), 3)
+	if err == nil && len(digests) > 0 {
 		data["RecentDigests"] = digests
 	}
 

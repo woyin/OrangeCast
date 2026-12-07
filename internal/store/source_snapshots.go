@@ -89,6 +89,13 @@ func (s *Store) freezeDocumentSnapshot(ctx context.Context, documentID string) (
 
 // insertSnapshot 写入快照；同 (source, kind, version) 幂等返回已有行。
 func (s *Store) insertSnapshot(ctx context.Context, snap *models.SourceSnapshot) (*models.SourceSnapshot, error) {
+	// 同版本快照通常已存在（来源详情页每次 GET 都会冻结当前版本）：先读后写，
+	// 命中时不再开启写事务，读路径不与后台任务争抢 SQLite 单写者锁。
+	if existing, err := s.getSourceSnapshotByUniqueKey(ctx, snap.SourceType, snap.SourceID, snap.Kind, snap.ContentVersion); err == nil {
+		return existing, nil
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
 	id := snap.ID
 	if id == "" {
 		id = uuid.NewString()

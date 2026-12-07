@@ -136,10 +136,16 @@ func (s *Store) GetEpisodeDigest(ctx context.Context, id string) (*models.Episod
 	return scanDigest(s.DB.QueryRowContext(ctx, `SELECT `+digestCols+` FROM episode_digests WHERE id=?`, id))
 }
 
-// ListEpisodeDigests 返回全部 Source 的当前精读文修订（每 Source 取 MAX(version)），新→旧。
-func (s *Store) ListEpisodeDigests(ctx context.Context) ([]*models.EpisodeDigest, error) {
-	rows, err := s.DB.QueryContext(ctx,
-		`SELECT `+digestCols+` FROM episode_digests d WHERE version=(SELECT MAX(version) FROM episode_digests m WHERE m.source_type=d.source_type AND m.source_id=d.source_id) ORDER BY d.created_at DESC, d.id DESC`)
+// ListEpisodeDigests 返回各 Source 的当前精读文修订（每 Source 取 MAX(version)），新→旧。
+// limit > 0 时只取最新 limit 条，调用方不必读完全表再截断；0 表示不限制。
+func (s *Store) ListEpisodeDigests(ctx context.Context, limit int) ([]*models.EpisodeDigest, error) {
+	query := `SELECT ` + digestCols + ` FROM episode_digests d WHERE version=(SELECT MAX(version) FROM episode_digests m WHERE m.source_type=d.source_type AND m.source_id=d.source_id) ORDER BY d.created_at DESC, d.id DESC`
+	var args []any
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

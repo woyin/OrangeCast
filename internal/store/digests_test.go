@@ -52,7 +52,7 @@ func TestEpisodeDigest_PerSourceVersioning(t *testing.T) {
 		t.Fatalf("按 ID 读取第一版失败：%v %+v", err, byID)
 	}
 
-	list, err := s.ListEpisodeDigests(ctx)
+	list, err := s.ListEpisodeDigests(ctx, 0)
 	if err != nil || len(list) != 2 {
 		t.Fatalf("全局列表应含两个 Source 各一条：%v %+v", err, list)
 	}
@@ -200,7 +200,7 @@ func TestEpisodeDigest_DBErrors(t *testing.T) {
 	if _, err := s.GetCurrentEpisodeDigest(ctx, models.SourceEpisode, "ep"); err == nil {
 		t.Fatal("表缺失应报错")
 	}
-	if _, err := s.ListEpisodeDigests(ctx); err == nil {
+	if _, err := s.ListEpisodeDigests(ctx, 0); err == nil {
 		t.Fatal("表缺失应报错")
 	}
 	if _, err := s.CreateEpisodeDigest(ctx, &models.EpisodeDigest{SourceType: models.SourceEpisode, SourceID: "ep", Title: "t"}, nil); err == nil {
