@@ -243,6 +243,9 @@ func (s *Store) searchKnowledgeKeys(ctx context.Context, q KnowledgeSearchQuery,
 	if plan.Empty {
 		return result, nil
 	}
+	if q.Recall && q.MetadataOnly && keys == nil && plan.Rank != "0.0" {
+		return s.searchKnowledgeRankedPage(ctx, plan)
+	}
 	from, rank, args := plan.From, plan.Rank, plan.Args
 	if keys != nil {
 		if len(keys) == 0 {
@@ -302,25 +305,29 @@ func scanKnowledgeSearchHit(rows *sql.Rows, q KnowledgeSearchQuery, extra ...any
 	return hit, nil
 }
 
-// searchKnowledgeLexicalPool shares the FTS match scan between counting and
-// ranking. Only identities/scores are materialized; bodies are fetched for the
-// first 100 hits. Scope, archive and provider predicates remain in the match scan.
 func (s *Store) searchKnowledgeLexicalPool(ctx context.Context, q KnowledgeSearchQuery) (KnowledgeSearchResult, error) {
 	q.Page, q.PerPage, q.MetadataOnly = 1, 100, true
 	plan, err := s.knowledgePlan(ctx, q)
 	if err != nil {
 		return KnowledgeSearchResult{}, err
 	}
-	q = plan.Query
+	return s.searchKnowledgeRankedPage(ctx, plan)
+}
+
+// searchKnowledgeRankedPage shares the eligible match scan between counting and
+// ranking. It projects snippets only for the requested page.
+func (s *Store) searchKnowledgeRankedPage(ctx context.Context, plan knowledgeSearchPlan) (KnowledgeSearchResult, error) {
+	q := plan.Query
 	result := KnowledgeSearchResult{Page: q.Page, PerPage: q.PerPage}
 	if plan.Empty {
 		return result, nil
 	}
 	query := `WITH matched AS MATERIALIZED (SELECT d.rowid AS doc_rowid,d.key,d.updated_at,` + plan.Rank + ` AS score` + plan.From + `),
-	selected AS MATERIALIZED (SELECT * FROM matched ORDER BY score,updated_at DESC,key LIMIT 100)
+	selected AS MATERIALIZED (SELECT * FROM matched ORDER BY score,updated_at DESC,key LIMIT ? OFFSET ?)
 	SELECT d.key,d.kind,d.object_id,d.revision,d.source_type,d.source_id,d.title,substr(d.body,1,280),d.position,d.segment_id,d.snapshot_id,d.visibility,d.created_at,selected.score,(SELECT COUNT(*) FROM matched)
-	FROM selected JOIN knowledge_search_docs d ON d.rowid=selected.doc_rowid ORDER BY selected.score,d.updated_at DESC,d.key`
-	rows, err := s.DB.QueryContext(ctx, query, plan.Args...)
+	FROM selected JOIN knowledge_search_docs d ON d.rowid=selected.doc_rowid ORDER BY selected.score,selected.updated_at DESC,selected.key`
+	args := append(append([]any(nil), plan.Args...), q.PerPage, (q.Page-1)*q.PerPage)
+	rows, err := s.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return result, err
 	}
@@ -332,7 +339,19 @@ func (s *Store) searchKnowledgeLexicalPool(ctx context.Context, q KnowledgeSearc
 		}
 		result.Hits = append(result.Hits, hit)
 	}
-	return result, rows.Err()
+	if err := rows.Close(); err != nil {
+		return result, err
+	}
+	if err := rows.Err(); err != nil {
+		return result, err
+	}
+	if len(result.Hits) == 0 && q.Page > 1 {
+		// An out-of-range page has no row to carry the total.
+		if err := s.DB.QueryRowContext(ctx, "SELECT COUNT(*)"+plan.From, plan.Args...).Scan(&result.Total); err != nil {
+			return result, fmt.Errorf("知识索引检索失败: %w", err)
+		}
+	}
+	return result, nil
 }
 
 func knowledgeSnippet(body, query string, limit int) string {

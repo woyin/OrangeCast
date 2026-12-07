@@ -37,6 +37,34 @@ func TestKnowledgeSemanticPoolPreservesLexicalProjection(t *testing.T) {
 			t.Fatalf("query %+v: got %+v want %+v", q, got, want)
 		}
 	}
+	rows, err := s.DB.QueryContext(t.Context(), `SELECT key FROM knowledge_search_docs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, page := range []int{1, 2, 99} {
+		q := KnowledgeSearchQuery{Text: "反例", Kind: "notes", Recall: true, MetadataOnly: true, SendProvider: "pod", Page: page, PerPage: 15}
+		// The key-restricted path retains the separate count and ranking queries.
+		want, err := s.searchKnowledgeKeys(t.Context(), q, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.SearchKnowledge(t.Context(), q)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("第 %d 页的宽召回不匹配：got %+v want %+v error %v", page, got, want, err)
+		}
+	}
 }
 
 func TestKnowledgeSemanticLazyFallbackPreservesPagination(t *testing.T) {
