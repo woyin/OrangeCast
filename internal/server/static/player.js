@@ -52,6 +52,13 @@ window.CWPViews.define(function(view,scope) {
 
   const transcript = view.querySelector('#transcript');
   const segs = Array.from(transcript?.querySelectorAll('.seg') || []);
+  // 预解析每句起止秒数：播放 tick 不再逐帧读 DOM 属性。
+  const segTimes = segs.map(el => [parseFloat(el.dataset.start), parseFloat(el.dataset.end)]);
+  // 各句窗口首尾相接（不重叠）时才允许“当前句或下一句”快速命中；否则回退全量扫描，结果与原实现一致。
+  let segWindowsDisjoint = segTimes.length > 0;
+  for (let i = 0; i + 1 < segTimes.length; i++) {
+    if (!(segTimes[i][1] <= segTimes[i + 1][0])) { segWindowsDisjoint = false; break; }
+  }
   const chapters = Array.from(view.querySelectorAll('.chapter'));
   const quotes = Array.from(view.querySelectorAll('.quote'));
 
@@ -118,16 +125,21 @@ window.CWPViews.define(function(view,scope) {
   quotes.forEach(q => on(q,'click', () => jumpTo(q)));
 
   // B 层：根据当前播放时间高亮对应转录句并滚动
-  function highlightCurrentSeg() {
-    const t = audio.currentTime;
-    // 找到当前时间所在的 segment（start <= t < end）
-    let idx = -1;
-    for (let i = 0; i < segs.length; i++) {
-      const start = parseFloat(segs[i].dataset.start);
-      const end = parseFloat(segs[i].dataset.end);
-      if (t >= start && t < end) { idx = i; break; }
-      if (t >= start && i === segs.length - 1) { idx = i; }
+  // 找到当前时间所在的 segment（start <= t < end）；超过末句起点时停在末句。
+  function currentSegIndex(t) {
+    const last = segTimes.length - 1;
+    const matches = i => { const [start, end] = segTimes[i]; return t >= start && (t < end || i === last); };
+    if (segWindowsDisjoint && activeIdx >= 0) {
+      if (matches(activeIdx)) return activeIdx;
+      if (activeIdx < last && matches(activeIdx + 1)) return activeIdx + 1;
     }
+    for (let i = 0; i <= last; i++) {
+      if (matches(i)) return i;
+    }
+    return -1;
+  }
+  function highlightCurrentSeg() {
+    const idx = currentSegIndex(audio.currentTime);
     if (idx !== activeIdx) { // idx 变化才更新（NaN 检查：idx!==idx 为 NaN）
       if (activeIdx >= 0) segs[activeIdx].classList.remove('active');
       activeIdx = idx;
