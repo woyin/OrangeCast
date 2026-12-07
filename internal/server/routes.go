@@ -39,7 +39,7 @@ func (srv *Server) Router() http.Handler {
 		}
 		privateRoutes.ServeHTTP(w, r)
 	}))
-	return mux
+	return gzipResponses(mux)
 }
 
 func (srv *Server) registerStaticRoutes(mux *http.ServeMux) {
@@ -47,7 +47,7 @@ func (srv *Server) registerStaticRoutes(mux *http.ServeMux) {
 	if err != nil {
 		panic(err)
 	}
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	mux.Handle("/static/", http.StripPrefix("/static/", staticAssets(http.FS(staticFS))))
 }
 
 func (srv *Server) registerPublicRoutes(mux *http.ServeMux) {
