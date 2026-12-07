@@ -61,7 +61,9 @@ func OpenReadOnly(path string) (*Store, error) {
 // schemaSQL 仍保留以兼容历史测试与外部脚本；正式 schema 演进由 migrations/ 目录承载。
 func Open(path string) (*Store, error) {
 	// busy_timeout 避免写锁竞争时立即报错；foreign_keys 开启级联。
-	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)", path)
+	// synchronous=NORMAL：WAL 下每次提交不再 fsync（进程崩溃不丢已提交事务，仅断电可能回滚最近的提交）。
+	// temp_store 与 cache_size 让临时结构和页缓存（32MB）常驻内存。DSN 里的 pragma 对池内每个连接生效。
+	dsn := fmt.Sprintf("%s?_pragma=busy_timeout(5000)&_pragma=foreign_keys(on)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开数据库: %w", err)
