@@ -110,8 +110,25 @@ func TestDOMHookBrowser(t *testing.T) {
 	run(t, "打开测试浏览器", "open", "about:blank")
 	run(t, "设置窄屏视口", "set", "viewport", "375", "812")
 	run(t, "设置临时测试会话", "cookies", "set", cookie.Name, cookie.Value, "--url", httpServer.URL, "--httpOnly")
-	run(t, "打开真实节目详情", "open", httpServer.URL+"/sources/episode/"+sourceID)
-	wait(t, "页面脚本就绪", `!!window.CWPNavigation && !!window.CWPVoice && !!document.querySelector('#play-btn')`)
+	run(t, "冷启动首页", "open", httpServer.URL+"/dashboard")
+	wait(t, "首页脚本就绪", `!!window.CWPNavigation && !!window.CWPVoice && !!document.querySelector('.learning-home-form')`)
+	const assetMetrics = `(() => {
+		const scripts = performance.getEntriesByType('resource').filter(entry => new URL(entry.name).pathname.endsWith('.js'));
+		return {count: scripts.length, bytes: scripts.reduce((total, entry) => total + entry.decodedBodySize, 0)};
+	})()`
+	var assets struct{ Count, Bytes int }
+	if raw := eval(t, "测量首页脚本", assetMetrics); json.Unmarshal([]byte(raw), &assets) != nil || assets.Count == 0 || assets.Count > 24 {
+		t.Fatalf("首页脚本超出预期：%s", raw)
+	}
+	t.Logf("冷启动首页脚本 %d 个、%d 字节", assets.Count, assets.Bytes)
+	const playerLoads = `performance.getEntriesByName(new URL('/static/player.js', location.origin).href).length`
+	if got := eval(t, "首页尚未下载来源播放器模块", playerLoads); got != "0" {
+		t.Fatalf("首页请求了页面专用播放器脚本：%s", got)
+	}
+	if got := eval(t, "站内打开真实节目详情", fmt.Sprintf(`CWPNavigation.visit(%q)`, "/sources/episode/"+sourceID)); got != "true" {
+		t.Fatalf("站内加载节目详情失败：%s", got)
+	}
+	wait(t, "仅进入来源页时加载来源模块", playerLoads+` === 1 && !!document.querySelector('#play-btn')`)
 
 	t.Run("离线更新回退", func(t *testing.T) {
 		// 向真实页面的 service worker 消息监听器发送本地投票请求。

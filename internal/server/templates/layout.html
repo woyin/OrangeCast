@@ -1,4 +1,4 @@
-{{define "page-main"}}<main class="container" id="page-view" tabindex="-1">
+{{define "page-main"}}<main class="container" id="page-view" tabindex="-1" data-view-scripts="{{join (pageScripts) " "}}">
 {{block "content" .}}{{end}}
 </main>{{end}}
 {{define "page-fragment"}}<title>{{template "title" .}}</title>{{template "page-main" .}}{{end}}
@@ -180,27 +180,9 @@
 <script src="/static/listening-session.js"></script>
 <script src="/static/listening-reflections.js"></script>
 <script src="/static/voice-notes.js"></script>
-<script src="/static/player.js"></script>
-<script src="/static/source-progress.js"></script>
-<script src="/static/owner-notes.js"></script>
-<script src="/static/learning-questions.js"></script>
-<script src="/static/understandings.js"></script>
-<script src="/static/question-study.js"></script>
-<script src="/static/evidence-gaps.js"></script>
-<script src="/static/evidence-view.js"></script>
-<script src="/static/dj-view.js"></script>
-<script src="/static/knowledge-articles.js"></script>
-<script src="/static/learning-exports.js"></script>
-<script src="/static/quality-cases.js"></script>
-<script src="/static/knowledge-updates.js"></script>
-<script src="/static/review.js"></script>
-<script src="/static/daily-review.js"></script>
-<script src="/static/automation.js"></script>
-<script src="/static/search.js"></script>
-<script src="/static/knowledge-search-settings.js"></script>
-<script src="/static/settings-models.js"></script>
 <script src="/static/page-actions.js"></script>
-<script src="/static/listening-queue.js"></script>
+{{range pageScripts}}<script src="/static/{{.}}.js" data-cwp-view-script="{{.}}"></script>
+{{end}}
 <script src="/static/app-navigation.js"></script>
 </body>
 </html>{{end}}

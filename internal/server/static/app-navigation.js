@@ -1,9 +1,26 @@
-// Conservative GET navigation. SSR remains authoritative; fetched scripts are never executed.
+// Conservative GET navigation. Only named same-origin assets can register view behavior.
 (function(root){
  'use strict';
  const allowed=/^\/(?:dashboard|automation(?:\/[^/]+)?|voice-notes|listening-reflections(?:\/[^/]+)?|podcasts(?:\/[^/]+)?|sources\/(?:episode|upload)\/[^/]+(?:\/dj)?|search|evidence\/[^/]+|notes(?:\/[^/]+\/history)?|questions(?:\/[^/]+(?:\/(?:study|gaps|understandings))?)?|knowledge-updates(?:\/[^/]+)?|knowledge-articles(?:\/[^/]+(?:\/revisions\/[^/]+)?)?|review(?:\/daily)?|learning-exports(?:\/preview)?|quality-cases|listening-queue|snips|progress|documents(?:\/[^/]+)?|uploads)$/;
  let seq=0,pending=null,expired=false;
  const feedback=document.getElementById('navigation-feedback');
+ const scripts=new Map(Array.from(document.querySelectorAll('script[data-cwp-view-script]'),node=>[node.dataset.cwpViewScript,Promise.resolve()]));
+ function loadViewScripts(main){
+  const names=main.dataset.viewScripts;
+  if(names===undefined)throw Error('页面版本已更改，请完整打开。');
+  const required=names.split(' ').filter(Boolean);
+  if(required.some(name=>!/^[a-z][a-z-]*$/.test(name)))throw Error('页面脚本名称无效。');
+  return Promise.all(required.map(name=>{
+   if(scripts.has(name))return scripts.get(name);
+   const script=document.createElement('script');script.src='/static/'+name+'.js';script.async=false;
+   const loaded=new Promise((resolve,reject)=>{
+    script.onload=resolve;
+    script.onerror=()=>{scripts.delete(name);script.remove();reject(Error('页面脚本加载失败。'));};
+   });
+   scripts.set(name,loaded);document.head.append(script);
+   return loaded;
+  }));
+ }
  const privateClear=(broadcast=true)=>root.CWPPrivate.clear(broadcast);
  function expire(broadcast=true){if(expired)return;expired=true;++seq;pending?.abort();root.CWPViews.unmount();root.CWPListening.stop();privateClear(broadcast);document.getElementById('page-view').replaceChildren();feedback.hidden=false;feedback.textContent='登录已失效，收听已停止。';root.location.assign('/login');}
  function rememberScroll(){history.replaceState({...history.state,cwp:true,scroll:[root.scrollX,root.scrollY]},'',location.href);}
@@ -20,8 +37,9 @@
    if(!response.headers.get('Content-Type')?.includes('text/html'))throw Error('该地址不是页面。');
    const parsed=new DOMParser().parseFromString(await response.text(),'text/html'),main=parsed.querySelector('#page-view');
    if(mine!==seq)return false;if(!main)throw Error('页面缺少内容区域。');
-   // All whitelisted behaviours are preloaded and mounted explicitly, never by fetched script tags.
    if(main.querySelector('script')||Array.from(main.querySelectorAll('*')).some(node=>Array.from(node.attributes).some(attr=>/^on/i.test(attr.name))))throw Error('该页面尚未支持连续收听导航，请完整打开。');
+   await loadViewScripts(main);
+   if(mine!==seq)return false;
    if(!options.pop)rememberScroll();root.CWPViews.unmount();const old=document.getElementById('page-view');old.replaceWith(document.importNode(main,true));document.title=parsed.title;
    if(!options.pop)history.pushState({cwp:true,scroll:[0,0]},'',url.href);
    root.CWPViews.mount(document.getElementById('page-view'));feedback.hidden=true;

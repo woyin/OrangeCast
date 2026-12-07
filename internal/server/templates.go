@@ -32,6 +32,35 @@ type Templates struct {
 	pages map[string]*template.Template
 }
 
+// viewScripts lists assets that only run on pages with their matching UI.
+// Shared playback, offline state, and navigation stay in the layout.
+var viewScripts = map[string][]string{
+	"automation.html":                {"automation"},
+	"automation_detail.html":         {"automation"},
+	"daily_review.html":              {"daily-review"},
+	"dashboard.html":                 {"learning-questions"},
+	"dj.html":                        {"dj-view", "listening-queue"},
+	"document_detail.html":           {"owner-notes"},
+	"evidence.html":                  {"evidence-view"},
+	"evidence_gaps.html":             {"evidence-gaps"},
+	"knowledge_article.html":         {"knowledge-articles", "knowledge-updates"},
+	"knowledge_articles.html":        {"knowledge-articles"},
+	"knowledge_search_settings.html": {"knowledge-search-settings"},
+	"knowledge_update.html":          {"knowledge-updates"},
+	"knowledge_updates.html":         {"knowledge-updates"},
+	"learning_exports.html":          {"learning-exports"},
+	"learning_question.html":         {"learning-questions"},
+	"learning_questions.html":        {"learning-questions"},
+	"listening_queue.html":           {"listening-queue"},
+	"quality_cases.html":             {"quality-cases"},
+	"question_study.html":            {"question-study"},
+	"question_understandings.html":   {"understandings"},
+	"review.html":                    {"review"},
+	"search.html":                    {"search"},
+	"settings.html":                  {"settings-models"},
+	"source_detail.html":             {"player", "source-progress", "owner-notes", "listening-queue"},
+}
+
 // NewTemplates 加载全部页面模板（layout + 每页 content 块）。
 // 模板来自 embed FS（templates/*.html），编译失败时返回错误。
 func NewTemplates() (*Templates, error) {
@@ -53,7 +82,8 @@ func NewTemplates() (*Templates, error) {
 			continue
 		}
 		// 每个页面 = layout + 该页面，组合成一个 template set
-		tmpl, err := template.New(name).Funcs(funcs).Parse(string(layoutData))
+		scripts := viewScripts[name]
+		tmpl, err := template.New(name).Funcs(funcs).Funcs(template.FuncMap{"pageScripts": func() []string { return scripts }}).Parse(string(layoutData))
 		if err != nil {
 			return nil, fmt.Errorf("解析 layout for %s: %w", name, err)
 		}
