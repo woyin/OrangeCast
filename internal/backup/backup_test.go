@@ -22,6 +22,7 @@ import (
 	"github.com/woyin/orangecast/internal/provider"
 	"github.com/woyin/orangecast/internal/queue"
 	"github.com/woyin/orangecast/internal/store"
+	"github.com/woyin/orangecast/internal/testdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -35,7 +36,7 @@ func TestJourneyR23RestoreContinuesQueuedWork(t *testing.T) {
 	if err := os.MkdirAll(evidenceDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	sourceStore, err := store.Open(filepath.Join(sourceDir, "cloudwisepod.db"))
+	sourceStore, err := testdb.Open(filepath.Join(sourceDir, "cloudwisepod.db"), "../store/migrations", store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +143,7 @@ func buildFixture(t *testing.T, dataDir string) *store.Store {
 	t.Helper()
 	os.MkdirAll(filepath.Join(dataDir, "evidence"), 0o755)
 	os.MkdirAll(filepath.Join(dataDir, "tmp"), 0o755)
-	s, err := store.Open(filepath.Join(dataDir, "cloudwisepod.db"))
+	s, err := testdb.Open(filepath.Join(dataDir, "cloudwisepod.db"), "../store/migrations", store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -838,7 +839,7 @@ func TestCreate_DBSnapshotFails(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "evidence"), 0o755)
 	os.MkdirAll(filepath.Join(dir, "tmp"), 0o755)
-	s, err := store.Open(filepath.Join(dir, "cloudwisepod.db"))
+	s, err := testdb.Open(filepath.Join(dir, "cloudwisepod.db"), "../store/migrations", store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1186,7 +1187,7 @@ func TestCreate_EmptyEvidenceDir(t *testing.T) {
 	dataDir := t.TempDir()
 	storeDir := filepath.Join(dataDir, "db")
 	os.MkdirAll(filepath.Join(storeDir, "evidence"), 0o755)
-	s, err := store.Open(filepath.Join(storeDir, "cloudwisepod.db"))
+	s, err := testdb.Open(filepath.Join(storeDir, "cloudwisepod.db"), "../store/migrations", store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}

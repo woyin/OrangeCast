@@ -16,6 +16,7 @@ import (
 	"github.com/woyin/orangecast/internal/provider"
 	jobqueue "github.com/woyin/orangecast/internal/queue"
 	"github.com/woyin/orangecast/internal/store"
+	"github.com/woyin/orangecast/internal/testdb"
 )
 
 // A real v2 archive exercises the database/audio boundary, not copied structs.
@@ -26,7 +27,7 @@ func TestLearningExcerptsV2RestorePreservesFrozenLearningAndPaidFacts(t *testing
 	if err := os.MkdirAll(evidenceDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	s, err := store.Open(filepath.Join(src, dbFileName))
+	s, err := testdb.Open(filepath.Join(src, dbFileName), "../store/migrations", store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}

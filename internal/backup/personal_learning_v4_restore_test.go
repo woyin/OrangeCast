@@ -24,6 +24,7 @@ import (
 	"github.com/woyin/orangecast/internal/provider"
 	"github.com/woyin/orangecast/internal/queue"
 	"github.com/woyin/orangecast/internal/store"
+	"github.com/woyin/orangecast/internal/testdb"
 )
 
 // TestPersonalLearningV4RealRestoreRelationships uses production commands and a
@@ -40,7 +41,7 @@ func TestPersonalLearningV4RealRestoreRelationships(t *testing.T) {
 	src := t.TempDir()
 	evidence := filepath.Join(src, "evidence")
 	check(os.MkdirAll(evidence, 0700))
-	s, e := store.Open(filepath.Join(src, dbFileName))
+	s, e := testdb.Open(filepath.Join(src, dbFileName), "../store/migrations", store.Open)
 	check(e)
 	defer s.Close()
 	podcast, e := s.CreatePodcast(ctx, "https://v4-restore.test/feed", "恢复资料", "", "")

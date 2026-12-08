@@ -12,6 +12,7 @@ import (
 	"github.com/woyin/orangecast/internal/provider"
 	jobqueue "github.com/woyin/orangecast/internal/queue"
 	"github.com/woyin/orangecast/internal/store"
+	"github.com/woyin/orangecast/internal/testdb"
 )
 
 // Restore must preserve separately accepted Owner observations, not recreate cases
@@ -23,7 +24,7 @@ func TestArticleQualityV2RestorePreservesOwnerVersionsAndPurgeBoundary(t *testin
 	if err := os.MkdirAll(evidence, 0700); err != nil {
 		t.Fatal(err)
 	}
-	s, err := store.Open(filepath.Join(root, dbFileName))
+	s, err := testdb.Open(filepath.Join(root, dbFileName), "../store/migrations", store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}

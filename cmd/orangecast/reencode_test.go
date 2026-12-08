@@ -15,6 +15,7 @@ import (
 
 	"github.com/woyin/orangecast/internal/config"
 	"github.com/woyin/orangecast/internal/store"
+	"github.com/woyin/orangecast/internal/testdb"
 )
 
 // reencodeDimensions 是临时库里向量行的维度：转换逻辑与维度无关，取小值即可。
@@ -40,7 +41,7 @@ func reencodeFixture(t *testing.T, rows []reencodeRow) *config.Config {
 	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{DBPath: filepath.Join(dir, "cloudwisepod.db"), DataDir: dir}
-	s, err := store.Open(cfg.DBPath)
+	s, err := testdb.Open(cfg.DBPath, "../../internal/store/migrations", store.Open)
 	if err != nil {
 		t.Fatalf("打开测试 DB: %v", err)
 	}
@@ -241,7 +242,7 @@ func TestReencodeCoreConvertError(t *testing.T) {
 
 // TestRemainingLegacySemanticRowsClosedDB 验证统计查询失败时错误向上返回。
 func TestRemainingLegacySemanticRowsClosedDB(t *testing.T) {
-	s, err := store.Open(filepath.Join(t.TempDir(), "cloudwisepod.db"))
+	s, err := testdb.Open(filepath.Join(t.TempDir(), "cloudwisepod.db"), "../../internal/store/migrations", store.Open)
 	if err != nil {
 		t.Fatal(err)
 	}

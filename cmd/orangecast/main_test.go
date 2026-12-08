@@ -22,6 +22,7 @@ import (
 	"github.com/woyin/orangecast/internal/config"
 	"github.com/woyin/orangecast/internal/models"
 	"github.com/woyin/orangecast/internal/store"
+	"github.com/woyin/orangecast/internal/testdb"
 )
 
 // TestParseCommand 验证 CLI 命令分发解析。
@@ -122,7 +123,7 @@ func testCfg(t *testing.T) *config.Config {
 	if err := cfg.EnsureDirs(); err != nil {
 		t.Fatalf("EnsureDirs: %v", err)
 	}
-	s, err := store.Open(cfg.DBPath)
+	s, err := testdb.Open(cfg.DBPath, "../../internal/store/migrations", store.Open)
 	if err != nil {
 		t.Fatalf("打开测试 DB: %v", err)
 	}

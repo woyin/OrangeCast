@@ -15,6 +15,7 @@ import (
 	"github.com/woyin/orangecast/internal/provider"
 	"github.com/woyin/orangecast/internal/queue"
 	"github.com/woyin/orangecast/internal/store"
+	"github.com/woyin/orangecast/internal/testdb"
 )
 
 // Real v2 archive restore must exclude temporary bundles and permit a fresh zero-model export.
@@ -25,7 +26,7 @@ func TestLearningExportsV2BackupExcludesZIPAndRestoresRebuild(t *testing.T) {
 	if e := os.MkdirAll(evidence, 0700); e != nil {
 		t.Fatal(e)
 	}
-	s, e := store.Open(filepath.Join(src, dbFileName))
+	s, e := testdb.Open(filepath.Join(src, dbFileName), "../store/migrations", store.Open)
 	if e != nil {
 		t.Fatal(e)
 	}
