@@ -66,16 +66,16 @@ jobs:
             ffmpeg: false
           - name: server
             packages: "./internal/server"
-            ffmpeg: false
+            ffmpeg: true
           - name: queue
             packages: "./internal/queue"
             ffmpeg: true
           - name: backup-and-cmd
             packages: "./internal/backup ./cmd/..."
-            ffmpeg: false
+            ffmpeg: true
           - name: other
             packages: "./internal/auth ./internal/config ./internal/evalset ./internal/filehash ./internal/learningbundle ./internal/linkimport ./internal/markdown ./internal/mcpserver ./internal/models ./internal/notesync ./internal/notify ./internal/provider ./internal/rss ./internal/safehttp ./internal/testdb ./internal/voice"
-            ffmpeg: false
+            ffmpeg: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -106,6 +106,11 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
       - name: Race test fast packages
         run: go test -race -timeout 10m ./internal/auth ./internal/config ./internal/evalset ./internal/filehash ./internal/learningbundle ./internal/linkimport ./internal/markdown ./internal/mcpserver ./internal/notesync ./internal/notify ./internal/provider ./internal/rss ./internal/safehttp ./internal/testdb ./internal/voice
