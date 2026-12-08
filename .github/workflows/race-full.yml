@@ -1,0 +1,96 @@
+name: Full Race Suite
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: race-full-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  race-shards:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: ./internal/store
+            shard: '1/6'
+            ffmpeg: false
+          - package: ./internal/store
+            shard: '2/6'
+            ffmpeg: false
+          - package: ./internal/store
+            shard: '3/6'
+            ffmpeg: false
+          - package: ./internal/store
+            shard: '4/6'
+            ffmpeg: false
+          - package: ./internal/store
+            shard: '5/6'
+            ffmpeg: false
+          - package: ./internal/store
+            shard: '6/6'
+            ffmpeg: false
+          - package: ./internal/backup
+            shard: '1/2'
+            ffmpeg: false
+          - package: ./internal/backup
+            shard: '2/2'
+            ffmpeg: false
+          - package: ./internal/queue
+            shard: '1/3'
+            ffmpeg: true
+          - package: ./internal/queue
+            shard: '2/3'
+            ffmpeg: true
+          - package: ./internal/queue
+            shard: '3/3'
+            ffmpeg: true
+          - package: ./internal/server
+            shard: '1/3'
+            ffmpeg: false
+          - package: ./internal/server
+            shard: '2/3'
+            ffmpeg: false
+          - package: ./internal/server
+            shard: '3/3'
+            ffmpeg: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install ffmpeg
+        if: ${{ matrix.ffmpeg == true }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Race test shard
+        env:
+          PACKAGE: ${{ matrix.package }}
+          SHARD: ${{ matrix.shard }}
+        run: bash scripts/test-shard.sh "${SHARD%/*}" "${SHARD#*/}" "$PACKAGE" -race -timeout 25m
+
+  race-other:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Race test remaining packages
+        run: go test -race -timeout 15m ./cmd/... ./internal/auth ./internal/config ./internal/evalset ./internal/filehash ./internal/learningbundle ./internal/linkimport ./internal/markdown ./internal/mcpserver ./internal/models ./internal/notesync ./internal/notify ./internal/provider ./internal/rss ./internal/safehttp ./internal/testdb ./internal/voice

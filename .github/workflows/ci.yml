@@ -1,15 +1,17 @@
 name: CI
 
-# 持续集成：保证仓库只走 Go 单一路径。
-# 不依赖 Node/npm/Wrangler；干净 checkout 即可验证。
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  go-checks:
+  lint-vet-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -21,32 +23,92 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Download deps
-        run: go mod download
+      - name: Cache revive
+        uses: actions/cache@v4
+        with:
+          path: ~/go/bin/revive
+          key: revive-${{ runner.os }}-${{ hashFiles('go.mod') }}
 
-      - name: Install ffmpeg (测试依赖)
-        # queue 包的 ffmpeg/ffprobe 实测依赖：无则大量测试被 t.Skip 跳过，覆盖率不完整。
+      - name: Install revive if missing
+        run: |
+          if [[ ! -x "$HOME/go/bin/revive" ]]; then
+            GOBIN="$HOME/go/bin" go install github.com/mgechev/revive@latest
+          fi
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      - name: Check CI package coverage
+        run: |
+          packages=$(ruby -ryaml -e '
+            workflow = YAML.load_file(ARGV.fetch(0))
+            shards = workflow.fetch("jobs").fetch("test-and-cover").dig("strategy", "matrix", "include")
+            puts shards.map { |shard| shard.fetch("packages") }.join(" ")
+          ' .github/workflows/ci.yml)
+          read -r -a package_patterns <<< "$packages"
+          bash scripts/check-ci-packages.sh "${package_patterns[@]}"
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./cmd/orangecast
+
+      - name: Lint
+        run: make lint
+
+  test-and-cover:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: store
+            packages: "./internal/store"
+            ffmpeg: false
+          - name: server
+            packages: "./internal/server"
+            ffmpeg: false
+          - name: queue
+            packages: "./internal/queue"
+            ffmpeg: true
+          - name: backup-and-cmd
+            packages: "./internal/backup ./cmd/..."
+            ffmpeg: false
+          - name: other
+            packages: "./internal/auth ./internal/config ./internal/evalset ./internal/filehash ./internal/learningbundle ./internal/linkimport ./internal/markdown ./internal/mcpserver ./internal/models ./internal/notesync ./internal/notify ./internal/provider ./internal/rss ./internal/safehttp ./internal/testdb ./internal/voice"
+            ffmpeg: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install ffmpeg
+        if: ${{ matrix.ffmpeg == true }}
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
-        
-      - name: go vet
-        run: go vet ./...
 
-      - name: go test
-        # store 包的 race 测试在慢机上可超 10m，显式放宽包级超时（2026-09-13 实测 12.6m）
-        run: go test ./... -race -timeout 25m
+      - name: Test and check coverage
+        run: bash scripts/cover-gate.sh ${{ matrix.packages }}
 
-      - name: go build
-        run: go build ./cmd/orangecast
+  race-fast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: make cover-gate
-        run: |
-          go test -coverprofile=/dev/null ./... # 预热，使 -cover 命中缓存更快、输出稳定
-          make cover-gate
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
-      - name: make lint
-        run: |
-          go install github.com/mgechev/revive@latest
-          export PATH="$(go env GOPATH)/bin:$PATH"
-          make lint
+      - name: Race test fast packages
+        run: go test -race -timeout 10m ./internal/auth ./internal/config ./internal/evalset ./internal/filehash ./internal/learningbundle ./internal/linkimport ./internal/markdown ./internal/mcpserver ./internal/notesync ./internal/notify ./internal/provider ./internal/rss ./internal/safehttp ./internal/testdb ./internal/voice
+
+      - name: Race test store concurrency
+        run: go test -race -timeout 10m ./internal/store -run 'Race|Concurrency|Pool|Hybrid'

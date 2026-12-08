@@ -41,8 +41,10 @@ is_exempt() {
 cd "$(dirname "$0")/.."
 
 echo "==> 运行带覆盖率统计的测试..."
-# shellcheck disable=SC2046
-OUTPUT=$(go test -cover ./... 2>&1) || {
+if (( $# == 0 )); then
+  set -- ./...
+fi
+OUTPUT=$(go test -cover "$@" 2>&1) || {
   echo "测试失败："
   echo "$OUTPUT"
   exit 1
@@ -58,11 +60,8 @@ while IFS= read -r line; do
   # `go test -cover` omits the leading "ok" for packages without tests, so the
   # package path is field 1 on those lines and field 2 on ordinary result lines.
   pkg=$(echo "$line" | awk '{ if ($1 == "ok" || $1 == "?") print $2; else print $1 }')
-  pct=$(echo "$line" | grep -oE 'coverage: [0-9.]+%' | grep -oE '[0-9.]+' | head -1)
-  # 跳过无测试的包（"no test files"）与豁免包
-  if [[ -z "$pct" ]]; then
-    continue
-  fi
+  # 跳过没有覆盖率数据的包。
+  pct=$(echo "$line" | grep -oE 'coverage: [0-9.]+%' | grep -oE '[0-9.]+' | head -1) || continue
   if is_exempt "$pkg"; then
     echo "  (豁免) $pkg — ${pct}%"
     continue
