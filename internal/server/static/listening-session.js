@@ -10,6 +10,24 @@
  const specCache=new WeakMap(),subscribers=new Set(),sessionKey='cwp-listening-session:v1';
  let active=null,transport=null,player=null,queueId='',ready=false,loop=null,resume=null,notice='',noticeAction=null,token=0,prepared=null,suppressSave=false;
  const byId=id=>document.getElementById(id);
+ const commuteKey='cwp_commute_mode';
+ const commuteToggle=byId('listening-commute-toggle'),commuteVoice=byId('listening-commute-voice');
+ if(commuteToggle&&commuteVoice){
+  function applyCommuteMode(enabled){
+   shell.dataset.commute=enabled?'1':'0';
+   if(typeof commuteToggle.setAttribute==='function')commuteToggle.setAttribute('aria-pressed',String(enabled));
+   commuteVoice.hidden=!enabled;
+  }
+  let enabled=false;
+  try{enabled=localStorage.getItem(commuteKey)==='1';}catch(_){}
+  applyCommuteMode(enabled);
+  commuteToggle.onclick=()=>{
+   enabled=!enabled;
+   applyCommuteMode(enabled);
+   try{localStorage.setItem(commuteKey,enabled?'1':'0');}catch(_){}
+  };
+  commuteVoice.onclick=()=>byId('voice-start').click();
+ }
  function fmt(n){n=Math.max(0,Math.floor(n||0));return Math.floor(n/60)+':'+String(n%60).padStart(2,'0');}
  function same(a,b){return !!a&&!!b&&a.sourceType===b.sourceType&&a.sourceId===b.sourceId&&a.mode===b.mode&&a.planId===b.planId&&a.planVersion===b.planVersion&&a.audioSHA===b.audioSHA&&a.excerptId===b.excerptId&&a.snapshot===b.snapshot&&a.audioURL===b.audioURL&&a.offline?.namespace===b.offline?.namespace&&a.offline?.epoch===b.offline?.epoch;}
  function state(){return {spec:active,audio,narration,transport,player,queueId,ready,loop,resume,notice,noticeAction,paused:audio.paused&&narration.paused,time:audio.currentTime,duration:audio.duration};}
@@ -114,10 +132,10 @@
   const current=token;
   transport=root.CWPPlayback.create({title:spec.title,sourceType:spec.sourceType,sourceId:spec.sourceId,mode:spec.mode,csrf:spec.csrf,audioSHA:spec.audioSHA,planId:spec.planId,planVersion:spec.planVersion,localRevision:options.localRevision,sleepDeadline:previousSleep,fetch:options.progressFetch,excerptId:spec.excerptId,snapshotId:spec.snapshot,
    // 系统“下一曲”键只在原音/补听模式且用户显式开启时保存 Snip；其余情况保持队列语义。
-   nextTrack:()=>{if(headphoneSnipEnabled()&&active&&(active.mode==='original'||active.mode==='excerpt')){snip();return;}stepQueue(1);},
-   adapter:{play:()=>{if(spec.mode==='excerpt'&&(audio.currentTime<spec.startSeconds||audio.currentTime>=spec.endSeconds))seek(spec.startSeconds);return player?player.play():audio.play();},pause:()=>{if(player)player.pause();audio.pause();narration.pause();},paused:()=>audio.paused&&narration.paused,time:()=>audio.currentTime,seek,
+   nextTrack:()=>{if(current!==token)return;if(headphoneSnipEnabled()&&(active.mode==='original'||active.mode==='excerpt')){snip();return;}stepQueue(1);},
+   adapter:{play:()=>{if(spec.mode==='excerpt'&&(audio.currentTime<spec.startSeconds||audio.currentTime>=spec.endSeconds))seek(spec.startSeconds);return player?player.play():audio.play();},pause:()=>{if(player)player.pause();audio.pause();narration.pause();},paused:()=>audio.paused&&narration.paused,time:()=>audio.currentTime,seek:value=>{if(current===token)seek(value);},
     setRate:value=>{baseRate=value;audio.playbackRate=narration.playbackRate=value;if(player)player.setRate(value);emit();},getRate:()=>baseRate||audio.playbackRate,
-    next:()=>headphoneSnipEnabled()?snip():stepQueue(1),prev:()=>stepQueue(-1),
+    next:()=>headphoneSnipEnabled()?snip():stepQueue(1),prev:()=>{if(current===token)stepQueue(-1);},
     snapshot:()=>{if(!ready)return null;const item=player?.position().item;if(player&&item?.type==='narration')return null;if(player&&!item&&!prepared)return null;return {item_offset_seconds:audio.currentTime,...(player?{plan_id:spec.planId,plan_version:spec.planVersion,item_position:item?.position??prepared.item_position,highlight_id:item?.highlightId||prepared?.highlight_id||''}:{})};},
     restore:restorePosition},
    notify:(text,action)=>{if(current===token)notify(text,action);},onSaved:()=>{if(current===token)remember();},onRate:()=>{if(current===token)emit();},

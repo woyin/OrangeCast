@@ -117,8 +117,8 @@ func TestNavigationGroupsAndQuickEntries(t *testing.T) {
 	body := rec.Body.String()
 
 	groups := strings.Count(body, "class=\"nav-menu\"")
-	if groups < 5 || groups > 6 {
-		t.Errorf("主导航分组应为 5-6 组（含首页共约六组），实际 %d", groups)
+	if groups < 4 || groups > 6 {
+		t.Errorf("主导航分组应为 4-6 组（情景分组+系统治理），实际 %d", groups)
 	}
 	quickSnip := "class=\"nav-quick-link\" href=\"/snips\""
 	quickNotes := "class=\"nav-quick-link\" href=\"/notes\""
@@ -130,16 +130,16 @@ func TestNavigationGroupsAndQuickEntries(t *testing.T) {
 	if strings.Index(body, quickSnip) > strings.Index(body, quickNotes) {
 		t.Error("常用入口中 Snip 应排在笔记组织入口之前，保持两者相邻")
 	}
-	notesGroup := strings.Index(body, "<summary>笔记、Snip 与检索</summary>")
-	if notesGroup < 0 {
-		t.Fatal("缺少笔记组织分组")
+	digestGroup := strings.Index(body, "<summary>今日消化</summary>")
+	if digestGroup < 0 {
+		t.Fatal("缺少今日消化分组")
 	}
-	groupEnd := strings.Index(body[notesGroup:], "</details>")
+	groupEnd := strings.Index(body[digestGroup:], "</details>")
 	if groupEnd < 0 {
-		t.Fatal("笔记组织分组未闭合")
+		t.Fatal("今日消化分组未闭合")
 	}
-	if !strings.Contains(body[notesGroup:notesGroup+groupEnd], "href=\"/snips\"") {
-		t.Error("笔记组织分组应包含 Snip 入口")
+	if !strings.Contains(body[digestGroup:digestGroup+groupEnd], "href=\"/snips\"") {
+		t.Error("今日消化分组应包含 Snip 入口")
 	}
 
 	for _, pattern := range []string{"src=\"http://", "src=\"https://", "href=\"http://", "href=\"https://"} {
