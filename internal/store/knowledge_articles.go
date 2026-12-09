@@ -90,101 +90,12 @@ func (s *Store) BuildKnowledgeArticleRequest(ctx context.Context, profileID, pro
 		return provider.KnowledgeArticleRequest{}, "", err
 	}
 	req := provider.KnowledgeArticleRequest{PromptVersion: provider.KnowledgeArticlePurposePromptVersion, WritingPurpose: &purpose, PreviewWritingPlan: prefs.PreviewWritingPlan, Stage: "discover", Audience: prefs.Audience, Style: prefs.Style}
-	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM keypoint_index WHERE quality_status IN ('ready','owner_confirmed') AND stale_at IS NULL AND evidence_status!='stale' AND production_status!='dismissed' ORDER BY created_at DESC,id LIMIT 40`)
-	if err != nil {
-		return req, "", err
-	}
-	var keyIDs []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return req, "", err
-		}
-		keyIDs = append(keyIDs, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return req, "", err
-	}
 	var latest string
-	for _, id := range keyIDs {
-		kp, err := s.GetKeyPoint(ctx, id)
-		if err != nil {
-			return req, "", err
-		}
-		eligible, err := s.IsKeyPointEligibleForProfile(ctx, profileID, id)
-		if err != nil {
-			return req, "", err
-		}
-		if !eligible {
-			continue
-		}
-		m := provider.KnowledgeMaterial{ID: kp.ID, Kind: "keypoint", SourceType: string(kp.SourceType), SourceID: kp.SourceID, SourceTitle: kp.SourceTitle, Version: kp.CardVersion, Content: kp.Content, Description: kp.Description}
-		if err := json.Unmarshal([]byte(kp.CitationsJSON), &m.Citations); err != nil {
-			return req, "", err
-		}
-		ok, err := s.prepareKnowledgeMaterial(ctx, profileID, providerName, &m)
-		if err != nil {
-			return req, "", err
-		}
-		if !ok {
-			continue
-		}
-		req.Materials = append(req.Materials, m)
-		if kp.CreatedAt > latest {
-			latest = kp.CreatedAt
-		}
-	}
-	rows, err = s.DB.QueryContext(ctx, `SELECT id FROM owner_notes ORDER BY updated_at DESC,id LIMIT 40`)
-	if err != nil {
+	if err := s.appendKnowledgeKeyPoints(ctx, profileID, providerName, &req, &latest); err != nil {
 		return req, "", err
 	}
-	var noteIDs []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return req, "", err
-		}
-		noteIDs = append(noteIDs, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
+	if err := s.appendKnowledgeOwnerNotes(ctx, profileID, providerName, &req, &latest); err != nil {
 		return req, "", err
-	}
-	for _, id := range noteIDs {
-		n, err := s.GetOwnerNote(ctx, id)
-		if err != nil {
-			return req, "", err
-		}
-		m := provider.KnowledgeMaterial{ID: n.ID, Kind: n.Kind, SourceType: n.SourceType, SourceID: n.SourceID, Version: n.Revision, Content: n.Content}
-		var anchor models.NoteAnchor
-		if json.Unmarshal([]byte(n.AnchorJSON), &anchor) == nil {
-			m.SnapshotID = anchor.SnapshotID
-			m.Position = anchor.Position
-			m.NoPosition = anchor.NoPosition
-		}
-		refs := n.CitationsJSON
-		if n.Kind == "owner_reflection" {
-			refs = n.ReferencesJSON
-		}
-		if err := json.Unmarshal([]byte(refs), &m.Citations); err != nil {
-			return req, "", err
-		}
-		ok, err := s.prepareKnowledgeMaterial(ctx, profileID, providerName, &m)
-		if err != nil {
-			return req, "", err
-		}
-		if !ok {
-			continue
-		}
-		req.Materials = append(req.Materials, m)
-		if n.UpdatedAt > latest {
-			latest = n.UpdatedAt
-		}
 	}
 	// Bound complete JSON inputs, including evidence; no unbounded library prompts.
 	bounded := make([]provider.KnowledgeMaterial, 0, len(req.Materials))
@@ -201,7 +112,7 @@ func (s *Store) BuildKnowledgeArticleRequest(ctx context.Context, profileID, pro
 	}
 	req.Materials = bounded
 	sort.Slice(req.Materials, func(i, j int) bool { return req.Materials[i].ID < req.Materials[j].ID })
-	rows, err = s.DB.QueryContext(ctx, `SELECT title,core_claim FROM (SELECT title,core_claim,updated_at AS at,id FROM creation_history WHERE editorial_profile_id=? UNION ALL SELECT title,thesis,updated_at AS at,id FROM knowledge_articles WHERE profile_id=? AND title!='') ORDER BY at DESC,id DESC LIMIT 100`, profileID, profileID)
+	rows, err := s.DB.QueryContext(ctx, `SELECT title,core_claim FROM (SELECT title,core_claim,updated_at AS at,id FROM creation_history WHERE editorial_profile_id=? UNION ALL SELECT title,thesis,updated_at AS at,id FROM knowledge_articles WHERE profile_id=? AND title!='') ORDER BY at DESC,id DESC LIMIT 100`, profileID, profileID)
 	if err != nil {
 		return req, "", err
 	}
@@ -223,6 +134,109 @@ func (s *Store) BuildKnowledgeArticleRequest(ctx context.Context, profileID, pro
 		}
 	}
 	return req, latest, rows.Err()
+}
+
+func (s *Store) appendKnowledgeKeyPoints(ctx context.Context, profileID, providerName string, req *provider.KnowledgeArticleRequest, latest *string) error {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM keypoint_index WHERE quality_status IN ('ready','owner_confirmed') AND stale_at IS NULL AND evidence_status!='stale' AND production_status!='dismissed' ORDER BY created_at DESC,id LIMIT 40`)
+	if err != nil {
+		return err
+	}
+	var keyIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		keyIDs = append(keyIDs, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range keyIDs {
+		kp, err := s.GetKeyPoint(ctx, id)
+		if err != nil {
+			return err
+		}
+		eligible, err := s.IsKeyPointEligibleForProfile(ctx, profileID, id)
+		if err != nil {
+			return err
+		}
+		if !eligible {
+			continue
+		}
+		m := provider.KnowledgeMaterial{ID: kp.ID, Kind: "keypoint", SourceType: string(kp.SourceType), SourceID: kp.SourceID, SourceTitle: kp.SourceTitle, Version: kp.CardVersion, Content: kp.Content, Description: kp.Description}
+		if err := json.Unmarshal([]byte(kp.CitationsJSON), &m.Citations); err != nil {
+			return err
+		}
+		ok, err := s.prepareKnowledgeMaterial(ctx, profileID, providerName, &m)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		req.Materials = append(req.Materials, m)
+		if kp.CreatedAt > *latest {
+			*latest = kp.CreatedAt
+		}
+	}
+	return nil
+}
+
+func (s *Store) appendKnowledgeOwnerNotes(ctx context.Context, profileID, providerName string, req *provider.KnowledgeArticleRequest, latest *string) error {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM owner_notes ORDER BY updated_at DESC,id LIMIT 40`)
+	if err != nil {
+		return err
+	}
+	var noteIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		noteIDs = append(noteIDs, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, id := range noteIDs {
+		n, err := s.GetOwnerNote(ctx, id)
+		if err != nil {
+			return err
+		}
+		m := provider.KnowledgeMaterial{ID: n.ID, Kind: n.Kind, SourceType: n.SourceType, SourceID: n.SourceID, Version: n.Revision, Content: n.Content}
+		var anchor models.NoteAnchor
+		if json.Unmarshal([]byte(n.AnchorJSON), &anchor) == nil {
+			m.SnapshotID = anchor.SnapshotID
+			m.Position = anchor.Position
+			m.NoPosition = anchor.NoPosition
+		}
+		refs := n.CitationsJSON
+		if n.Kind == "owner_reflection" {
+			refs = n.ReferencesJSON
+		}
+		if err := json.Unmarshal([]byte(refs), &m.Citations); err != nil {
+			return err
+		}
+		ok, err := s.prepareKnowledgeMaterial(ctx, profileID, providerName, &m)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		req.Materials = append(req.Materials, m)
+		if n.UpdatedAt > *latest {
+			*latest = n.UpdatedAt
+		}
+	}
+	return nil
 }
 
 func (s *Store) prepareKnowledgeMaterial(ctx context.Context, profileID, name string, m *provider.KnowledgeMaterial) (bool, error) {
@@ -312,60 +326,86 @@ func (s *Store) CheckKnowledgeMaterials(ctx context.Context, profileID, name str
 			}
 			continue
 		}
-		usable, err := s.CanUseSourceForPublication(ctx, profileID, models.SourceType(m.SourceType), m.SourceID)
+		if err := s.checkKnowledgeMaterialSource(ctx, profileID, name, m); err != nil {
+			return err
+		}
+		if err := s.checkKnowledgeMaterialRevision(ctx, profileID, m); err != nil {
+			return err
+		}
+		if err := s.checkKnowledgeMaterialSnapshot(ctx, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) checkKnowledgeMaterialSource(ctx context.Context, profileID, name string, m provider.KnowledgeMaterial) error {
+	usable, err := s.CanUseSourceForPublication(ctx, profileID, models.SourceType(m.SourceType), m.SourceID)
+	if err != nil {
+		return err
+	}
+	if !usable {
+		return fmt.Errorf("%w: 材料来源已归档或不可用", ErrConflict)
+	}
+	allowed, err := s.CanSendSourceToProvider(ctx, models.SourceType(m.SourceType), m.SourceID, name)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return fmt.Errorf("%w: 材料策略已禁止发送至 %s", ErrConflict, name)
+	}
+	return nil
+}
+
+func (s *Store) checkKnowledgeMaterialRevision(ctx context.Context, profileID string, m provider.KnowledgeMaterial) error {
+	if m.Kind == "keypoint" {
+		return s.checkKnowledgeKeyPointRevision(ctx, profileID, m)
+	}
+	n, err := s.GetOwnerNote(ctx, m.ID)
+	if err != nil {
+		return err
+	}
+	if n.Revision != m.Version || n.Content != m.Content || n.Kind != m.Kind {
+		return fmt.Errorf("%w: 笔记已修改或删除，请基于新材料生成", ErrConflict)
+	}
+	return nil
+}
+
+func (s *Store) checkKnowledgeKeyPointRevision(ctx context.Context, profileID string, m provider.KnowledgeMaterial) error {
+	kp, err := s.GetKeyPoint(ctx, m.ID)
+	if err != nil {
+		return err
+	}
+	eligible, err := s.IsKeyPointEligibleForProfile(ctx, profileID, m.ID)
+	if err != nil {
+		return err
+	}
+	if !eligible || kp.StaleAt != "" || kp.EvidenceStatus == "stale" || kp.ProductionStatus == models.KeyPointDismissed || (kp.QualityStatus != models.KeyPointReady && kp.QualityStatus != models.KeyPointOwnerConfirmed) || kp.Content != m.Content || kp.Description != m.Description || kp.CardVersion != m.Version {
+		return fmt.Errorf("%w: 重点已修改或失效，请基于新材料生成", ErrConflict)
+	}
+	return nil
+}
+
+func (s *Store) checkKnowledgeMaterialSnapshot(ctx context.Context, m provider.KnowledgeMaterial) error {
+	if m.SnapshotID == "" {
+		return nil
+	}
+	snap, _, _, err := s.SnapshotContent(ctx, m.SnapshotID)
+	if err != nil {
+		return err
+	}
+	if snap.SourceID != m.SourceID || string(snap.SourceType) != m.SourceType {
+		return ErrConflict
+	}
+	// Personal reflections retain their genuine historical reference;
+	// only source assertions require the current transcript version.
+	if snap.Kind == models.SnapshotKindAudio && m.Kind != "owner_reflection" {
+		current, err := s.GetCurrentVersion(ctx, snap.SourceType, snap.SourceID, KindTranscript)
 		if err != nil {
 			return err
 		}
-		if !usable {
-			return fmt.Errorf("%w: 材料来源已归档或不可用", ErrConflict)
-		}
-		allowed, err := s.CanSendSourceToProvider(ctx, models.SourceType(m.SourceType), m.SourceID, name)
-		if err != nil {
-			return err
-		}
-		if !allowed {
-			return fmt.Errorf("%w: 材料策略已禁止发送至 %s", ErrConflict, name)
-		}
-		if m.Kind == "keypoint" {
-			kp, err := s.GetKeyPoint(ctx, m.ID)
-			if err != nil {
-				return err
-			}
-			eligible, err := s.IsKeyPointEligibleForProfile(ctx, profileID, m.ID)
-			if err != nil {
-				return err
-			}
-			if !eligible || kp.StaleAt != "" || kp.EvidenceStatus == "stale" || kp.ProductionStatus == models.KeyPointDismissed || (kp.QualityStatus != models.KeyPointReady && kp.QualityStatus != models.KeyPointOwnerConfirmed) || kp.Content != m.Content || kp.Description != m.Description || kp.CardVersion != m.Version {
-				return fmt.Errorf("%w: 重点已修改或失效，请基于新材料生成", ErrConflict)
-			}
-		} else {
-			n, err := s.GetOwnerNote(ctx, m.ID)
-			if err != nil {
-				return err
-			}
-			if n.Revision != m.Version || n.Content != m.Content || n.Kind != m.Kind {
-				return fmt.Errorf("%w: 笔记已修改或删除，请基于新材料生成", ErrConflict)
-			}
-		}
-		if m.SnapshotID != "" {
-			snap, _, _, err := s.SnapshotContent(ctx, m.SnapshotID)
-			if err != nil {
-				return err
-			}
-			if snap.SourceID != m.SourceID || string(snap.SourceType) != m.SourceType {
-				return ErrConflict
-			}
-			// Personal reflections retain their genuine historical reference;
-			// only source assertions require the current transcript version.
-			if snap.Kind == models.SnapshotKindAudio && m.Kind != "owner_reflection" {
-				current, err := s.GetCurrentVersion(ctx, snap.SourceType, snap.SourceID, KindTranscript)
-				if err != nil {
-					return err
-				}
-				if current.Version != snap.ContentVersion {
-					return fmt.Errorf("%w: 来源转录版本已变化，冻结依据仍可阅读但需重新审校", ErrConflict)
-				}
-			}
+		if current.Version != snap.ContentVersion {
+			return fmt.Errorf("%w: 来源转录版本已变化，冻结依据仍可阅读但需重新审校", ErrConflict)
 		}
 	}
 	return nil
@@ -508,133 +548,20 @@ func (s *Store) ListKnowledgeArticles(ctx context.Context) ([]*KnowledgeArticleR
 
 // CommitKnowledgeStage atomically saves a step result and its successor job.
 func (s *Store) CommitKnowledgeStage(ctx context.Context, job *models.ProcessingJob, input KnowledgeStageInput, result *provider.KnowledgeArticleResult) error {
-	if input.Request.Update != nil {
-		execution, e := s.GetJobExecution(ctx, job.ID)
-		if e != nil {
-			return e
-		}
-		if execution.ResultState == models.JobResultComplete {
-			return nil
-		}
-		p, e := s.GetKnowledgeUpdateProposal(ctx, input.Request.Update.ProposalID)
-		if e != nil {
-			return e
-		}
-		if e = s.CheckKnowledgeUpdateExecution(ctx, p, input.Request, job.Automated); e != nil {
-			return e
-		}
+	if done, err := s.checkKnowledgeStageUpdate(ctx, job, input); done || err != nil {
+		return err
 	}
-
 	v, err := s.GetKnowledgeArticle(ctx, input.ArticleID)
 	if err != nil {
 		return err
 	}
-	var req provider.KnowledgeArticleRequest
-	if err := json.Unmarshal([]byte(v.InputJSON), &req); err != nil {
+	c := knowledgeStageCommit{status: input.Stage, title: v.Title, thesis: v.Thesis,
+		topics: v.TopicsJSON, topic: v.TopicJSON, blocks: v.BlocksJSON, issues: v.IssuesJSON}
+	if err := json.Unmarshal([]byte(v.InputJSON), &c.req); err != nil {
 		return err
 	}
-	topics, topic, blocks, issues := v.TopicsJSON, v.TopicJSON, v.BlocksJSON, v.IssuesJSON
-	status, next, reason, title, thesis := input.Stage, "", "", v.Title, v.Thesis
-	switch input.Stage {
-	case "discover":
-		b, _ := json.Marshal(result.Topics)
-		topics = string(b)
-		chosen := provider.SelectKnowledgeTopic(result.Topics, req.History)
-		if chosen == nil {
-			status = "insufficient"
-			reason = result.Reason
-			if reason == "" {
-				reason = "当前材料不足以支持不重复且质量达标的选题"
-			}
-		} else {
-			title, thesis = chosen.Title, chosen.Thesis
-			b, _ := json.Marshal(chosen)
-			topic = string(b)
-			req.Topic = chosen
-			ids := map[string]bool{}
-			for _, id := range chosen.MaterialIDs {
-				ids[id] = true
-			}
-			var selected []provider.KnowledgeMaterial
-			for _, m := range req.Materials {
-				if ids[m.ID] {
-					selected = append(selected, m)
-				}
-			}
-			req.Materials = selected
-			next = "write"
-			if req.DiscoveryBatchID != "" {
-				next = "select"
-				req, err = s.RecallKnowledgeMaterials(ctx, v.ProfileID, v.Provider, req, *chosen)
-				if err != nil {
-					return err
-				}
-			}
-		}
-	case "select":
-		req = input.Request
-		chosen := provider.SelectKnowledgeTopic(result.Topics, req.History)
-		if chosen == nil {
-			status = "insufficient"
-			reason = result.Reason
-			if reason == "" {
-				reason = "选材后依据仍不足，保留材料缺口"
-			}
-		} else {
-			req.Topic = chosen
-			req.Materials = selectedKnowledgeMaterials(req.Materials, chosen.MaterialIDs)
-			topic = jsonString(chosen)
-			title, thesis = chosen.Title, chosen.Thesis
-			next = "write"
-		}
-	case "write", "revise":
-		title = result.Title
-		b, _ := json.Marshal(result.Blocks)
-		blocks = string(b)
-		req.Blocks = result.Blocks
-		next = "review"
-		if input.Stage == "revise" {
-			next = "review_final"
-		}
-	case "review", "review_final":
-		b, _ := json.Marshal(result.Issues)
-		issues = string(b)
-		if result.Passed == nil {
-			return fmt.Errorf("审校缺少明确结论")
-		}
-		if *result.Passed {
-			status = "ready"
-		} else if input.Stage == "review" {
-			req.Issues = result.Issues
-			next = "revise"
-		} else {
-			status = "needs_review"
-			reason = "一次自动修订后仍未通过审校"
-		}
-	default:
-		return fmt.Errorf("未知自动文章阶段")
-	}
-	previewPlan := next == "write" && req.PreviewWritingPlan
-	if previewPlan {
-		status, next, reason = "awaiting_plan", "", "选材已完成，等待确认冻结写作计划"
-	}
-	if next != "" {
-		status = next
-	}
-	// Only original selection remains in the immutable library input; successors
-	// receive their selected subset plus the exact current draft/review feedback.
-	if input.Stage != "discover" && input.Stage != "select" {
-		var t provider.KnowledgeTopic
-		if err := json.Unmarshal([]byte(topic), &t); err != nil {
-			return err
-		}
-		req = input.Request
-		req.Topic = &t
-		if input.Stage == "write" || input.Stage == "revise" {
-			req.Blocks = result.Blocks
-		} else {
-			req.Issues = result.Issues
-		}
+	if err := c.prepare(ctx, s, v, input, result); err != nil {
+		return err
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -651,112 +578,293 @@ func (s *Store) CommitKnowledgeStage(ctx context.Context, job *models.Processing
 	if state == models.JobResultComplete {
 		return nil
 	}
-	expected := v.WorkingRevision
-	if input.ExpectedRevision != nil {
-		expected = *input.ExpectedRevision
+	return c.persist(ctx, tx, v, job, input, result)
+}
+
+func (s *Store) checkKnowledgeStageUpdate(ctx context.Context, job *models.ProcessingJob, input KnowledgeStageInput) (bool, error) {
+	if input.Request.Update == nil {
+		return false, nil
 	}
-	actualProvider, actualModel, promptVersion := v.Provider, v.Model, provider.KnowledgeArticlePromptVersion
-	if err := tx.QueryRowContext(ctx, `SELECT configured_provider,configured_model,config_version FROM processing_jobs WHERE id=?`, job.ID).Scan(&actualProvider, &actualModel, &promptVersion); err != nil {
-		return err
+	execution, e := s.GetJobExecution(ctx, job.ID)
+	if e != nil {
+		return false, e
 	}
-	newRevision := v.WorkingRevision
-	if input.Stage == "write" || input.Stage == "revise" {
-		assigned, assignErr := assignKnowledgeBlockIDs(ctx, tx, v.ID, expected, result.Blocks, false)
-		if assignErr != nil {
-			return assignErr
-		}
-		req.Blocks = assigned
-		blocks = jsonString(assigned)
-		newRevision, err = appendKnowledgeRevision(ctx, tx, v.ID, expected, title, req, assigned, "ai:"+job.ID, actualProvider, actualModel, promptVersion)
-		if err != nil {
+	if execution.ResultState == models.JobResultComplete {
+		return true, nil
+	}
+	p, e := s.GetKnowledgeUpdateProposal(ctx, input.Request.Update.ProposalID)
+	if e != nil {
+		return false, e
+	}
+	if e = s.CheckKnowledgeUpdateExecution(ctx, p, input.Request, job.Automated); e != nil {
+		return false, e
+	}
+	return false, nil
+}
+
+type knowledgeStageCommit struct {
+	req                                        provider.KnowledgeArticleRequest
+	status, next, reason, title, thesis        string
+	topics, topic, blocks, issues              string
+	previewPlan                                bool
+	expected, newRevision                      int
+	actualProvider, actualModel, promptVersion string
+	candidateID                                string
+}
+
+func (c *knowledgeStageCommit) prepare(ctx context.Context, s *Store, v *KnowledgeArticleRecord, input KnowledgeStageInput, result *provider.KnowledgeArticleResult) error {
+	switch input.Stage {
+	case "discover":
+		if err := c.prepareDiscovery(ctx, s, v, result); err != nil {
 			return err
 		}
-	}
-	if (input.Stage == "review" || input.Stage == "review_final") && expected > 0 {
-		var fingerprint string
-		if err := tx.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_article_revisions WHERE article_id=? AND revision=?`, v.ID, expected).Scan(&fingerprint); err != nil {
+	case "select":
+		c.prepareSelection(input.Request, result)
+	case "write", "revise":
+		c.prepareDraft(input.Stage, result)
+	case "review", "review_final":
+		if err := c.prepareReview(input.Stage, result); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO knowledge_article_reviews(id,article_id,revision,job_id,content_hash,passed,issues_json,provider,model,prompt_version) VALUES(?,?,?,?,?,?,?,?,?,?)`, uuid.NewString(), v.ID, expected, job.ID, fingerprint, *result.Passed, issues, actualProvider, actualModel, promptVersion); err != nil {
+	default:
+		return fmt.Errorf("未知自动文章阶段")
+	}
+	c.previewPlan = c.next == "write" && c.req.PreviewWritingPlan
+	if c.previewPlan {
+		c.status, c.next, c.reason = "awaiting_plan", "", "选材已完成，等待确认冻结写作计划"
+	}
+	if c.next != "" {
+		c.status = c.next
+	}
+	// Only original selection remains in the immutable library input; successors
+	// receive their selected subset plus the exact current draft/review feedback.
+	if input.Stage != "discover" && input.Stage != "select" {
+		var t provider.KnowledgeTopic
+		if err := json.Unmarshal([]byte(c.topic), &t); err != nil {
 			return err
 		}
-	}
-	resultJSON, _ := json.Marshal(result)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO knowledge_article_runs(job_id,article_id,parent_revision,stage,result_json) VALUES(?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET result_json=excluded.result_json`, job.ID, v.ID, expected, input.Stage, string(resultJSON)); err != nil {
-		return err
-	}
-	candidateID := v.CandidateID
-	if input.Stage == "discover" && req.DiscoveryBatchID != "" {
-		candidateID, err = saveKnowledgeCandidates(ctx, tx, req.DiscoveryBatchID, result.Topics, req.History)
-		if err != nil {
-			return err
+		c.req = input.Request
+		c.req.Topic = &t
+		if input.Stage == "write" || input.Stage == "revise" {
+			c.req.Blocks = result.Blocks
+		} else {
+			c.req.Issues = result.Issues
 		}
-		if candidateID != "" {
-			if _, err := tx.ExecContext(ctx, `UPDATE knowledge_topic_candidates SET article_id=?,status='selected' WHERE id=?`, v.ID, candidateID); err != nil {
+	}
+	return nil
+}
+
+func (c *knowledgeStageCommit) prepareDiscovery(ctx context.Context, s *Store, v *KnowledgeArticleRecord, result *provider.KnowledgeArticleResult) error {
+	b, _ := json.Marshal(result.Topics)
+	c.topics = string(b)
+	chosen := provider.SelectKnowledgeTopic(result.Topics, c.req.History)
+	if chosen == nil {
+		c.status = "insufficient"
+		c.reason = result.Reason
+		if c.reason == "" {
+			c.reason = "当前材料不足以支持不重复且质量达标的选题"
+		}
+	} else {
+		c.title, c.thesis = chosen.Title, chosen.Thesis
+		b, _ := json.Marshal(chosen)
+		c.topic = string(b)
+		c.req.Topic = chosen
+		c.req.Materials = selectedKnowledgeMaterials(c.req.Materials, chosen.MaterialIDs)
+		c.next = "write"
+		if c.req.DiscoveryBatchID != "" {
+			c.next = "select"
+			var err error
+			c.req, err = s.RecallKnowledgeMaterials(ctx, v.ProfileID, v.Provider, c.req, *chosen)
+			if err != nil {
 				return err
 			}
 		}
 	}
-	passedRevision := v.PassedRevision
-	if status == "ready" {
-		passedRevision = newRevision
+	return nil
+}
+
+func (c *knowledgeStageCommit) prepareSelection(request provider.KnowledgeArticleRequest, result *provider.KnowledgeArticleResult) {
+	c.req = request
+	chosen := provider.SelectKnowledgeTopic(result.Topics, c.req.History)
+	if chosen == nil {
+		c.status = "insufficient"
+		c.reason = result.Reason
+		if c.reason == "" {
+			c.reason = "选材后依据仍不足，保留材料缺口"
+		}
+	} else {
+		c.req.Topic = chosen
+		c.req.Materials = selectedKnowledgeMaterials(c.req.Materials, chosen.MaterialIDs)
+		c.topic = jsonString(chosen)
+		c.title, c.thesis = chosen.Title, chosen.Thesis
+		c.next = "write"
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE knowledge_articles SET status=?,stage=?,title=?,thesis=?,topics_json=?,topic_json=?,blocks_json=?,issues_json=?,reason=?,working_revision=?,passed_revision=?,updated_at=datetime('now') WHERE id=? AND stage=? AND working_revision=?`, status, chooseStage(next, input.Stage), title, thesis, topics, topic, blocks, issues, reason, newRevision, passedRevision, v.ID, input.Stage, expected)
+
+}
+
+func (c *knowledgeStageCommit) prepareDraft(stage string, result *provider.KnowledgeArticleResult) {
+	c.title = result.Title
+	b, _ := json.Marshal(result.Blocks)
+	c.blocks = string(b)
+	c.req.Blocks = result.Blocks
+	c.next = "review"
+	if stage == "revise" {
+		c.next = "review_final"
+	}
+
+}
+
+func (c *knowledgeStageCommit) prepareReview(stage string, result *provider.KnowledgeArticleResult) error {
+	b, _ := json.Marshal(result.Issues)
+	c.issues = string(b)
+	if result.Passed == nil {
+		return fmt.Errorf("审校缺少明确结论")
+	}
+	if *result.Passed {
+		c.status = "ready"
+	} else if stage == "review" {
+		c.req.Issues = result.Issues
+		c.next = "revise"
+	} else {
+		c.status = "needs_review"
+		c.reason = "一次自动修订后仍未通过审校"
+	}
+	return nil
+}
+
+func (c *knowledgeStageCommit) persist(ctx context.Context, tx *sql.Tx, v *KnowledgeArticleRecord, job *models.ProcessingJob, input KnowledgeStageInput, result *provider.KnowledgeArticleResult) error {
+	c.expected = v.WorkingRevision
+	if input.ExpectedRevision != nil {
+		c.expected = *input.ExpectedRevision
+	}
+	c.actualProvider, c.actualModel, c.promptVersion = v.Provider, v.Model, provider.KnowledgeArticlePromptVersion
+	if err := tx.QueryRowContext(ctx, `SELECT configured_provider,configured_model,config_version FROM processing_jobs WHERE id=?`, job.ID).Scan(&c.actualProvider, &c.actualModel, &c.promptVersion); err != nil {
+		return err
+	}
+	c.newRevision = v.WorkingRevision
+	if err := c.saveStageRevision(ctx, tx, v, job, input.Stage, result); err != nil {
+		return err
+	}
+	resultJSON, _ := json.Marshal(result)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO knowledge_article_runs(job_id,article_id,parent_revision,stage,result_json) VALUES(?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET result_json=excluded.result_json`, job.ID, v.ID, c.expected, input.Stage, string(resultJSON)); err != nil {
+		return err
+	}
+	if err := c.saveDiscoveryCandidate(ctx, tx, v, input.Stage, result); err != nil {
+		return err
+	}
+	passedRevision := v.PassedRevision
+	if c.status == "ready" {
+		passedRevision = c.newRevision
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE knowledge_articles SET status=?,stage=?,title=?,thesis=?,topics_json=?,topic_json=?,blocks_json=?,issues_json=?,reason=?,working_revision=?,passed_revision=?,updated_at=datetime('now') WHERE id=? AND stage=? AND working_revision=?`, c.status, chooseStage(c.next, input.Stage), c.title, c.thesis, c.topics, c.topic, c.blocks, c.issues, c.reason, c.newRevision, passedRevision, v.ID, input.Stage, c.expected)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
-		if req.Update != nil {
-			if err := updateKnowledgeProposalStage(ctx, tx, req.Update.ProposalID, "parent_changed", newRevision); err != nil {
+		if c.req.Update != nil {
+			if err := updateKnowledgeProposalStage(ctx, tx, c.req.Update.ProposalID, "parent_changed", c.newRevision); err != nil {
 				return err
 			}
 		}
 		// A late result remains auditable, without selecting its body as working/passed.
-		if _, err := tx.ExecContext(ctx, `UPDATE processing_jobs SET result_json=?,result_state='complete' WHERE id=?`, string(resultJSON), job.ID); err != nil {
-			return err
-		}
-		return tx.Commit()
+	} else if err := c.advanceStage(ctx, tx, v, job, input.Stage, result); err != nil {
+		return err
 	}
 
-	if req.Update != nil {
-		proposalState := "generating"
-		if input.Stage == "write" || input.Stage == "revise" || status == "needs_review" {
-			proposalState = "needs_review"
-		}
-		if status == "ready" {
-			proposalState = "completed"
-		}
-		if err := updateKnowledgeProposalStage(ctx, tx, req.Update.ProposalID, proposalState, newRevision); err != nil {
-			return err
-		}
-	}
-	if candidateID != "" {
-		candidateStatus := "selected"
-		if next == "" {
-			candidateStatus = status
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE knowledge_articles SET candidate_id=? WHERE id=?`, candidateID, v.ID); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE knowledge_topic_candidates SET status=?,reason=?,selection_json=CASE WHEN ?='select' THEN ? ELSE selection_json END,topic_json=CASE WHEN ?='select' THEN ? ELSE topic_json END WHERE id=?`, candidateStatus, reason, input.Stage, jsonString(result.Topics), input.Stage, topic, candidateID); err != nil {
-			return err
-		}
-	}
-	if previewPlan {
-		if err := createKnowledgeWritingPlan(ctx, tx, v.ID, req, v.Provider, v.Model, job.Automated); err != nil {
-			return err
-		}
-	}
-	if next != "" {
-		if err := enqueueKnowledgeStage(ctx, tx, v.ID, next, v.Provider, v.Model, req, job.Automated); err != nil {
-			return err
-		}
-	}
 	if _, err := tx.ExecContext(ctx, `UPDATE processing_jobs SET result_json=?,result_state='complete' WHERE id=?`, string(resultJSON), job.ID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
+
+func (c *knowledgeStageCommit) saveStageRevision(ctx context.Context, tx *sql.Tx, v *KnowledgeArticleRecord, job *models.ProcessingJob, stage string, result *provider.KnowledgeArticleResult) error {
+	if stage == "write" || stage == "revise" {
+		assigned, assignErr := assignKnowledgeBlockIDs(ctx, tx, v.ID, c.expected, result.Blocks, false)
+		if assignErr != nil {
+			return assignErr
+		}
+		c.req.Blocks = assigned
+		c.blocks = jsonString(assigned)
+		var err error
+		c.newRevision, err = appendKnowledgeRevision(ctx, tx, v.ID, c.expected, c.title, c.req, assigned, "ai:"+job.ID, c.actualProvider, c.actualModel, c.promptVersion)
+		if err != nil {
+			return err
+		}
+	}
+	if (stage == "review" || stage == "review_final") && c.expected > 0 {
+		var fingerprint string
+		if err := tx.QueryRowContext(ctx, `SELECT content_hash FROM knowledge_article_revisions WHERE article_id=? AND revision=?`, v.ID, c.expected).Scan(&fingerprint); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO knowledge_article_reviews(id,article_id,revision,job_id,content_hash,passed,issues_json,provider,model,prompt_version) VALUES(?,?,?,?,?,?,?,?,?,?)`, uuid.NewString(), v.ID, c.expected, job.ID, fingerprint, *result.Passed, c.issues, c.actualProvider, c.actualModel, c.promptVersion); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *knowledgeStageCommit) saveDiscoveryCandidate(ctx context.Context, tx *sql.Tx, v *KnowledgeArticleRecord, stage string, result *provider.KnowledgeArticleResult) error {
+	c.candidateID = v.CandidateID
+	if stage == "discover" && c.req.DiscoveryBatchID != "" {
+		var err error
+		c.candidateID, err = saveKnowledgeCandidates(ctx, tx, c.req.DiscoveryBatchID, result.Topics, c.req.History)
+		if err != nil {
+			return err
+		}
+		if c.candidateID != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE knowledge_topic_candidates SET article_id=?,status='selected' WHERE id=?`, v.ID, c.candidateID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *knowledgeStageCommit) advanceStage(ctx context.Context, tx *sql.Tx, v *KnowledgeArticleRecord, job *models.ProcessingJob, stage string, result *provider.KnowledgeArticleResult) error {
+	if c.req.Update != nil {
+		proposalState := "generating"
+		if stage == "write" || stage == "revise" || c.status == "needs_review" {
+			proposalState = "needs_review"
+		}
+		if c.status == "ready" {
+			proposalState = "completed"
+		}
+		if err := updateKnowledgeProposalStage(ctx, tx, c.req.Update.ProposalID, proposalState, c.newRevision); err != nil {
+			return err
+		}
+	}
+	if err := c.updateStageCandidate(ctx, tx, v.ID, stage, result); err != nil {
+		return err
+	}
+	if c.previewPlan {
+		if err := createKnowledgeWritingPlan(ctx, tx, v.ID, c.req, v.Provider, v.Model, job.Automated); err != nil {
+			return err
+		}
+	}
+	if c.next != "" {
+		if err := enqueueKnowledgeStage(ctx, tx, v.ID, c.next, v.Provider, v.Model, c.req, job.Automated); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *knowledgeStageCommit) updateStageCandidate(ctx context.Context, tx *sql.Tx, articleID, stage string, result *provider.KnowledgeArticleResult) error {
+	if c.candidateID != "" {
+		candidateStatus := "selected"
+		if c.next == "" {
+			candidateStatus = c.status
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE knowledge_articles SET candidate_id=? WHERE id=?`, c.candidateID, articleID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE knowledge_topic_candidates SET status=?,reason=?,selection_json=CASE WHEN ?='select' THEN ? ELSE selection_json END,topic_json=CASE WHEN ?='select' THEN ? ELSE topic_json END WHERE id=?`, candidateStatus, c.reason, stage, jsonString(result.Topics), stage, c.topic, c.candidateID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func chooseStage(next, current string) string {
 	if next != "" {
 		return next

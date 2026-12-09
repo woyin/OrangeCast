@@ -106,77 +106,38 @@ func (s *Store) ReserveLearningReview(ctx context.Context, profile, name, model 
 	if automatic && !LearningReviewDue(now, prefs) {
 		return nil, false, nil
 	}
+	req, err := s.buildLearningReviewRequest(ctx, profile, name, key, start, end)
+	if err != nil || req == nil {
+		return nil, false, err
+	}
+	return s.admitLearningReview(ctx, profile, name, model, key, prefs.Timezone, start, end, automatic, *req)
+}
+
+func (s *Store) buildLearningReviewRequest(ctx context.Context, profile, name, key string, start, end time.Time) (*provider.KnowledgeArticleRequest, error) {
 	// Recent changed materials plus deferred review evidence; never load the full library.
-	rows, err := s.DB.QueryContext(ctx, `SELECT material_id FROM knowledge_learning_changes WHERE created_at>=? AND created_at<? GROUP BY material_id ORDER BY MAX(seq) DESC LIMIT 20`, start.Format("2006-01-02 15:04:05"), end.Format("2006-01-02 15:04:05"))
+	ids, err := s.changedLearningReviewMaterialIDs(ctx, start, end)
 	if err != nil {
-		return nil, false, err
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if e := rows.Scan(&id); e != nil {
-			rows.Close()
-			return nil, false, e
-		}
-		ids = append(ids, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	req, _, _, err := s.BuildKnowledgeDiscoveryRequest(ctx, profile, name, KnowledgeScope{MaterialIDs: ids}, false)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if len(ids) == 0 {
 		req.Materials = nil
 	}
-	deferred, err := s.DB.QueryContext(ctx, `SELECT b.input_json,i.material_ids_json FROM learning_review_items i JOIN learning_review_batches b ON b.id=i.batch_id WHERE b.profile_id=? AND b.week_key!=? AND i.state IN ('pending','later') ORDER BY b.created_at DESC LIMIT 5`, profile, key)
-	if err != nil {
-		return nil, false, err
-	}
-	type pendingEvidence struct{ input, ids string }
-	var pending []pendingEvidence
-	for deferred.Next() {
-		var v pendingEvidence
-		if e := deferred.Scan(&v.input, &v.ids); e != nil {
-			deferred.Close()
-			return nil, false, e
-		}
-		pending = append(pending, v)
-	}
-	err = deferred.Err()
-	deferred.Close()
-	if err != nil {
-		return nil, false, err
-	}
-	for _, v := range pending {
-		var old provider.KnowledgeArticleRequest
-		var wanted []string
-		if json.Unmarshal([]byte(v.input), &old) != nil || json.Unmarshal([]byte(v.ids), &wanted) != nil {
-			return nil, false, ErrInvalidEditorialState
-		}
-		for _, m := range selectedKnowledgeMaterials(old.Materials, wanted) {
-			fresh, e := s.knowledgeMaterial(ctx, profile, name, m.ID)
-			if e != nil {
-				return nil, false, e
-			}
-			if fresh != nil {
-				fresh.RetrievalReason = "待回看：上周未处理的依据"
-				req.Materials = append(req.Materials, *fresh)
-			}
-		}
+	if err := s.appendDeferredLearningReviewMaterials(ctx, profile, name, key, &req); err != nil {
+		return nil, err
 	}
 	req.Materials = boundKnowledgeMaterials(req.Materials, 20)
 	if len(req.Materials) == 0 {
-		return nil, false, nil
+		return nil, nil
 	}
 	for i, m := range req.Materials {
 		if m.Kind == "source_note" || m.Kind == "owner_reflection" {
 			versions, e := s.ListOwnerNoteRevisions(ctx, m.ID)
 			if e != nil {
-				return nil, false, e
+				return nil, e
 			}
 			if len(versions) > 1 {
 				req.Materials[i].PreviousContent = versions[1].Content
@@ -199,12 +160,79 @@ func (s *Store) ReserveLearningReview(ctx context.Context, profile, name, model 
 		}
 	}
 	req.Materials = legacyMaterials
+	return &req, nil
+}
+
+func (s *Store) changedLearningReviewMaterialIDs(ctx context.Context, start, end time.Time) ([]string, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT material_id FROM knowledge_learning_changes WHERE created_at>=? AND created_at<? GROUP BY material_id ORDER BY MAX(seq) DESC LIMIT 20`, start.Format("2006-01-02 15:04:05"), end.Format("2006-01-02 15:04:05"))
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if e := rows.Scan(&id); e != nil {
+			rows.Close()
+			return nil, e
+		}
+		ids = append(ids, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+func (s *Store) appendDeferredLearningReviewMaterials(ctx context.Context, profile, name, key string, req *provider.KnowledgeArticleRequest) error {
+	deferred, err := s.DB.QueryContext(ctx, `SELECT b.input_json,i.material_ids_json FROM learning_review_items i JOIN learning_review_batches b ON b.id=i.batch_id WHERE b.profile_id=? AND b.week_key!=? AND i.state IN ('pending','later') ORDER BY b.created_at DESC LIMIT 5`, profile, key)
+	if err != nil {
+		return err
+	}
+	type pendingEvidence struct{ input, ids string }
+	var pending []pendingEvidence
+	for deferred.Next() {
+		var v pendingEvidence
+		if e := deferred.Scan(&v.input, &v.ids); e != nil {
+			deferred.Close()
+			return e
+		}
+		pending = append(pending, v)
+	}
+	err = deferred.Err()
+	deferred.Close()
+	if err != nil {
+		return err
+	}
+	for _, v := range pending {
+		var old provider.KnowledgeArticleRequest
+		var wanted []string
+		if json.Unmarshal([]byte(v.input), &old) != nil || json.Unmarshal([]byte(v.ids), &wanted) != nil {
+			return ErrInvalidEditorialState
+		}
+		for _, m := range selectedKnowledgeMaterials(old.Materials, wanted) {
+			fresh, e := s.knowledgeMaterial(ctx, profile, name, m.ID)
+			if e != nil {
+				return e
+			}
+			if fresh != nil {
+				fresh.RetrievalReason = "待回看：上周未处理的依据"
+				req.Materials = append(req.Materials, *fresh)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) admitLearningReview(ctx context.Context, profile, name, model, key, timezone string, start, end time.Time, automatic bool, req provider.KnowledgeArticleRequest) (*LearningReviewBatch, bool, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
 	}
 	defer tx.Rollback()
 	// Read identity and opt-in again under the admission transaction.
+	var existing string
 	err = tx.QueryRowContext(ctx, `SELECT id FROM learning_review_batches WHERE profile_id=? AND week_key=?`, profile, key).Scan(&existing)
 	if err == nil {
 		tx.Rollback()
@@ -229,7 +257,7 @@ func (s *Store) ReserveLearningReview(ctx context.Context, profile, name, model 
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO learning_review_batches(id,profile_id,week_key,timezone,start_utc,end_utc,input_json,provider,model,prompt_version,job_id,automated)VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, profile, key, prefs.Timezone, start.Format(time.RFC3339), end.Format(time.RFC3339), jsonString(req), name, model, req.PromptVersion, jobID, automatic); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO learning_review_batches(id,profile_id,week_key,timezone,start_utc,end_utc,input_json,provider,model,prompt_version,job_id,automated)VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, profile, key, timezone, start.Format(time.RFC3339), end.Format(time.RFC3339), jsonString(req), name, model, req.PromptVersion, jobID, automatic); err != nil {
 		return nil, false, err
 	}
 	input := jsonString(LearningReviewStageInput{BatchID: id, Request: req})

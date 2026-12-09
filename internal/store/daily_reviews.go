@@ -90,108 +90,151 @@ func reviewEvidence(ctx context.Context, q reviewReader, input, ids string) (str
 	}
 	warning := ""
 	for _, m := range selected {
-		st := models.SourceType(m.SourceType)
-		if !validSourceType(st) {
-			return "来源身份无效", false, nil
+		message, ok, err := reviewMaterialEvidence(ctx, q, m)
+		if !ok || err != nil {
+			return message, ok, err
 		}
-		var archived sql.NullString
-		err := q.QueryRowContext(ctx, `SELECT archived_at FROM `+sourceTable(st)+` WHERE id=?`, m.SourceID).Scan(&archived)
-		if errors.Is(err, sql.ErrNoRows) || archived.Valid {
-			return "原来源已清理或归档", false, nil
-		}
-		if err != nil {
-			return "", false, err
-		}
-		if m.Kind == "keypoint" {
-			var version int
-			var content, production, evidence, quality, stale string
-			err = q.QueryRowContext(ctx, `SELECT card_version,content,production_status,evidence_status,quality_status,COALESCE(stale_at,'') FROM keypoint_index WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&version, &content, &production, &evidence, &quality, &stale)
-			if errors.Is(err, sql.ErrNoRows) {
-				return "原重点已删除", false, nil
-			}
-			if err != nil {
-				return "", false, err
-			}
-			if stale != "" || evidence == "stale" || production == string(models.KeyPointDismissed) || quality != string(models.KeyPointReady) && quality != string(models.KeyPointOwnerConfirmed) {
-				return "原重点已撤回或失效", false, nil
-			}
-			if version != m.Version || content != m.Content {
-				warning = "题目基于历史材料；当前版本已变化，请核对原依据。"
-			}
-		} else if m.Kind == "excerpt" {
-			// 片段必须仍指向同一个冻结快照与同一份证据原音；来源撤回或原音
-			// 被替换后，片段不能继续作为当前有效回顾的依据。
-			var audioSHA, excerptSnap string
-			err = q.QueryRowContext(ctx, `SELECT audio_sha256,snapshot_id FROM learning_excerpts WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&audioSHA, &excerptSnap)
-			if errors.Is(err, sql.ErrNoRows) {
-				return "原片段已删除", false, nil
-			}
-			if err != nil {
-				return "", false, err
-			}
-			var currentSHA, currentStatus string
-			err = q.QueryRowContext(ctx, `SELECT sha256,status FROM evidence_audio WHERE source_type=? AND source_id=?`, m.SourceType, m.SourceID).Scan(&currentSHA, &currentStatus)
-			if errors.Is(err, sql.ErrNoRows) {
-				return "原片段原音已不可用", false, nil
-			}
-			if err != nil {
-				return "", false, err
-			}
-			if currentStatus != "ready" || currentSHA != audioSHA {
-				return "原片段原音已变更，不能继续采用", false, nil
-			}
-			if m.SnapshotID != "" && excerptSnap != m.SnapshotID {
-				return "原片段冻结版本已变化", false, nil
-			}
-		} else if m.Kind == "practice_question" {
-			var trVer int
-			var prompt string
-			err = q.QueryRowContext(ctx, `SELECT transcript_version,prompt FROM review_questions WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&trVer, &prompt)
-			if errors.Is(err, sql.ErrNoRows) {
-				return "原练习问题已删除", false, nil
-			}
-			if err != nil {
-				return "", false, err
-			}
-			if trVer != m.Version {
-				warning = "题目基于历史转录版本；当前版本已变化，请核对原依据。"
-			}
-		} else {
-			var revision int
-			var content, kind string
-			err = q.QueryRowContext(ctx, `SELECT revision,content,kind FROM owner_notes WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&revision, &content, &kind)
-			if errors.Is(err, sql.ErrNoRows) {
-				return "原笔记已删除", false, nil
-			}
-			if err != nil {
-				return "", false, err
-			}
-			if revision != m.Version || content != m.Content || kind != m.Kind {
-				warning = "题目基于历史笔记；当前版本已变化，请核对原依据。"
-			}
-		}
-		if m.SnapshotID != "" {
-			var status, sourceID, sourceType string
-			var version int
-			err = q.QueryRowContext(ctx, `SELECT status,source_id,source_type,content_version FROM source_snapshots WHERE id=?`, m.SnapshotID).Scan(&status, &sourceID, &sourceType, &version)
-			if errors.Is(err, sql.ErrNoRows) || status == "purged" || sourceID != m.SourceID || sourceType != m.SourceType {
-				return "冻结来源已清理或身份不符", false, nil
-			}
-			if err != nil {
-				return "", false, err
-			}
-			if st == models.SourceEpisode || st == models.SourceUpload {
-				var current sql.NullInt64
-				if err = q.QueryRowContext(ctx, `SELECT current_transcript_version FROM `+sourceTable(st)+` WHERE id=?`, m.SourceID).Scan(&current); err != nil {
-					return "", false, err
-				}
-				if current.Valid && int(current.Int64) != version {
-					warning = "题目保留原转录版本；当前原音依据已变化，请核对历史内容。"
-				}
-			}
+		if message != "" {
+			warning = message
 		}
 	}
 	return warning, true, nil
+}
+
+func reviewMaterialEvidence(ctx context.Context, q reviewReader, m provider.KnowledgeMaterial) (string, bool, error) {
+	st := models.SourceType(m.SourceType)
+	if !validSourceType(st) {
+		return "来源身份无效", false, nil
+	}
+	var archived sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT archived_at FROM `+sourceTable(st)+` WHERE id=?`, m.SourceID).Scan(&archived)
+	if errors.Is(err, sql.ErrNoRows) || archived.Valid {
+		return "原来源已清理或归档", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var message string
+	var ok bool
+	switch m.Kind {
+	case "keypoint":
+		message, ok, err = reviewKeyPointEvidence(ctx, q, m)
+	case "excerpt":
+		message, ok, err = reviewExcerptEvidence(ctx, q, m)
+	case "practice_question":
+		message, ok, err = reviewPracticeQuestionEvidence(ctx, q, m)
+	default:
+		message, ok, err = reviewOwnerNoteEvidence(ctx, q, m)
+	}
+	if !ok || err != nil || m.SnapshotID == "" {
+		return message, ok, err
+	}
+	snapshotMessage, ok, err := reviewSnapshotEvidence(ctx, q, m, st)
+	if !ok || err != nil || snapshotMessage != "" {
+		return snapshotMessage, ok, err
+	}
+	return message, true, nil
+}
+
+func reviewKeyPointEvidence(ctx context.Context, q reviewReader, m provider.KnowledgeMaterial) (string, bool, error) {
+	var version int
+	var content, production, evidence, quality, stale string
+	err := q.QueryRowContext(ctx, `SELECT card_version,content,production_status,evidence_status,quality_status,COALESCE(stale_at,'') FROM keypoint_index WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&version, &content, &production, &evidence, &quality, &stale)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "原重点已删除", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if stale != "" || evidence == "stale" || production == string(models.KeyPointDismissed) || quality != string(models.KeyPointReady) && quality != string(models.KeyPointOwnerConfirmed) {
+		return "原重点已撤回或失效", false, nil
+	}
+	if version != m.Version || content != m.Content {
+		return "题目基于历史材料；当前版本已变化，请核对原依据。", true, nil
+	}
+	return "", true, nil
+}
+
+func reviewExcerptEvidence(ctx context.Context, q reviewReader, m provider.KnowledgeMaterial) (string, bool, error) {
+	// 片段必须仍指向同一个冻结快照与同一份证据原音；来源撤回或原音
+	// 被替换后，片段不能继续作为当前有效回顾的依据。
+	var audioSHA, excerptSnap string
+	err := q.QueryRowContext(ctx, `SELECT audio_sha256,snapshot_id FROM learning_excerpts WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&audioSHA, &excerptSnap)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "原片段已删除", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var currentSHA, currentStatus string
+	err = q.QueryRowContext(ctx, `SELECT sha256,status FROM evidence_audio WHERE source_type=? AND source_id=?`, m.SourceType, m.SourceID).Scan(&currentSHA, &currentStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "原片段原音已不可用", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if currentStatus != "ready" || currentSHA != audioSHA {
+		return "原片段原音已变更，不能继续采用", false, nil
+	}
+	if m.SnapshotID != "" && excerptSnap != m.SnapshotID {
+		return "原片段冻结版本已变化", false, nil
+	}
+	return "", true, nil
+}
+
+func reviewPracticeQuestionEvidence(ctx context.Context, q reviewReader, m provider.KnowledgeMaterial) (string, bool, error) {
+	var trVer int
+	var prompt string
+	err := q.QueryRowContext(ctx, `SELECT transcript_version,prompt FROM review_questions WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&trVer, &prompt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "原练习问题已删除", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if trVer != m.Version {
+		return "题目基于历史转录版本；当前版本已变化，请核对原依据。", true, nil
+	}
+	return "", true, nil
+}
+
+func reviewOwnerNoteEvidence(ctx context.Context, q reviewReader, m provider.KnowledgeMaterial) (string, bool, error) {
+	var revision int
+	var content, kind string
+	err := q.QueryRowContext(ctx, `SELECT revision,content,kind FROM owner_notes WHERE id=? AND source_type=? AND source_id=?`, m.ID, m.SourceType, m.SourceID).Scan(&revision, &content, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "原笔记已删除", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if revision != m.Version || content != m.Content || kind != m.Kind {
+		return "题目基于历史笔记；当前版本已变化，请核对原依据。", true, nil
+	}
+	return "", true, nil
+}
+
+func reviewSnapshotEvidence(ctx context.Context, q reviewReader, m provider.KnowledgeMaterial, st models.SourceType) (string, bool, error) {
+	var status, sourceID, sourceType string
+	var version int
+	err := q.QueryRowContext(ctx, `SELECT status,source_id,source_type,content_version FROM source_snapshots WHERE id=?`, m.SnapshotID).Scan(&status, &sourceID, &sourceType, &version)
+	if errors.Is(err, sql.ErrNoRows) || status == "purged" || sourceID != m.SourceID || sourceType != m.SourceType {
+		return "冻结来源已清理或身份不符", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if st == models.SourceEpisode || st == models.SourceUpload {
+		var current sql.NullInt64
+		if err = q.QueryRowContext(ctx, `SELECT current_transcript_version FROM `+sourceTable(st)+` WHERE id=?`, m.SourceID).Scan(&current); err != nil {
+			return "", false, err
+		}
+		if current.Valid && int(current.Int64) != version {
+			return "题目保留原转录版本；当前原音依据已变化，请核对历史内容。", true, nil
+		}
+	}
+	return "", true, nil
 }
 func scanReviewSchedule(row interface{ Scan(...any) error }) (ReviewSchedule, error) {
 	var v ReviewSchedule

@@ -236,228 +236,281 @@ func freezeReviewTaskInputTx(ctx context.Context, tx *sql.Tx, revisionID, kind s
 		Kind: kind, RevisionID: revisionID, DraftID: draftID, ProfileID: profileID,
 		Title: title, Markdown: markdown,
 	}
+	isNewContract, err := freezeReviewBriefTx(ctx, tx, input)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case ReviewKindClaim:
+		err = freezeClaimReviewInputTx(ctx, tx, input)
+	case ReviewKindStyle:
+		err = freezeStyleReviewInputTx(ctx, tx, input, briefID, isNewContract)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return input, nil
+}
 
+func freezeReviewBriefTx(ctx context.Context, tx *sql.Tx, input *ReviewTaskInput) (bool, error) {
 	// 2) 持久 bridge：新契约判定 + CreationBrief 精确版本/confirmed claim/授权材料。
 	var linkID, creationBriefID string
 	var briefVersion int
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT l.id, l.creation_brief_id, l.creation_brief_version
 		 FROM creation_article_links l JOIN article_drafts d ON d.brief_id=l.article_brief_id WHERE d.id=?`,
-		draftID).Scan(&linkID, &creationBriefID, &briefVersion)
+		input.DraftID).Scan(&linkID, &creationBriefID, &briefVersion)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+		return false, err
 	}
 	isNewContract := linkID != ""
-	if kind == ReviewKindClaim && !isNewContract {
-		return nil, fmt.Errorf("%w: 修订缺少持久文章桥接（新契约文章才进行独立主张审校）", ErrInvalidEditorialState)
+	if input.Kind == ReviewKindClaim && !isNewContract {
+		return false, fmt.Errorf("%w: 修订缺少持久文章桥接（新契约文章才进行独立主张审校）", ErrInvalidEditorialState)
 	}
-
+	if !isNewContract {
+		return false, nil
+	}
 	// 3) 冻结授权材料：来自确认 Brief revision 的不可变 Curator 快照，
 	// 只取 ClaimMap 授权引用的材料（不重读可变 keypoint_index）。
-	if isNewContract {
-		input.CreationBriefID = creationBriefID
-		input.BriefVersion = briefVersion
-		var ownerClaim, snapshotJSON string
-		err = tx.QueryRowContext(ctx,
-			`SELECT owner_claim, curator_input_snapshot_json FROM creation_brief_revisions
-			 WHERE brief_id=? AND version=?`, creationBriefID, briefVersion).Scan(&ownerClaim, &snapshotJSON)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: confirmed Brief revision missing", ErrInvalidEditorialState)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if kind == ReviewKindClaim {
-			input.ConfirmedClaim = ownerClaim
-		}
-		var snap struct {
-			Provider  string                     `json:"provider"`
-			Materials []provider.ArticleMaterial `json:"materials"`
-		}
-		if err := json.Unmarshal([]byte(snapshotJSON), &snap); err != nil {
-			return nil, fmt.Errorf("%w: 冻结 Curator 材料快照不可解析: %w", ErrInvalidEditorialState, err)
-		}
-		input.Materials = snap.Materials
+	input.CreationBriefID = creationBriefID
+	input.BriefVersion = briefVersion
+	var ownerClaim, snapshotJSON string
+	err = tx.QueryRowContext(ctx,
+		`SELECT owner_claim, curator_input_snapshot_json FROM creation_brief_revisions
+		 WHERE brief_id=? AND version=?`, creationBriefID, briefVersion).Scan(&ownerClaim, &snapshotJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("%w: confirmed Brief revision missing", ErrInvalidEditorialState)
 	}
+	if err != nil {
+		return false, err
+	}
+	if input.Kind == ReviewKindClaim {
+		input.ConfirmedClaim = ownerClaim
+	}
+	var snap struct {
+		Provider  string                     `json:"provider"`
+		Materials []provider.ArticleMaterial `json:"materials"`
+	}
+	if err := json.Unmarshal([]byte(snapshotJSON), &snap); err != nil {
+		return false, fmt.Errorf("%w: 冻结 Curator 材料快照不可解析: %w", ErrInvalidEditorialState, err)
+	}
+	input.Materials = snap.Materials
+	return true, nil
+}
 
-	switch kind {
-	case ReviewKindClaim:
-		// 冻结 ClaimMap（授权材料 = ClaimMap 条目引用的材料 ID）。
-		entries, err := listClaimMapTx(ctx, tx, draftID, revisionID)
+func freezeClaimReviewInputTx(ctx context.Context, tx *sql.Tx, input *ReviewTaskInput) error {
+	// 冻结 ClaimMap（授权材料 = ClaimMap 条目引用的材料 ID）。
+	entries, err := listClaimMapTx(ctx, tx, input.DraftID, input.RevisionID)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("%w: 修订缺少 ClaimMap，不能进行独立主张审校", ErrInvalidEditorialState)
+	}
+	input.ClaimMap = entries
+	authorized := map[string]bool{}
+	for _, e := range entries {
+		for _, id := range e.MaterialIDs {
+			authorized[id] = true
+		}
+	}
+	kpIDs, noteIDs, err := splitClaimReviewMaterialIDsTx(ctx, tx, authorized)
+	if err != nil {
+		return err
+	}
+	input.AuthorizedIDs = append(input.AuthorizedIDs, kpIDs...)
+	input.AuthorizedIDs = append(input.AuthorizedIDs, noteIDs...)
+	for _, noteID := range noteIDs {
+		note, err := getOwnerNoteTx(ctx, tx, noteID)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if len(entries) == 0 {
-			return nil, fmt.Errorf("%w: 修订缺少 ClaimMap，不能进行独立主张审校", ErrInvalidEditorialState)
+		input.OwnerNotes = append(input.OwnerNotes, provider.ClaimOwnerNote{
+			ID: note.ID, Content: note.Content, Kind: note.Kind,
+			SourceType: note.SourceType, SourceID: note.SourceID, Revision: note.Revision,
+		})
+	}
+	if err := filterClaimReviewMaterials(input, authorized, kpIDs, noteIDs); err != nil {
+		return err
+	}
+	// 冻结 claim_review 配置（R04）：analysis 角色池（判定与生成分离提示词）。
+	var prov, model string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(analysis_provider,''),COALESCE(analysis_model,'') FROM settings WHERE id=1`).Scan(&prov, &model); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if prov == "" {
+		prov = "groq"
+	}
+	input.Provider = prov
+	input.Model = provider.EffectiveModel(prov, model, string(models.JobClaimReview))
+	input.PromptVersion = provider.ClaimReviewerPromptVersion
+	return nil
+}
+
+func splitClaimReviewMaterialIDsTx(ctx context.Context, tx *sql.Tx, authorized map[string]bool) (kpIDs, noteIDs []string, err error) {
+	// 拆分 KeyPoint 与 OwnerNote 身份：note 必须真实存在（owner_notes），
+	// KeyPoint 必须在确认快照内。
+	for id := range authorized {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM owner_notes WHERE id=?`, id).Scan(&exists); err != nil {
+			return nil, nil, err
 		}
-		input.ClaimMap = entries
-		authorized := map[string]bool{}
-		for _, e := range entries {
-			for _, id := range e.MaterialIDs {
-				authorized[id] = true
-			}
+		if exists == 1 {
+			noteIDs = append(noteIDs, id)
+		} else {
+			kpIDs = append(kpIDs, id)
 		}
-		// 拆分 KeyPoint 与 OwnerNote 身份：note 必须真实存在（owner_notes），
-		// KeyPoint 必须在确认快照内。
-		var kpIDs, noteIDs []string
-		for id := range authorized {
-			var exists int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM owner_notes WHERE id=?`, id).Scan(&exists); err != nil {
-				return nil, err
-			}
-			if exists == 1 {
-				noteIDs = append(noteIDs, id)
-			} else {
-				kpIDs = append(kpIDs, id)
-			}
+	}
+	sort.Strings(kpIDs)
+	sort.Strings(noteIDs)
+	return kpIDs, noteIDs, nil
+}
+
+func filterClaimReviewMaterials(input *ReviewTaskInput, authorized map[string]bool, kpIDs, noteIDs []string) error {
+	// KeyPoint 引用都必须在确认快照内：部分缺失说明 ClaimMap 与授权快照
+	// 不一致，不得静默降级为部分授权。
+	snapshotIDs := make(map[string]bool, len(input.Materials))
+	for _, m := range input.Materials {
+		snapshotIDs[m.KeyPointID] = true
+	}
+	for _, id := range kpIDs {
+		if !snapshotIDs[id] {
+			return fmt.Errorf("%w: ClaimMap 引用材料 %s 不在确认快照内，不能进行独立主张审校", ErrInvalidEditorialState, id)
 		}
-		sort.Strings(kpIDs)
-		sort.Strings(noteIDs)
-		input.AuthorizedIDs = append(input.AuthorizedIDs, kpIDs...)
-		input.AuthorizedIDs = append(input.AuthorizedIDs, noteIDs...)
-		for _, noteID := range noteIDs {
-			note, err := getOwnerNoteTx(ctx, tx, noteID)
+	}
+	// 冻结材料过滤为授权集合（审校只证明授权范围内表达）。
+	filtered := make([]provider.ArticleMaterial, 0, len(input.Materials))
+	for _, m := range input.Materials {
+		if authorized[m.KeyPointID] {
+			filtered = append(filtered, m)
+		}
+	}
+	// OwnerNote-only 文章合法：无 KeyPoint 材料但有冻结笔记。
+	if len(filtered) == 0 && len(noteIDs) == 0 {
+		return fmt.Errorf("%w: 授权材料不在确认快照内，不能进行独立主张审校", ErrInvalidEditorialState)
+	}
+	input.Materials = filtered
+	return nil
+}
+
+func freezeStyleReviewInputTx(ctx context.Context, tx *sql.Tx, input *ReviewTaskInput, briefID string, isNewContract bool) error {
+	// 冻结画像风格约束（运行时不重读可变 Profile）。
+	var audience, voice, guide string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(target_audience,''),COALESCE(voice,''),COALESCE(style_guide,'') FROM editorial_profiles WHERE id=?`,
+		input.ProfileID).Scan(&audience, &voice, &guide); err != nil {
+		return fmt.Errorf("%w: editorial profile missing", ErrNotFound)
+	}
+	input.TargetAudience, input.Voice, input.StyleGuide = audience, voice, guide
+	// 新契约：材料只取该精确 revision ClaimMap 实际引用的 ID（只检查文章实际
+	// 使用来源，不因 Curator 未选/未用候选被归档而误阻断）；无 ClaimMap 拒绝。
+	if isNewContract {
+		if err := freezeStyleReviewMaterialsTx(ctx, tx, input); err != nil {
+			return err
+		}
+	}
+	if err := freezeStyleReviewTargetLengthTx(ctx, tx, input, briefID, isNewContract); err != nil {
+		return err
+	}
+	// 冻结 style_review 配置（R04）：style_editor 角色设置。
+	var prov, model string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(style_editor_provider,''),COALESCE(style_editor_model,'') FROM settings WHERE id=1`).Scan(&prov, &model); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if prov == "" {
+		prov = "groq"
+	}
+	input.Provider = prov
+	input.Model = provider.EffectiveModel(prov, model, string(models.JobStyleReview))
+	input.PromptVersion = provider.StyleEditorPromptVersion
+	return nil
+}
+
+func freezeStyleReviewMaterialsTx(ctx context.Context, tx *sql.Tx, input *ReviewTaskInput) error {
+	entries, err := listClaimMapTx(ctx, tx, input.DraftID, input.RevisionID)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("%w: 修订缺少 ClaimMap，不能进行独立风格审校", ErrInvalidEditorialState)
+	}
+	used := map[string]bool{}
+	for _, e := range entries {
+		for _, id := range e.MaterialIDs {
+			used[id] = true
+		}
+	}
+	// ClaimMap 引用的 KeyPoint ID 必须在确认快照内（缺失即拒）；OwnerNote ID
+	// 精确解析为冻结笔记身份（note-only 文章合法）。owner/synthesis 无 material
+	// ID 合法，不进入 used。
+	snapshotIDs := make(map[string]bool, len(input.Materials))
+	for _, m := range input.Materials {
+		snapshotIDs[m.KeyPointID] = true
+	}
+	usedIDs := make([]string, 0, len(used))
+	for id := range used {
+		usedIDs = append(usedIDs, id)
+	}
+	sort.Strings(usedIDs)
+	if err := freezeStyleReviewSourcesTx(ctx, tx, input, usedIDs, snapshotIDs); err != nil {
+		return err
+	}
+	filtered := make([]provider.ArticleMaterial, 0, len(input.Materials))
+	for _, m := range input.Materials {
+		if used[m.KeyPointID] {
+			filtered = append(filtered, m)
+		}
+	}
+	input.Materials = filtered
+	return nil
+}
+
+func freezeStyleReviewSourcesTx(ctx context.Context, tx *sql.Tx, input *ReviewTaskInput, usedIDs []string, snapshotIDs map[string]bool) error {
+	for _, id := range usedIDs {
+		var exists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM owner_notes WHERE id=?`, id).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 1 {
+			note, err := getOwnerNoteTx(ctx, tx, id)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			input.OwnerNotes = append(input.OwnerNotes, provider.ClaimOwnerNote{
 				ID: note.ID, Content: note.Content, Kind: note.Kind,
 				SourceType: note.SourceType, SourceID: note.SourceID, Revision: note.Revision,
 			})
+			continue
 		}
-		// KeyPoint 引用都必须在确认快照内：部分缺失说明 ClaimMap 与授权快照
-		// 不一致，不得静默降级为部分授权。
-		snapshotIDs := make(map[string]bool, len(input.Materials))
-		for _, m := range input.Materials {
-			snapshotIDs[m.KeyPointID] = true
+		if !snapshotIDs[id] {
+			return fmt.Errorf("%w: ClaimMap 引用材料 %s 不在确认快照内，不能进行独立风格审校", ErrInvalidEditorialState, id)
 		}
-		for _, id := range kpIDs {
-			if !snapshotIDs[id] {
-				return nil, fmt.Errorf("%w: ClaimMap 引用材料 %s 不在确认快照内，不能进行独立主张审校", ErrInvalidEditorialState, id)
-			}
-		}
-		// 冻结材料过滤为授权集合（审校只证明授权范围内表达）。
-		filtered := make([]provider.ArticleMaterial, 0, len(input.Materials))
-		for _, m := range input.Materials {
-			if authorized[m.KeyPointID] {
-				filtered = append(filtered, m)
-			}
-		}
-		// OwnerNote-only 文章合法：无 KeyPoint 材料但有冻结笔记。
-		if len(filtered) == 0 && len(noteIDs) == 0 {
-			return nil, fmt.Errorf("%w: 授权材料不在确认快照内，不能进行独立主张审校", ErrInvalidEditorialState)
-		}
-		input.Materials = filtered
-		// 冻结 claim_review 配置（R04）：analysis 角色池（判定与生成分离提示词）。
-		var prov, model string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(analysis_provider,''),COALESCE(analysis_model,'') FROM settings WHERE id=1`).Scan(&prov, &model); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if prov == "" {
-			prov = "groq"
-		}
-		input.Provider = prov
-		input.Model = provider.EffectiveModel(prov, model, string(models.JobClaimReview))
-		input.PromptVersion = provider.ClaimReviewerPromptVersion
-
-	case ReviewKindStyle:
-		// 冻结画像风格约束（运行时不重读可变 Profile）。
-		var audience, voice, guide string
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(target_audience,''),COALESCE(voice,''),COALESCE(style_guide,'') FROM editorial_profiles WHERE id=?`,
-			profileID).Scan(&audience, &voice, &guide); err != nil {
-			return nil, fmt.Errorf("%w: editorial profile missing", ErrNotFound)
-		}
-		input.TargetAudience, input.Voice, input.StyleGuide = audience, voice, guide
-		// 新契约：材料只取该精确 revision ClaimMap 实际引用的 ID（只检查文章实际
-		// 使用来源，不因 Curator 未选/未用候选被归档而误阻断）；无 ClaimMap 拒绝。
-		if isNewContract {
-			entries, err := listClaimMapTx(ctx, tx, draftID, revisionID)
-			if err != nil {
-				return nil, err
-			}
-			if len(entries) == 0 {
-				return nil, fmt.Errorf("%w: 修订缺少 ClaimMap，不能进行独立风格审校", ErrInvalidEditorialState)
-			}
-			used := map[string]bool{}
-			for _, e := range entries {
-				for _, id := range e.MaterialIDs {
-					used[id] = true
-				}
-			}
-			// ClaimMap 引用的 KeyPoint ID 必须在确认快照内（缺失即拒）；OwnerNote ID
-			// 精确解析为冻结笔记身份（note-only 文章合法）。owner/synthesis 无 material
-			// ID 合法，不进入 used。
-			snapshotIDs := make(map[string]bool, len(input.Materials))
-			for _, m := range input.Materials {
-				snapshotIDs[m.KeyPointID] = true
-			}
-			usedIDs := make([]string, 0, len(used))
-			for id := range used {
-				usedIDs = append(usedIDs, id)
-			}
-			sort.Strings(usedIDs)
-			for _, id := range usedIDs {
-				var exists int
-				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM owner_notes WHERE id=?`, id).Scan(&exists); err != nil {
-					return nil, err
-				}
-				if exists == 1 {
-					note, err := getOwnerNoteTx(ctx, tx, id)
-					if err != nil {
-						return nil, err
-					}
-					input.OwnerNotes = append(input.OwnerNotes, provider.ClaimOwnerNote{
-						ID: note.ID, Content: note.Content, Kind: note.Kind,
-						SourceType: note.SourceType, SourceID: note.SourceID, Revision: note.Revision,
-					})
-					continue
-				}
-				if !snapshotIDs[id] {
-					return nil, fmt.Errorf("%w: ClaimMap 引用材料 %s 不在确认快照内，不能进行独立风格审校", ErrInvalidEditorialState, id)
-				}
-			}
-			filtered := make([]provider.ArticleMaterial, 0, len(input.Materials))
-			for _, m := range input.Materials {
-				if used[m.KeyPointID] {
-					filtered = append(filtered, m)
-				}
-			}
-			input.Materials = filtered
-		}
-		// 目标篇幅：新契约取确认 Brief revision 的精确值；旧文章兼容读 article_briefs。
-		if isNewContract {
-			var tl sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT target_length FROM creation_brief_revisions WHERE brief_id=? AND version=?`, creationBriefID, briefVersion).Scan(&tl); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
-			}
-			if tl.Valid {
-				v := int(tl.Int64)
-				input.TargetLength = &v
-			}
-		} else {
-			var tl sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT target_length FROM article_briefs WHERE id=?`, briefID).Scan(&tl); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return nil, err
-			}
-			if tl.Valid {
-				v := int(tl.Int64)
-				input.TargetLength = &v
-			}
-		}
-		// 冻结 style_review 配置（R04）：style_editor 角色设置。
-		var prov, model string
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(style_editor_provider,''),COALESCE(style_editor_model,'') FROM settings WHERE id=1`).Scan(&prov, &model); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if prov == "" {
-			prov = "groq"
-		}
-		input.Provider = prov
-		input.Model = provider.EffectiveModel(prov, model, string(models.JobStyleReview))
-		input.PromptVersion = provider.StyleEditorPromptVersion
 	}
-	return input, nil
+	return nil
+}
+
+func freezeStyleReviewTargetLengthTx(ctx context.Context, tx *sql.Tx, input *ReviewTaskInput, briefID string, isNewContract bool) error {
+	// 目标篇幅：新契约取确认 Brief revision 的精确值；旧文章兼容读 article_briefs。
+	if isNewContract {
+		var tl sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT target_length FROM creation_brief_revisions WHERE brief_id=? AND version=?`, input.CreationBriefID, input.BriefVersion).Scan(&tl); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if tl.Valid {
+			v := int(tl.Int64)
+			input.TargetLength = &v
+		}
+	} else {
+		var tl sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT target_length FROM article_briefs WHERE id=?`, briefID).Scan(&tl); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if tl.Valid {
+			v := int(tl.Int64)
+			input.TargetLength = &v
+		}
+	}
+	return nil
 }
 
 // listClaimMapTx 在事务内读取一个修订的全部 ClaimMap 条目。

@@ -54,9 +54,48 @@ func (s *Store) SaveOwnerRevisionWithClaimLineage(ctx context.Context, draftID, 
 	}
 	defer tx.Rollback()
 
+	base, err := loadOwnerRevisionBase(ctx, tx, draftID, baseRevisionID)
+	if err != nil {
+		return nil, err
+	}
+
+	// 2) 唯一定位继承：ClaimMap（新契约与一切有映射的修订）与旧 EvidenceMap 兼容
+	// 投影应用同一规则——excerpt 非空、在旧/新正文各恰好出现 1 次，且 base 映射中
+	// 该 excerpt 身份唯一（同一 excerpt 多条映射 = 身份歧义，全部不继承）；
+	// 旧审校行不复制（新 revision 天然无审校记录）。
+	var inheritedClaims []models.ClaimMapEntry
+	var inheritedOwnerClaims map[string]string
+	var inheritedEvidence []models.EvidenceMap
+	if base.ID != "" {
+		inheritedClaims, inheritedOwnerClaims, err = inheritOwnerRevisionClaims(ctx, tx, base, markdown)
+		if err != nil {
+			return nil, err
+		}
+		inheritedEvidence, err = inheritOwnerRevisionEvidence(ctx, tx, base, markdown)
+		if err != nil {
+			return nil, err
+		}
+	}
+	revision, err := createOwnerRevision(ctx, tx, draftID, baseRevisionID, title, markdown)
+	if err != nil {
+		return nil, err
+	}
+	if err := insertEvidenceMapsTx(ctx, tx, revision.ID, inheritedEvidence); err != nil {
+		return nil, err
+	}
+	if err := insertOwnerRevisionClaims(ctx, tx, revision, inheritedClaims, inheritedOwnerClaims); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetArticleRevision(ctx, revision.ID)
+}
+
+func loadOwnerRevisionBase(ctx context.Context, tx *sql.Tx, draftID, baseRevisionID string) (*models.ArticleRevision, error) {
 	// 1) CAS：draft 的 current 仍等于页面携带的 base（新草稿 base 为空）。
 	var currentID string
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(current_revision_id,'') FROM article_drafts WHERE id=?`, draftID).Scan(&currentID)
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(current_revision_id,'') FROM article_drafts WHERE id=?`, draftID).Scan(&currentID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -83,66 +122,70 @@ func (s *Store) SaveOwnerRevisionWithClaimLineage(ctx context.Context, draftID, 
 			return nil, fmt.Errorf("%w: base revision 不属于该草稿", ErrInvalidEditorialState)
 		}
 	}
+	return base, nil
+}
 
-	// 2) 唯一定位继承：ClaimMap（新契约与一切有映射的修订）与旧 EvidenceMap 兼容
-	// 投影应用同一规则——excerpt 非空、在旧/新正文各恰好出现 1 次，且 base 映射中
-	// 该 excerpt 身份唯一（同一 excerpt 多条映射 = 身份歧义，全部不继承）；
-	// 旧审校行不复制（新 revision 天然无审校记录）。
+func inheritOwnerRevisionClaims(ctx context.Context, tx *sql.Tx, base *models.ArticleRevision, markdown string) ([]models.ClaimMapEntry, map[string]string, error) {
 	var inheritedClaims []models.ClaimMapEntry
 	inheritedOwnerClaims := map[string]string{}
-	var inheritedEvidence []models.EvidenceMap
-	if base.ID != "" {
-		claimEntries, err := listClaimMapTx(ctx, tx, base.DraftID, base.ID)
-		if err != nil {
-			return nil, err
-		}
-		identityAmbiguous := ambiguousExcerpts(len(claimEntries), func(i int) string { return claimEntries[i].Excerpt })
-		// canonical claim_maps 与 entries 必须对该 excerpt 都唯一才可对齐继承；
-		// canonical 重复（身份歧义）时该 excerpt 全部不继承。
-		canonicalRows, err := listCanonicalClaimMapsTx(ctx, tx, base.ID)
-		if err != nil {
-			return nil, err
-		}
-		canonicalAmbiguous := ambiguousExcerpts(len(canonicalRows), func(i int) string { return canonicalRows[i].excerpt })
-		canonicalByExcerpt := map[string]canonicalClaimMap{}
-		for _, row := range canonicalRows {
-			if !canonicalAmbiguous[row.excerpt] {
-				canonicalByExcerpt[row.excerpt] = row
-			}
-		}
-		for _, e := range claimEntries {
-			if identityAmbiguous[e.Excerpt] || canonicalAmbiguous[e.Excerpt] {
-				continue
-			}
-			row, aligned := canonicalByExcerpt[e.Excerpt]
-			if !aligned {
-				continue // entries 与 canonical 无法一一对应：不继承
-			}
-			// 完整身份一致才继承 owner_claim；kind/materials/citations 不一致
-			// 说明两份投影漂移，该 excerpt 不继承。
-			if row.claimKind != e.ClaimKind ||
-				!sameStringIdentity(row.materials, e.MaterialIDs) ||
-				!sameStringIdentity(row.citations, e.CitationRefs) {
-				continue
-			}
-			if !uniquelyLocated(base.Markdown, markdown, e.Excerpt) {
-				continue
-			}
-			inheritedClaims = append(inheritedClaims, e)
-			inheritedOwnerClaims[e.Excerpt] = row.ownerClaim
-		}
-		evidenceMaps, err := listEvidenceMapsTx(ctx, tx, base.ID)
-		if err != nil {
-			return nil, err
-		}
-		evidenceAmbiguous := ambiguousExcerpts(len(evidenceMaps), func(i int) string { return evidenceMaps[i].Excerpt })
-		for _, m := range evidenceMaps {
-			if !evidenceAmbiguous[m.Excerpt] && uniquelyLocated(base.Markdown, markdown, m.Excerpt) {
-				inheritedEvidence = append(inheritedEvidence, models.EvidenceMap{Kind: m.Kind, Excerpt: m.Excerpt, KeyPointIDs: m.KeyPointIDs})
-			}
+	claimEntries, err := listClaimMapTx(ctx, tx, base.DraftID, base.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	identityAmbiguous := ambiguousExcerpts(len(claimEntries), func(i int) string { return claimEntries[i].Excerpt })
+	// canonical claim_maps 与 entries 必须对该 excerpt 都唯一才可对齐继承；
+	// canonical 重复（身份歧义）时该 excerpt 全部不继承。
+	canonicalRows, err := listCanonicalClaimMapsTx(ctx, tx, base.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	canonicalAmbiguous := ambiguousExcerpts(len(canonicalRows), func(i int) string { return canonicalRows[i].excerpt })
+	canonicalByExcerpt := map[string]canonicalClaimMap{}
+	for _, row := range canonicalRows {
+		if !canonicalAmbiguous[row.excerpt] {
+			canonicalByExcerpt[row.excerpt] = row
 		}
 	}
+	for _, e := range claimEntries {
+		if identityAmbiguous[e.Excerpt] || canonicalAmbiguous[e.Excerpt] {
+			continue
+		}
+		row, aligned := canonicalByExcerpt[e.Excerpt]
+		if !aligned {
+			continue // entries 与 canonical 无法一一对应：不继承
+		}
+		// 完整身份一致才继承 owner_claim；kind/materials/citations 不一致
+		// 说明两份投影漂移，该 excerpt 不继承。
+		if row.claimKind != e.ClaimKind ||
+			!sameStringIdentity(row.materials, e.MaterialIDs) ||
+			!sameStringIdentity(row.citations, e.CitationRefs) {
+			continue
+		}
+		if !uniquelyLocated(base.Markdown, markdown, e.Excerpt) {
+			continue
+		}
+		inheritedClaims = append(inheritedClaims, e)
+		inheritedOwnerClaims[e.Excerpt] = row.ownerClaim
+	}
+	return inheritedClaims, inheritedOwnerClaims, nil
+}
 
+func inheritOwnerRevisionEvidence(ctx context.Context, tx *sql.Tx, base *models.ArticleRevision, markdown string) ([]models.EvidenceMap, error) {
+	var inheritedEvidence []models.EvidenceMap
+	evidenceMaps, err := listEvidenceMapsTx(ctx, tx, base.ID)
+	if err != nil {
+		return nil, err
+	}
+	evidenceAmbiguous := ambiguousExcerpts(len(evidenceMaps), func(i int) string { return evidenceMaps[i].Excerpt })
+	for _, m := range evidenceMaps {
+		if !evidenceAmbiguous[m.Excerpt] && uniquelyLocated(base.Markdown, markdown, m.Excerpt) {
+			inheritedEvidence = append(inheritedEvidence, models.EvidenceMap{Kind: m.Kind, Excerpt: m.Excerpt, KeyPointIDs: m.KeyPointIDs})
+		}
+	}
+	return inheritedEvidence, nil
+}
+
+func createOwnerRevision(ctx context.Context, tx *sql.Tx, draftID, baseRevisionID, title, markdown string) (*models.ArticleRevision, error) {
 	// 3) 原子创建：immutable revision（SQL 级守卫 CAS 更新 current 指针）+ 继承映射。
 	var version int
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM article_revisions WHERE draft_id=?`, draftID).Scan(&version); err != nil {
@@ -177,38 +220,33 @@ func (s *Store) SaveOwnerRevisionWithClaimLineage(ctx context.Context, draftID, 
 	if n, err := res.RowsAffected(); err != nil {
 		return nil, err
 	} else if n != 1 {
-		return nil, fmt.Errorf("%w: 页面已过期：文章已有更新的修订（current=%s base=%q）", ErrConflict, currentID, baseRevisionID)
+		return nil, fmt.Errorf("%w: 页面已过期：文章已有更新的修订（current=%s base=%q）", ErrConflict, baseRevisionID, baseRevisionID)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err := insertEvidenceMapsTx(ctx, tx, revision.ID, inheritedEvidence); err != nil {
-		return nil, err
-	}
+	return revision, nil
+}
+
+func insertOwnerRevisionClaims(ctx context.Context, tx *sql.Tx, revision *models.ArticleRevision, inheritedClaims []models.ClaimMapEntry, inheritedOwnerClaims map[string]string) error {
 	for _, e := range inheritedClaims {
 		materials, err := json.Marshal(e.MaterialIDs)
 		if err != nil {
-			return nil, fmt.Errorf("序列化继承 ClaimMap 材料: %w", err)
+			return fmt.Errorf("序列化继承 ClaimMap 材料: %w", err)
 		}
 		citations, err := json.Marshal(e.CitationRefs)
 		if err != nil {
-			return nil, fmt.Errorf("序列化继承 ClaimMap 引用: %w", err)
+			return fmt.Errorf("序列化继承 ClaimMap 引用: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO claim_maps (id,work_revision_id,claim_kind,excerpt,keypoint_ids_json,owner_claim,verified_fact_source_ids_json) VALUES (?,?,?,?,?,?,?)`,
 			uuid.NewString(), revision.ID, e.ClaimKind, e.Excerpt, string(materials), inheritedOwnerClaims[e.Excerpt], string(citations)); err != nil {
-			return nil, err
+			return err
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO claim_map_entries (id,draft_id,revision_id,excerpt,claim_kind,material_ids_json,source_title,citation_refs_json) VALUES (?,?,?,?,?,?,?,?)`,
-			uuid.NewString(), draftID, revision.ID, e.Excerpt, e.ClaimKind, string(materials), e.SourceTitle, string(citations)); err != nil {
-			return nil, err
+			uuid.NewString(), revision.DraftID, revision.ID, e.Excerpt, e.ClaimKind, string(materials), e.SourceTitle, string(citations)); err != nil {
+			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return s.GetArticleRevision(ctx, revision.ID)
+	return nil
 }
 
 // ambiguousExcerpts 收集出现次数 >1 的 excerpt（身份歧义集合）。

@@ -77,7 +77,69 @@ type LearningAction struct{ Kind, Title, Reason, Href string }
 
 // LearningNextActions returns at most three read-only actions in explicit priority order.
 func (s *Store) LearningNextActions(ctx context.Context, now time.Time) ([]LearningAction, error) {
-	out := []LearningAction{}
+	out, err := s.appendLearningReviewAction(ctx, now, []LearningAction{})
+	if err != nil {
+		return nil, err
+	}
+	p, err := s.GetLearningPreferences(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var reflectionID string
+	err = s.DB.QueryRowContext(ctx, `SELECT id FROM listening_reflections WHERE state='draft' AND expires_at>datetime('now') ORDER BY updated_at DESC,id LIMIT 1`).Scan(&reflectionID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if err == nil {
+		out = append(out, LearningAction{"reflection", "继续听后整理", "有尚未保存的私人整理草稿", "/listening-reflections/" + url.PathEscape(reflectionID)})
+	}
+	out, err = s.appendLearningQuestionAction(ctx, p.CurrentQuestionID, out)
+	if err != nil {
+		return nil, err
+	}
+	listening, err := s.RecentListening(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(listening) > 0 {
+		v := listening[0]
+		href := "/sources/" + url.PathEscape(v.SourceType) + "/" + url.PathEscape(v.SourceID)
+		if v.Mode == "dj" {
+			href += "/dj"
+		}
+		out = append(out, LearningAction{"listen", "继续听：" + v.Title, "最近一次收听；保留原音或DJ进度", href})
+	}
+	if len(out) < 3 {
+		out, err = s.appendLearningArticleAction(ctx, out)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, LearningAction{"start", "选择一集开始听", "收听时可以留一句自己的理解", "/podcasts"}, LearningAction{"question", "确定一个想弄懂的问题", "暂时没有材料也可以先记下目标", "/questions"})
+	}
+	if len(out) > 3 {
+		out = out[:3]
+	}
+	return out, nil
+}
+
+func (s *Store) appendLearningArticleAction(ctx context.Context, out []LearningAction) ([]LearningAction, error) {
+	var id, title string
+	e := s.DB.QueryRowContext(ctx, `SELECT id,title FROM knowledge_articles WHERE status IN('needs_review','failed','insufficient') ORDER BY updated_at DESC,id LIMIT 1`).Scan(&id, &title)
+	if e != nil && !errors.Is(e, sql.ErrNoRows) {
+		return nil, e
+	}
+	if e == nil {
+		if title == "" {
+			title = "文章发现"
+		}
+		out = append(out, LearningAction{"article", "处理：" + title, "有待审或需要处理的文章", "/knowledge-articles/" + url.PathEscape(id)})
+	}
+	return out, nil
+}
+
+func (s *Store) appendLearningReviewAction(ctx context.Context, now time.Time, out []LearningAction) ([]LearningAction, error) {
 	active, err := s.ActiveReviewSession(ctx)
 	if err != nil {
 		return nil, err
@@ -93,79 +155,42 @@ func (s *Store) LearningNextActions(ctx context.Context, now time.Time) ([]Learn
 			out = append(out, LearningAction{"review", "回答今日到期题目", fmt.Sprintf("今日到期%d题", due), "/review/daily"})
 		}
 	}
-	p, err := s.GetLearningPreferences(ctx)
-	if err != nil {
+	return out, nil
+}
+
+func (s *Store) appendLearningQuestionAction(ctx context.Context, questionID string, out []LearningAction) ([]LearningAction, error) {
+	if questionID == "" {
+		return out, nil
+	}
+	q, err := s.GetLearningQuestion(ctx, questionID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
-	var reflectionID string
-	err = s.DB.QueryRowContext(ctx, `SELECT id FROM listening_reflections WHERE state='draft' AND expires_at>datetime('now') ORDER BY updated_at DESC,id LIMIT 1`).Scan(&reflectionID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+	if err != nil || q.Status != "active" {
+		return out, nil
 	}
-	if err == nil {
-		out = append(out, LearningAction{"reflection", "继续听后整理", "有尚未保存的私人整理草稿", "/listening-reflections/" + url.PathEscape(reflectionID)})
+	gaps, e := s.ListEvidenceGaps(ctx, "question", q.ID)
+	if e != nil {
+		return nil, e
 	}
-	if p.CurrentQuestionID != "" {
-		q, e := s.GetLearningQuestion(ctx, p.CurrentQuestionID)
-		if e != nil && !errors.Is(e, ErrNotFound) {
-			return nil, e
-		}
-		if e == nil && q.Status == "active" {
-			gaps, e := s.ListEvidenceGaps(ctx, "question", q.ID)
-			if e != nil {
-				return nil, e
-			}
-			count := 0
-			origins := map[string]bool{}
-			for _, g := range gaps {
-				if g.State == "pending" || g.State == "insufficient" {
-					count++
-					origins[g.Origin] = true
-				}
-			}
-			if count > 0 {
-				provenance := "我的记录"
-				if origins["model"] {
-					provenance = "含模型建议，需我判断"
-				} else if origins["program"] {
-					provenance = "含程序记录的材料限制"
-				}
-				out = append(out, LearningAction{"gap", "补充当前问题的材料", fmt.Sprintf("当前范围有%d项待处理缺口；%s，未检验全库", count, provenance), "/questions/" + url.PathEscape(q.ID) + "/gaps"})
-			} else {
-				out = append(out, LearningAction{"question", q.Body, "你选定的当前学习问题", "/questions/" + url.PathEscape(q.ID)})
-			}
+	count := 0
+	origins := map[string]bool{}
+	for _, g := range gaps {
+		if g.State == "pending" || g.State == "insufficient" {
+			count++
+			origins[g.Origin] = true
 		}
 	}
-	listening, err := s.RecentListening(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(listening) > 0 {
-		v := listening[0]
-		href := "/sources/" + url.PathEscape(v.SourceType) + "/" + url.PathEscape(v.SourceID)
-		if v.Mode == "dj" {
-			href += "/dj"
+	if count > 0 {
+		provenance := "我的记录"
+		if origins["model"] {
+			provenance = "含模型建议，需我判断"
+		} else if origins["program"] {
+			provenance = "含程序记录的材料限制"
 		}
-		out = append(out, LearningAction{"listen", "继续听：" + v.Title, "最近一次收听；保留原音或DJ进度", href})
-	}
-	if len(out) < 3 {
-		var id, title string
-		e := s.DB.QueryRowContext(ctx, `SELECT id,title FROM knowledge_articles WHERE status IN('needs_review','failed','insufficient') ORDER BY updated_at DESC,id LIMIT 1`).Scan(&id, &title)
-		if e != nil && !errors.Is(e, sql.ErrNoRows) {
-			return nil, e
-		}
-		if e == nil {
-			if title == "" {
-				title = "文章发现"
-			}
-			out = append(out, LearningAction{"article", "处理：" + title, "有待审或需要处理的文章", "/knowledge-articles/" + url.PathEscape(id)})
-		}
-	}
-	if len(out) == 0 {
-		out = append(out, LearningAction{"start", "选择一集开始听", "收听时可以留一句自己的理解", "/podcasts"}, LearningAction{"question", "确定一个想弄懂的问题", "暂时没有材料也可以先记下目标", "/questions"})
-	}
-	if len(out) > 3 {
-		out = out[:3]
+		out = append(out, LearningAction{"gap", "补充当前问题的材料", fmt.Sprintf("当前范围有%d项待处理缺口；%s，未检验全库", count, provenance), "/questions/" + url.PathEscape(q.ID) + "/gaps"})
+	} else {
+		out = append(out, LearningAction{"question", q.Body, "你选定的当前学习问题", "/questions/" + url.PathEscape(q.ID)})
 	}
 	return out, nil
 }

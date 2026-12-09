@@ -103,92 +103,139 @@ func (s *Store) PreviewLearningExport(ctx context.Context, scope LearningExportS
 }
 
 func exportSnapshot(ctx context.Context, tx *sql.Tx, scope LearningExportScope) (learningbundle.Snapshot, error) {
-	snap := learningbundle.Snapshot{ScopeKind: scope.Kind, ScopeID: scope.ID, Objects: []learningbundle.Object{}}
-	var copiedBytes int64
-	// Every query reads at most the object bound plus one and refuses oversized values before copying.
-	add := func(query string, args ...any) error {
-		rows, e := tx.QueryContext(ctx, query, args...)
-		if e != nil {
+	b := learningSnapshotExport{
+		ctx: ctx, tx: tx, scope: scope,
+		snap: learningbundle.Snapshot{ScopeKind: scope.Kind, ScopeID: scope.ID, Objects: []learningbundle.Object{}},
+	}
+	if err := b.checkScope(); err != nil {
+		return b.snap, err
+	}
+	if err := b.loadObjects(); err != nil {
+		return b.snap, err
+	}
+	if err := b.linkObjects(); err != nil {
+		return b.snap, err
+	}
+	err := b.linkArticleReferences()
+	return b.snap, err
+}
+
+type learningSnapshotExport struct {
+	ctx         context.Context
+	tx          *sql.Tx
+	scope       LearningExportScope
+	snap        learningbundle.Snapshot
+	copiedBytes int64
+}
+
+// Every query reads at most the object bound plus one and refuses oversized values before copying.
+
+func (b *learningSnapshotExport) add(query string, args ...any) error {
+	rows, e := b.tx.QueryContext(b.ctx, query, args...)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var o learningbundle.Object
+		var size int
+		if e = rows.Scan(&o.Kind, &o.ID, &o.Revision, &o.Title, &o.Body, &o.Status, &size); e != nil {
 			return e
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var o learningbundle.Object
-			var size int
-			if e = rows.Scan(&o.Kind, &o.ID, &o.Revision, &o.Title, &o.Body, &o.Status, &size); e != nil {
-				return e
-			}
-			copiedBytes += int64(size) + int64(len(o.Title))
-			if copiedBytes > learningbundle.MaxBytes || len(snap.Objects) >= learningbundle.MaxObjects {
-				return ErrInvalidEditorialState
-			}
-			snap.Objects = append(snap.Objects, o)
+		b.copiedBytes += int64(size) + int64(len(o.Title))
+		if b.copiedBytes > learningbundle.MaxBytes || len(b.snap.Objects) >= learningbundle.MaxObjects {
+			return ErrInvalidEditorialState
 		}
-		return rows.Err()
+		b.snap.Objects = append(b.snap.Objects, o)
 	}
+	return rows.Err()
+}
+
+func (b *learningSnapshotExport) checkScope() error {
 	var found int
 	table := "learning_questions"
-	if scope.Kind == "theme" {
+	if b.scope.Kind == "theme" {
 		table = "themes"
 	}
-	if e := tx.QueryRowContext(ctx, "SELECT 1 FROM "+table+" WHERE id=?", scope.ID).Scan(&found); errors.Is(e, sql.ErrNoRows) {
-		return snap, ErrNotFound
+	if e := b.tx.QueryRowContext(b.ctx, "SELECT 1 FROM "+table+" WHERE id=?", b.scope.ID).Scan(&found); errors.Is(e, sql.ErrNoRows) {
+		return ErrNotFound
 	} else if e != nil {
-		return snap, e
+		return e
 	}
+	return nil
+}
+
+func (b *learningSnapshotExport) loadObjects() error {
 	qscope := `SELECT id FROM learning_questions WHERE id=?`
-	if scope.Kind == "theme" {
+	if b.scope.Kind == "theme" {
 		qscope = `SELECT id FROM learning_questions WHERE theme_id=?`
 	}
-	if e := add(`SELECT 'questions',id,revision,body,CASE WHEN length(body||goal)<=104857600 THEN body||char(10)||char(10)||goal ELSE '' END,status,length(body||goal) FROM learning_questions WHERE id IN (`+qscope+`) ORDER BY id LIMIT 501`, scope.ID); e != nil {
-		return snap, e
+	if e := b.add(`SELECT 'questions',id,revision,body,CASE WHEN length(body||goal)<=104857600 THEN body||char(10)||char(10)||goal ELSE '' END,status,length(body||goal) FROM learning_questions WHERE id IN (`+qscope+`) ORDER BY id LIMIT 501`, b.scope.ID); e != nil {
+		return e
 	}
 	linkscope := `SELECT kind,object_id,source_type,source_id FROM learning_question_links WHERE state='confirmed' AND question_id IN (` + qscope + `)`
-	if e := add(`SELECT 'understandings',u.id,u.version,'我的理解',CASE WHEN length(answer||uncertainty||next_step)<=104857600 THEN answer||char(10)||'尚不确定：'||uncertainty||char(10)||'下一步：'||next_step ELSE '' END,CASE WHEN h.current_snapshot_id=u.id THEN 'current' ELSE 'history' END,length(answer||uncertainty||next_step) FROM understanding_snapshots u LEFT JOIN understanding_heads h ON h.question_id=u.question_id WHERE u.question_id IN (`+qscope+`) AND (? OR h.current_snapshot_id=u.id) ORDER BY u.id LIMIT 501`, scope.ID, scope.IncludeHistory); e != nil {
-		return snap, e
+	if e := b.add(`SELECT 'understandings',u.id,u.version,'我的理解',CASE WHEN length(answer||uncertainty||next_step)<=104857600 THEN answer||char(10)||'尚不确定：'||uncertainty||char(10)||'下一步：'||next_step ELSE '' END,CASE WHEN h.current_snapshot_id=u.id THEN 'current' ELSE 'history' END,length(answer||uncertainty||next_step) FROM understanding_snapshots u LEFT JOIN understanding_heads h ON h.question_id=u.question_id WHERE u.question_id IN (`+qscope+`) AND (? OR h.current_snapshot_id=u.id) ORDER BY u.id LIMIT 501`, b.scope.ID, b.scope.IncludeHistory); e != nil {
+		return e
 	}
-	if e := add(`SELECT 'notes',n.note_id,n.revision,n.kind,CASE WHEN length(n.content)<=104857600 THEN n.content ELSE '' END,CASE WHEN n.revision=o.revision THEN 'current' ELSE 'history' END,length(n.content) FROM owner_note_revisions n JOIN owner_notes o ON o.id=n.note_id WHERE n.note_id IN(SELECT object_id FROM (`+linkscope+`) WHERE kind='note') AND (? OR n.revision=o.revision) ORDER BY n.note_id,n.revision LIMIT 501`, scope.ID, scope.IncludeHistory); e != nil {
-		return snap, e
+	if e := b.add(`SELECT 'notes',n.note_id,n.revision,n.kind,CASE WHEN length(n.content)<=104857600 THEN n.content ELSE '' END,CASE WHEN n.revision=o.revision THEN 'current' ELSE 'history' END,length(n.content) FROM owner_note_revisions n JOIN owner_notes o ON o.id=n.note_id WHERE n.note_id IN(SELECT object_id FROM (`+linkscope+`) WHERE kind='note') AND (? OR n.revision=o.revision) ORDER BY n.note_id,n.revision LIMIT 501`, b.scope.ID, b.scope.IncludeHistory); e != nil {
+		return e
 	}
 	keyscope := `SELECT object_id FROM (` + linkscope + `) WHERE kind='keypoint'`
-	keyargs := []any{scope.ID}
-	if scope.Kind == "theme" {
+	keyargs := []any{b.scope.ID}
+	if b.scope.Kind == "theme" {
 		keyscope += ` UNION SELECT keypoint_id FROM theme_keypoints WHERE theme_id=?`
-		keyargs = append(keyargs, scope.ID)
+		keyargs = append(keyargs, b.scope.ID)
 	}
-	if e := add(`SELECT 'keypoints',id,card_version,source_title,CASE WHEN length(content||description)<=104857600 THEN content||char(10)||description ELSE '' END,'current',length(content||description) FROM keypoint_index WHERE id IN (`+keyscope+`) AND evidence_status!='stale' AND production_status!='dismissed' ORDER BY id LIMIT 501`, keyargs...); e != nil {
-		return snap, e
+	if e := b.add(`SELECT 'keypoints',id,card_version,source_title,CASE WHEN length(content||description)<=104857600 THEN content||char(10)||description ELSE '' END,'current',length(content||description) FROM keypoint_index WHERE id IN (`+keyscope+`) AND evidence_status!='stale' AND production_status!='dismissed' ORDER BY id LIMIT 501`, keyargs...); e != nil {
+		return e
 	}
 	articlescope := `SELECT object_id FROM (` + linkscope + `) WHERE kind='article'`
-	articleArgs := []any{scope.ID}
-	if scope.Kind == "theme" {
+	articleArgs := []any{b.scope.ID}
+	if b.scope.Kind == "theme" {
 		articlescope += ` UNION SELECT article_id FROM knowledge_article_material_refs WHERE material_id IN(SELECT keypoint_id FROM theme_keypoints WHERE theme_id=?)`
-		articleArgs = append(articleArgs, scope.ID)
+		articleArgs = append(articleArgs, b.scope.ID)
 	}
-	if e := add(`SELECT 'articles',r.article_id,r.revision,r.title,CASE WHEN length(r.blocks_json)<=104857600 THEN r.blocks_json ELSE '' END,CASE WHEN a.passed_revision=r.revision THEN 'passed' WHEN a.working_revision=r.revision THEN 'draft' ELSE 'history_passed' END,length(r.blocks_json) FROM knowledge_article_revisions r JOIN knowledge_articles a ON a.id=r.article_id WHERE a.id IN (`+articlescope+`) AND r.evidence_status='valid' AND (a.passed_revision=r.revision OR (? AND EXISTS(SELECT 1 FROM knowledge_article_reviews v WHERE v.article_id=r.article_id AND v.revision=r.revision AND v.passed=1)) OR (? AND a.working_revision=r.revision)) ORDER BY r.article_id,r.revision LIMIT 501`, append(append([]any{}, articleArgs...), scope.IncludeHistory, scope.IncludeDrafts)...); e != nil {
-		return snap, e
+	if e := b.add(`SELECT 'articles',r.article_id,r.revision,r.title,CASE WHEN length(r.blocks_json)<=104857600 THEN r.blocks_json ELSE '' END,CASE WHEN a.passed_revision=r.revision THEN 'passed' WHEN a.working_revision=r.revision THEN 'draft' ELSE 'history_passed' END,length(r.blocks_json) FROM knowledge_article_revisions r JOIN knowledge_articles a ON a.id=r.article_id WHERE a.id IN (`+articlescope+`) AND r.evidence_status='valid' AND (a.passed_revision=r.revision OR (? AND EXISTS(SELECT 1 FROM knowledge_article_reviews v WHERE v.article_id=r.article_id AND v.revision=r.revision AND v.passed=1)) OR (? AND a.working_revision=r.revision)) ORDER BY r.article_id,r.revision LIMIT 501`, append(append([]any{}, articleArgs...), b.scope.IncludeHistory, b.scope.IncludeDrafts)...); e != nil {
+		return e
 	}
-	for i := range snap.Objects {
-		if snap.Objects[i].Kind == "articles" {
+	if e := b.formatArticles(); e != nil {
+		return e
+	}
+	if e := b.add(`SELECT 'cases',c.id,c.version,'质量案例 · 文章修订 '||f.revision,CASE WHEN length(c.expected||c.classification||c.blocks_json)<=104857600 THEN json_object('expected',c.expected,'classification',c.classification,'blocks',json(c.blocks_json)) ELSE '' END,c.state,length(c.expected||c.classification||c.blocks_json) FROM article_quality_cases c JOIN article_quality_feedback f ON f.id=c.feedback_id JOIN knowledge_articles a ON a.id=f.article_id WHERE c.state='accepted' AND a.id IN (`+articlescope+`) AND (? OR a.passed_revision=f.revision) ORDER BY c.id LIMIT 501`, append(append([]any{}, articleArgs...), b.scope.IncludeHistory)...); e != nil {
+		return e
+	}
+	if e := b.formatCases(); e != nil {
+		return e
+	}
+	if e := b.loadSources(qscope, linkscope, articlescope, keyscope, articleArgs, keyargs); e != nil {
+		return e
+	}
+	return b.formatSourceExcerpts()
+}
+
+func (b *learningSnapshotExport) formatArticles() error {
+	for i := range b.snap.Objects {
+		if b.snap.Objects[i].Kind == "articles" {
 			var blocks []struct {
 				Text string `json:"text"`
 				Kind string `json:"kind"`
 			}
-			if e := json.Unmarshal([]byte(snap.Objects[i].Body), &blocks); e != nil {
-				return snap, e
+			if e := json.Unmarshal([]byte(b.snap.Objects[i].Body), &blocks); e != nil {
+				return e
 			}
 			var body []string
 			for _, b := range blocks {
 				body = append(body, "材料类别："+b.Kind+"\n\n"+b.Text)
 			}
-			snap.Objects[i].Body = strings.Join(body, "\n\n")
+			b.snap.Objects[i].Body = strings.Join(body, "\n\n")
 		}
 	}
-	if e := add(`SELECT 'cases',c.id,c.version,'质量案例 · 文章修订 '||f.revision,CASE WHEN length(c.expected||c.classification||c.blocks_json)<=104857600 THEN json_object('expected',c.expected,'classification',c.classification,'blocks',json(c.blocks_json)) ELSE '' END,c.state,length(c.expected||c.classification||c.blocks_json) FROM article_quality_cases c JOIN article_quality_feedback f ON f.id=c.feedback_id JOIN knowledge_articles a ON a.id=f.article_id WHERE c.state='accepted' AND a.id IN (`+articlescope+`) AND (? OR a.passed_revision=f.revision) ORDER BY c.id LIMIT 501`, append(append([]any{}, articleArgs...), scope.IncludeHistory)...); e != nil {
-		return snap, e
-	}
-	for i := range snap.Objects {
-		if snap.Objects[i].Kind == "cases" {
+	return nil
+}
+
+func (b *learningSnapshotExport) formatCases() error {
+	for i := range b.snap.Objects {
+		if b.snap.Objects[i].Kind == "cases" {
 			var c struct {
 				Expected, Classification string
 				Blocks                   []struct {
@@ -196,16 +243,20 @@ func exportSnapshot(ctx context.Context, tx *sql.Tx, scope LearningExportScope) 
 					Kind string `json:"kind"`
 				}
 			}
-			if e := json.Unmarshal([]byte(snap.Objects[i].Body), &c); e != nil {
-				return snap, e
+			if e := json.Unmarshal([]byte(b.snap.Objects[i].Body), &c); e != nil {
+				return e
 			}
 			body := "预期：" + c.Expected + "\n\n分类：" + c.Classification
 			for _, b := range c.Blocks {
 				body += "\n\n材料类别：" + b.Kind + "\n\n" + b.Text
 			}
-			snap.Objects[i].Body = body
+			b.snap.Objects[i].Body = body
 		}
 	}
+	return nil
+}
+
+func (b *learningSnapshotExport) loadSources(qscope, linkscope, articlescope, keyscope string, articleArgs, keyargs []any) error {
 	// Only confirmed source links and exact article reference sources are copied. No recordings/configuration.
 	sourcescope := `SELECT source_type,source_id FROM (` + linkscope + `) WHERE source_id!='' UNION SELECT r.source_type,r.source_id FROM knowledge_article_material_refs r JOIN knowledge_articles a ON a.id=r.article_id JOIN knowledge_article_revisions rv ON rv.article_id=r.article_id AND rv.revision=r.revision WHERE r.article_id IN (` + articlescope + `) AND rv.evidence_status='valid' AND (a.passed_revision=r.revision OR (? AND EXISTS(SELECT 1 FROM knowledge_article_reviews v WHERE v.article_id=r.article_id AND v.revision=r.revision AND v.passed=1)) OR (? AND a.working_revision=r.revision)) UNION SELECT ur.source_type,ur.source_id FROM understanding_references ur JOIN understanding_snapshots us ON us.id=ur.snapshot_id LEFT JOIN understanding_heads h ON h.question_id=us.question_id WHERE ur.purged=0 AND us.question_id IN (` + qscope + `) AND (? OR h.current_snapshot_id=us.id) UNION SELECT k.source_type,k.source_id FROM keypoint_index k WHERE k.id IN (` + keyscope + `)`
 
@@ -217,19 +268,23 @@ func exportSnapshot(ctx context.Context, tx *sql.Tx, scope LearningExportScope) 
 		}
 		query := `SELECT 'sources',?||'-'||id,` + versionExpr + `,` + src.title + `,CASE WHEN ? AND length(COALESCE(` + src.body + `,''))<=104857600 THEN COALESCE(` + src.body + `,'') ELSE '原文未包含' END,'current',CASE WHEN ? THEN length(COALESCE(` + src.body + `,'')) ELSE 0 END FROM ` + src.table + ` WHERE id IN(SELECT source_id FROM (` + sourcescope + `) WHERE source_type=?) AND NOT EXISTS(SELECT 1 FROM source_snapshots ss WHERE ss.source_type=? AND ss.source_id=` + src.table + `.id AND ss.status='purged') ORDER BY id LIMIT 501`
 
-		sourceArgs := []any{src.kind, scope.IncludeExcerpts, scope.IncludeExcerpts, scope.ID}
+		sourceArgs := []any{src.kind, b.scope.IncludeExcerpts, b.scope.IncludeExcerpts, b.scope.ID}
 		sourceArgs = append(sourceArgs, articleArgs...)
-		sourceArgs = append(sourceArgs, scope.IncludeHistory, scope.IncludeDrafts, scope.ID, scope.IncludeHistory)
+		sourceArgs = append(sourceArgs, b.scope.IncludeHistory, b.scope.IncludeDrafts, b.scope.ID, b.scope.IncludeHistory)
 		sourceArgs = append(sourceArgs, keyargs...)
 		sourceArgs = append(sourceArgs, src.kind, src.kind)
-		if e := add(query, sourceArgs...); e != nil {
-			return snap, e
+		if e := b.add(query, sourceArgs...); e != nil {
+			return e
 		}
 	}
 
-	for i := range snap.Objects {
-		o := &snap.Objects[i]
-		if o.Kind == "sources" && scope.IncludeExcerpts && (strings.HasPrefix(o.ID, "episode-") || strings.HasPrefix(o.ID, "upload-")) {
+	return nil
+}
+
+func (b *learningSnapshotExport) formatSourceExcerpts() error {
+	for i := range b.snap.Objects {
+		o := &b.snap.Objects[i]
+		if o.Kind == "sources" && b.scope.IncludeExcerpts && (strings.HasPrefix(o.ID, "episode-") || strings.HasPrefix(o.ID, "upload-")) {
 			if o.Body == "" {
 				o.Body = "转录原文缺失"
 				continue
@@ -240,7 +295,7 @@ func exportSnapshot(ctx context.Context, tx *sql.Tx, scope LearningExportScope) 
 				Start, End float64
 			}
 			if e := json.Unmarshal([]byte(o.Body), &segments); e != nil {
-				return snap, e
+				return e
 			}
 			var body []string
 			for _, seg := range segments {
@@ -249,132 +304,171 @@ func exportSnapshot(ctx context.Context, tx *sql.Tx, scope LearningExportScope) 
 			o.Body = strings.Join(body, "\n\n")
 		}
 	}
+	return nil
+}
+
+func (b *learningSnapshotExport) linkObjects() error {
 	paths := map[string]string{}
-	for _, o := range snap.Objects {
+	for _, o := range b.snap.Objects {
 		p, e := learningbundle.ObjectPath(o)
 		if e != nil {
-			return snap, ErrInvalidEditorialState
+			return ErrInvalidEditorialState
 		}
 		paths[o.Kind+":"+o.ID] = p
 	}
-	for i := range snap.Objects {
-		o := &snap.Objects[i]
-		var rows *sql.Rows
-		var e error
-		switch o.Kind {
-		case "notes":
-			rows, e = tx.QueryContext(ctx, `SELECT source_type,source_id,COALESCE(json_extract(anchor_json,'$.position'),0) FROM owner_note_revisions WHERE note_id=? AND revision=?`, o.ID, o.Revision)
-		case "keypoints":
-			rows, e = tx.QueryContext(ctx, `SELECT source_type,source_id,time_start FROM keypoint_index WHERE id=?`, o.ID)
-		case "articles":
-			rows, e = tx.QueryContext(ctx, `SELECT source_type,source_id,0 FROM knowledge_article_material_refs WHERE article_id=? AND revision=? ORDER BY material_id LIMIT 501`, o.ID, o.Revision)
-		case "understandings":
-			rows, e = tx.QueryContext(ctx, `SELECT source_type,source_id,0 FROM understanding_references WHERE snapshot_id=? AND purged=0 ORDER BY ordinal LIMIT 501`, o.ID)
-		case "questions":
-			for _, target := range snap.Objects {
-				if target.Kind != "questions" {
-					p, _ := learningbundle.ObjectPath(target)
-					o.Links = append(o.Links, learningbundle.Link{Label: target.Title, Path: p})
-				}
-			}
-			continue
-		default:
+	for i := range b.snap.Objects {
+		o := &b.snap.Objects[i]
+		if o.Kind == "questions" {
+			b.linkQuestion(o)
 			continue
 		}
+		rows, e := b.querySourceReferences(o)
 		if e != nil {
-			return snap, e
+			return e
 		}
-		count := 0
-		for rows.Next() {
-			var kind, id string
-			var position float64
-			if e = rows.Scan(&kind, &id, &position); e != nil {
-				rows.Close()
-				return snap, e
+		if rows != nil {
+			if e := b.linkSourceReferences(o, rows, paths); e != nil {
+				return e
 			}
-			count++
-			if count > 500 {
-				rows.Close()
-				return snap, ErrInvalidEditorialState
-			}
-			if p := paths["sources:"+kind+"-"+id]; p != "" {
-				o.Links = append(o.Links, learningbundle.Link{Label: fmt.Sprintf("来源 %s:%s 定位 %g", kind, id, position), Path: p})
-				if scope.PublicURL != "" {
-					base := strings.TrimRight(scope.PublicURL, "/")
-					path := "/episodes/"
-					if kind == "upload" {
-						path = "/uploads/"
-					}
-					if kind == "document" {
-						path = "/documents/"
-					}
-					target := base + path + url.PathEscape(id)
-					if kind == "document" {
-						target += "#" + url.PathEscape(id) + fmt.Sprintf("-p%04d", int(position))
-					} else {
-						target += fmt.Sprintf("?t=%g", position)
-					}
-					o.Links = append(o.Links, learningbundle.Link{Label: "在原站查看确切定位", URL: target})
-				}
-			} else if id != "" {
-				o.Body += "\n\n缺失来源：" + kind + ":" + id
-			}
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return snap, e
 		}
 	}
+	return nil
+}
 
-	for i := range snap.Objects {
-		o := &snap.Objects[i]
+func (b *learningSnapshotExport) linkSourceReferences(o *learningbundle.Object, rows *sql.Rows, paths map[string]string) error {
+	var e error
+	count := 0
+	for rows.Next() {
+		var kind, id string
+		var position float64
+		if e = rows.Scan(&kind, &id, &position); e != nil {
+			rows.Close()
+			return e
+		}
+		count++
+		if count > 500 {
+			rows.Close()
+			return ErrInvalidEditorialState
+		}
+		if p := paths["sources:"+kind+"-"+id]; p != "" {
+			o.Links = append(o.Links, learningbundle.Link{Label: fmt.Sprintf("来源 %s:%s 定位 %g", kind, id, position), Path: p})
+			if b.scope.PublicURL != "" {
+				o.Links = append(o.Links, learningbundle.Link{Label: "在原站查看确切定位", URL: exportSourceURL(b.scope.PublicURL, kind, id, position)})
+			}
+		} else if id != "" {
+			o.Body += "\n\n缺失来源：" + kind + ":" + id
+		}
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return e
+	}
+	return nil
+}
+
+func exportSourceURL(publicURL, kind, id string, position float64) string {
+	base := strings.TrimRight(publicURL, "/")
+	path := "/episodes/"
+	if kind == "upload" {
+		path = "/uploads/"
+	}
+	if kind == "document" {
+		path = "/documents/"
+	}
+	target := base + path + url.PathEscape(id)
+	if kind == "document" {
+		target += "#" + url.PathEscape(id) + fmt.Sprintf("-p%04d", int(position))
+	} else {
+		target += fmt.Sprintf("?t=%g", position)
+	}
+	return target
+}
+
+func (b *learningSnapshotExport) querySourceReferences(o *learningbundle.Object) (*sql.Rows, error) {
+	switch o.Kind {
+	case "notes":
+		return b.tx.QueryContext(b.ctx, `SELECT source_type,source_id,COALESCE(json_extract(anchor_json,'$.position'),0) FROM owner_note_revisions WHERE note_id=? AND revision=?`, o.ID, o.Revision)
+	case "keypoints":
+		return b.tx.QueryContext(b.ctx, `SELECT source_type,source_id,time_start FROM keypoint_index WHERE id=?`, o.ID)
+	case "articles":
+		return b.tx.QueryContext(b.ctx, `SELECT source_type,source_id,0 FROM knowledge_article_material_refs WHERE article_id=? AND revision=? ORDER BY material_id LIMIT 501`, o.ID, o.Revision)
+	case "understandings":
+		return b.tx.QueryContext(b.ctx, `SELECT source_type,source_id,0 FROM understanding_references WHERE snapshot_id=? AND purged=0 ORDER BY ordinal LIMIT 501`, o.ID)
+	default:
+		return nil, nil
+	}
+}
+
+func (b *learningSnapshotExport) linkQuestion(o *learningbundle.Object) {
+	for _, target := range b.snap.Objects {
+		if target.Kind != "questions" {
+			p, _ := learningbundle.ObjectPath(target)
+			o.Links = append(o.Links, learningbundle.Link{Label: target.Title, Path: p})
+		}
+	}
+}
+
+func (b *learningSnapshotExport) linkArticleReferences() error {
+	for i := range b.snap.Objects {
+		o := &b.snap.Objects[i]
 		if o.Kind != "articles" {
 			continue
 		}
-		rows, e := tx.QueryContext(ctx, `SELECT kind,material_id,material_version,source_type,source_id,snapshot_id FROM knowledge_article_material_refs WHERE article_id=? AND revision=? ORDER BY material_id LIMIT 501`, o.ID, o.Revision)
-		if e != nil {
-			return snap, e
-		}
-		n := 0
-		for rows.Next() {
-			var kind, id, sourceType, sourceID, snapshot string
-			var version int
-			if e = rows.Scan(&kind, &id, &version, &sourceType, &sourceID, &snapshot); e != nil {
-				rows.Close()
-				return snap, e
-			}
-			n++
-			if n > 500 {
-				rows.Close()
-				return snap, ErrInvalidEditorialState
-			}
-			o.Body += fmt.Sprintf("\n\n引用材料：%s %s · 材料版本 %d · 来源 %s:%s · 快照 %s", kind, id, version, sourceType, sourceID, snapshot)
-			category := "notes"
-			if kind == "keypoint" {
-				category = "keypoints"
-			}
-			if kind == "understanding" {
-				category = "understandings"
-			}
-			target, e := learningbundle.ObjectPath(learningbundle.Object{Kind: category, ID: id, Revision: version})
-			if e == nil {
-				for _, candidate := range snap.Objects {
-					p, _ := learningbundle.ObjectPath(candidate)
-					if p == target {
-						o.Links = append(o.Links, learningbundle.Link{Label: fmt.Sprintf("确切引用 %s v%d", id, version), Path: p})
-						break
-					}
-				}
-			}
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return snap, e
+		if e := b.linkArticleReferenceRows(o); e != nil {
+			return e
 		}
 	}
-	return snap, nil
+	return nil
+}
+
+func (b *learningSnapshotExport) linkArticleReferenceRows(o *learningbundle.Object) error {
+	rows, e := b.tx.QueryContext(b.ctx, `SELECT kind,material_id,material_version,source_type,source_id,snapshot_id FROM knowledge_article_material_refs WHERE article_id=? AND revision=? ORDER BY material_id LIMIT 501`, o.ID, o.Revision)
+	if e != nil {
+		return e
+	}
+	n := 0
+	for rows.Next() {
+		var kind, id, sourceType, sourceID, snapshot string
+		var version int
+		if e = rows.Scan(&kind, &id, &version, &sourceType, &sourceID, &snapshot); e != nil {
+			rows.Close()
+			return e
+		}
+		n++
+		if n > 500 {
+			rows.Close()
+			return ErrInvalidEditorialState
+		}
+		o.Body += fmt.Sprintf("\n\n引用材料：%s %s · 材料版本 %d · 来源 %s:%s · 快照 %s", kind, id, version, sourceType, sourceID, snapshot)
+		b.linkExactArticleMaterial(o, kind, id, version)
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return e
+	}
+	return nil
+}
+
+func (b *learningSnapshotExport) linkExactArticleMaterial(o *learningbundle.Object, kind, id string, version int) {
+	category := "notes"
+	if kind == "keypoint" {
+		category = "keypoints"
+	}
+	if kind == "understanding" {
+		category = "understandings"
+	}
+	target, e := learningbundle.ObjectPath(learningbundle.Object{Kind: category, ID: id, Revision: version})
+	if e == nil {
+		for _, candidate := range b.snap.Objects {
+			p, _ := learningbundle.ObjectPath(candidate)
+			if p == target {
+				o.Links = append(o.Links, learningbundle.Link{Label: fmt.Sprintf("确切引用 %s v%d", id, version), Path: p})
+				break
+			}
+		}
+	}
 }
 
 func exportPreview(ctx context.Context, q reviewReader, id string) (*LearningExportPreview, string, int64, error) {

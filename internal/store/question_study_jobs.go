@@ -97,6 +97,10 @@ func (s *Store) SubmitQuestionStudyTurn(ctx context.Context, sessionID string, e
 	if err != nil {
 		return nil, nil, false, err
 	}
+	return s.submitQuestionStudyTurn(ctx, sessionID, expected, input, key, hash, scope, cfg, estimate)
+}
+
+func (s *Store) submitQuestionStudyTurn(ctx context.Context, sessionID string, expected int, input, key, hash string, scope *provider.QuestionStudyScope, cfg provider.QuestionStudyConfig, estimate *provider.KnowledgeEstimate) (*QuestionStudyTurn, *models.ProcessingJob, bool, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, false, err
@@ -121,16 +125,50 @@ func (s *Store) SubmitQuestionStudyTurn(ctx context.Context, sessionID string, e
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, false, err
 	}
-	if err = checkQuestionAdmission(ctx, tx, scope.Question, false, true); err != nil {
+	turn, err := reserveQuestionStudySubmission(ctx, tx, sessionID, expected, input, key, scope, cfg, estimate)
+	if err != nil {
 		return nil, nil, false, err
 	}
-	if err = checkQuestionStudyScope(ctx, tx, *scope, cfg.Provider); err != nil {
+	if err = insertQuestionStudyUnderstandings(ctx, tx, turn.ID, cfg.Provider, scope); err != nil {
 		return nil, nil, false, err
 	}
-	if err = freezeQuestionStudyPrice(ctx, tx, cfg.Provider, cfg.GenerationModel, estimate); err != nil {
+	jobID, err = insertQuestionStudyGenerationJob(ctx, tx, turn.ID, key, hash, scope, cfg, estimate)
+	if err != nil {
 		return nil, nil, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, nil, false, err
+	}
+	turn, err = s.GetQuestionStudyTurn(ctx, turn.ID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	job, err := s.GetJob(ctx, jobID)
+	return turn, job, true, err
+}
+
+func reserveQuestionStudySubmission(ctx context.Context, tx *sql.Tx, sessionID string, expected int, input, key string, scope *provider.QuestionStudyScope, cfg provider.QuestionStudyConfig, estimate *provider.KnowledgeEstimate) (*QuestionStudyTurn, error) {
+	if err := checkQuestionAdmission(ctx, tx, scope.Question, false, true); err != nil {
+		return nil, err
+	}
+	if err := checkQuestionStudyScope(ctx, tx, *scope, cfg.Provider); err != nil {
+		return nil, err
+	}
+	if err := freezeQuestionStudyPrice(ctx, tx, cfg.Provider, cfg.GenerationModel, estimate); err != nil {
+		return nil, err
 	}
 	frozenScope, _ := json.Marshal(scope)
+	sources := questionStudySubmissionSources(scope)
+	for _, source := range sources {
+		if err := checkQuestionStudySource(ctx, tx, source, cfg.Provider); err != nil {
+			return nil, err
+		}
+	}
+	turn, _, err := reserveQuestionStudyTurn(ctx, tx, sessionID, expected, input, key, string(frozenScope), sources)
+	return turn, err
+}
+
+func questionStudySubmissionSources(scope *provider.QuestionStudyScope) []QuestionStudySource {
 	var sources []QuestionStudySource
 	seen := map[QuestionStudySource]bool{}
 	for _, material := range scope.Materials {
@@ -152,15 +190,10 @@ func (s *Store) SubmitQuestionStudyTurn(ctx context.Context, sessionID string, e
 			}
 		}
 	}
-	for _, source := range sources {
-		if err = checkQuestionStudySource(ctx, tx, source, cfg.Provider); err != nil {
-			return nil, nil, false, err
-		}
-	}
-	turn, _, err := reserveQuestionStudyTurn(ctx, tx, sessionID, expected, input, key, string(frozenScope), sources)
-	if err != nil {
-		return nil, nil, false, err
-	}
+	return sources
+}
+
+func insertQuestionStudyUnderstandings(ctx context.Context, tx *sql.Tx, turnID, providerName string, scope *provider.QuestionStudyScope) error {
 	var understandingDependencies []provider.KnowledgeMaterial
 	for _, m := range scope.Materials {
 		if m.Understanding != nil {
@@ -171,39 +204,35 @@ func (s *Store) SubmitQuestionStudyTurn(ctx context.Context, sessionID string, e
 		understandingDependencies = append(understandingDependencies, h.UnderstandingDependencies...)
 	}
 	for _, m := range understandingDependencies {
-		if e := checkUnderstandingMaterialTransaction(ctx, tx, cfg.Provider, m); e != nil {
-			return nil, nil, false, e
+		if e := checkUnderstandingMaterialTransaction(ctx, tx, providerName, m); e != nil {
+			return e
 		}
 		raw, _ := json.Marshal(m)
-		if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO question_study_understandings(turn_id,snapshot_id,frozen_json)VALUES(?,?,?)`, turn.ID, m.ID, string(raw)); e != nil {
-			return nil, nil, false, e
+		if _, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO question_study_understandings(turn_id,snapshot_id,frozen_json)VALUES(?,?,?)`, turnID, m.ID, string(raw)); e != nil {
+			return e
 		}
 	}
-	jobID = uuid.NewString()
-	in := QuestionStudyJobInput{Version: QuestionStudyTaskVersion, Stage: "generate", TurnID: turn.ID, Scope: *scope, Config: cfg, Estimate: estimate, ReviewIntent: "question-study:" + turn.ID + ":review"}
+	return nil
+}
+
+func insertQuestionStudyGenerationJob(ctx context.Context, tx *sql.Tx, turnID, key, hash string, scope *provider.QuestionStudyScope, cfg provider.QuestionStudyConfig, estimate *provider.KnowledgeEstimate) (string, error) {
+	jobID := uuid.NewString()
+	in := QuestionStudyJobInput{Version: QuestionStudyTaskVersion, Stage: "generate", TurnID: turnID, Scope: *scope, Config: cfg, Estimate: estimate, ReviewIntent: "question-study:" + turnID + ":review"}
 	raw, _ := json.Marshal(in)
-	_, err = tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'question_study',?,'question_study','queued',?,?,?,?,?,'study')`, jobID, scope.Question.ID, "question-study:"+turn.ID+":generate", string(raw), in.Version, cfg.Provider, cfg.GenerationModel)
+	_, err := tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'question_study',?,'question_study','queued',?,?,?,?,?,'study')`, jobID, scope.Question.ID, "question-study:"+turnID+":generate", string(raw), in.Version, cfg.Provider, cfg.GenerationModel)
 	if err != nil {
-		return nil, nil, false, err
+		return "", err
 	}
 	if err = checkRunControl(ctx, tx, jobID); err != nil {
-		return nil, nil, false, err
+		return "", err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE question_study_turns SET generation_job_id=? WHERE id=?`, jobID, turn.ID); err != nil {
-		return nil, nil, false, err
+	if _, err = tx.ExecContext(ctx, `UPDATE question_study_turns SET generation_job_id=? WHERE id=?`, jobID, turnID); err != nil {
+		return "", err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO question_study_requests(request_key,payload_hash,turn_id,job_id)VALUES(?,?,?,?)`, key, hash, turn.ID, jobID); err != nil {
-		return nil, nil, false, err
+	if _, err = tx.ExecContext(ctx, `INSERT INTO question_study_requests(request_key,payload_hash,turn_id,job_id)VALUES(?,?,?,?)`, key, hash, turnID, jobID); err != nil {
+		return "", err
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, nil, false, err
-	}
-	turn, err = s.GetQuestionStudyTurn(ctx, turn.ID)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	job, err := s.GetJob(ctx, jobID)
-	return turn, job, true, err
+	return jobID, nil
 }
 func (s *Store) questionStudyRequest(ctx context.Context, key, hash string) (*QuestionStudyTurn, *models.ProcessingJob, error) {
 	var stored, turnID, jobID string
@@ -239,100 +268,138 @@ func checkQuestionStudyScope(ctx context.Context, q reviewReader, scope provider
 	}
 	for _, material := range scope.Materials {
 		if material.Kind == "understanding" {
-			if material.Understanding == nil {
-				return ErrConflict
-			}
-			if e := checkUnderstandingMaterialReader(ctx, q, name, *material.Understanding); e != nil {
-				return e
-			}
-			var member bool
-			if e := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM understanding_snapshots u WHERE u.id=? AND u.question_id=?)`, material.Understanding.ID, scope.Question.ID).Scan(&member); e != nil {
-				return e
-			}
-			if !member {
-				return ErrConflict
+			if err := checkQuestionStudyUnderstanding(ctx, q, scope.Question.ID, name, material); err != nil {
+				return err
 			}
 			continue
 		}
-		if !validSourceType(models.SourceType(material.SourceType)) {
-			return ErrInvalidEditorialState
+		if err := checkQuestionStudySourceMaterial(ctx, q, scope.Question.ID, name, material); err != nil {
+			return err
 		}
-		var allowed bool
-		err := q.QueryRowContext(ctx, `SELECT archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM source_snapshots WHERE source_type=? AND source_id=? AND status='purged') AND (model_data_policy='external_allowed' OR (model_data_policy='approved_providers_only' AND EXISTS(SELECT 1 FROM json_each(approved_providers_json) WHERE lower(trim(value))=lower(trim(?))))) FROM `+sourceTable(models.SourceType(material.SourceType))+` WHERE id=?`, material.SourceType, material.SourceID, name, material.SourceID).Scan(&allowed)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && !allowed {
+	}
+	return nil
+}
+
+func checkQuestionStudyUnderstanding(ctx context.Context, q reviewReader, questionID, name string, material provider.QuestionStudyMaterial) error {
+	if material.Understanding == nil {
+		return ErrConflict
+	}
+	if e := checkUnderstandingMaterialReader(ctx, q, name, *material.Understanding); e != nil {
+		return e
+	}
+	var member bool
+	if e := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM understanding_snapshots u WHERE u.id=? AND u.question_id=?)`, material.Understanding.ID, questionID).Scan(&member); e != nil {
+		return e
+	}
+	if !member {
+		return ErrConflict
+	}
+	return nil
+}
+
+func checkQuestionStudySourceMaterial(ctx context.Context, q reviewReader, questionID, name string, material provider.QuestionStudyMaterial) error {
+	if err := checkQuestionStudyMaterialAuthorization(ctx, q, name, material); err != nil {
+		return err
+	}
+	objectID, err := checkQuestionStudyMaterialMembership(ctx, q, questionID, material)
+	if err != nil {
+		return err
+	}
+	kind := material.Kind
+	if kind == "source_note" || kind == "owner_reflection" || kind == "keypoint" {
+		if err := checkQuestionStudyMaterialReferences(ctx, q, objectID, material); err != nil {
+			return err
+		}
+	}
+	if material.SnapshotID != "" {
+		var valid bool
+		err := q.QueryRowContext(ctx, `SELECT status!='purged' AND source_type=? AND source_id=? FROM source_snapshots WHERE id=?`, material.SourceType, material.SourceID, material.SnapshotID).Scan(&valid)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !valid {
 			return ErrConflict
 		}
 		if err != nil {
 			return err
 		}
-		var body, kind, objectID, sourceType, sourceID string
-		var revision int
-		err = q.QueryRowContext(ctx, `SELECT substr(body,1,10241),kind,object_id,revision,source_type,source_id FROM knowledge_search_docs WHERE key=? AND visibility='current'`, material.Key).Scan(&body, &kind, &objectID, &revision, &sourceType, &sourceID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrConflict
-		}
+	}
+	if kind == "keypoint" {
+		var valid bool
+		err := q.QueryRowContext(ctx, `SELECT stale_at IS NULL AND evidence_status!='stale' AND production_status!='dismissed' AND quality_status IN('ready','owner_confirmed') FROM keypoint_index WHERE id=?`, objectID).Scan(&valid)
 		if err != nil {
 			return err
 		}
-		if revision != material.Revision || body != material.Content || kind != material.Kind || sourceType != material.SourceType || sourceID != material.SourceID {
+		if !valid {
 			return ErrConflict
 		}
-		var confirmed bool
-		err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM learning_question_links l WHERE l.question_id=? AND l.state='confirmed' AND l.origin!='generation' AND ((l.kind IN('source','evidence') AND l.source_type=? AND l.source_id=?) OR (l.kind='note' AND ? IN('source_note','owner_reflection') AND l.object_id=?) OR (l.kind='keypoint' AND ?='keypoint' AND l.object_id=?) OR (l.kind='article' AND EXISTS(SELECT 1 FROM knowledge_articles a,json_each(a.input_json,'$.materials') m WHERE a.id=l.object_id AND json_extract(m.value,'$.id')=?))))`, scope.Question.ID, material.SourceType, material.SourceID, kind, objectID, kind, objectID, objectID).Scan(&confirmed)
-		if err != nil {
-			return err
-		}
-		if !confirmed {
+	}
+	return nil
+}
+
+func checkQuestionStudyMaterialAuthorization(ctx context.Context, q reviewReader, name string, material provider.QuestionStudyMaterial) error {
+	if !validSourceType(models.SourceType(material.SourceType)) {
+		return ErrInvalidEditorialState
+	}
+	var allowed bool
+	err := q.QueryRowContext(ctx, `SELECT archived_at IS NULL AND NOT EXISTS(SELECT 1 FROM source_snapshots WHERE source_type=? AND source_id=? AND status='purged') AND (model_data_policy='external_allowed' OR (model_data_policy='approved_providers_only' AND EXISTS(SELECT 1 FROM json_each(approved_providers_json) WHERE lower(trim(value))=lower(trim(?))))) FROM `+sourceTable(models.SourceType(material.SourceType))+` WHERE id=?`, material.SourceType, material.SourceID, name, material.SourceID).Scan(&allowed)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !allowed {
+		return ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func checkQuestionStudyMaterialMembership(ctx context.Context, q reviewReader, questionID string, material provider.QuestionStudyMaterial) (string, error) {
+	var body, kind, objectID, sourceType, sourceID string
+	var revision int
+	err := q.QueryRowContext(ctx, `SELECT substr(body,1,10241),kind,object_id,revision,source_type,source_id FROM knowledge_search_docs WHERE key=? AND visibility='current'`, material.Key).Scan(&body, &kind, &objectID, &revision, &sourceType, &sourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrConflict
+	}
+	if err != nil {
+		return "", err
+	}
+	if revision != material.Revision || body != material.Content || kind != material.Kind || sourceType != material.SourceType || sourceID != material.SourceID {
+		return "", ErrConflict
+	}
+	var confirmed bool
+	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM learning_question_links l WHERE l.question_id=? AND l.state='confirmed' AND l.origin!='generation' AND ((l.kind IN('source','evidence') AND l.source_type=? AND l.source_id=?) OR (l.kind='note' AND ? IN('source_note','owner_reflection') AND l.object_id=?) OR (l.kind='keypoint' AND ?='keypoint' AND l.object_id=?) OR (l.kind='article' AND EXISTS(SELECT 1 FROM knowledge_articles a,json_each(a.input_json,'$.materials') m WHERE a.id=l.object_id AND json_extract(m.value,'$.id')=?))))`, questionID, material.SourceType, material.SourceID, kind, objectID, kind, objectID, objectID).Scan(&confirmed)
+	if err != nil {
+		return "", err
+	}
+	if !confirmed {
+		return "", ErrConflict
+	}
+	return objectID, nil
+}
+
+func checkQuestionStudyMaterialReferences(ctx context.Context, q reviewReader, objectID string, material provider.QuestionStudyMaterial) error {
+	var err error
+	var raw, anchor string
+	if material.Kind == "keypoint" {
+		err = q.QueryRowContext(ctx, `SELECT citations_json,'' FROM keypoint_index WHERE id=?`, objectID).Scan(&raw, &anchor)
+	} else {
+		err = q.QueryRowContext(ctx, `SELECT CASE WHEN kind='owner_reflection' THEN references_json ELSE citations_json END,anchor_json FROM owner_notes WHERE id=?`, objectID).Scan(&raw, &anchor)
+	}
+	if err != nil {
+		return err
+	}
+	var refs []string
+	if json.Unmarshal([]byte(raw), &refs) != nil || len(refs) != len(material.Segments) {
+		return ErrConflict
+	}
+	for i, id := range refs {
+		if material.Segments[i].SegmentID != id {
 			return ErrConflict
 		}
-		if kind == "source_note" || kind == "owner_reflection" || kind == "keypoint" {
-			var raw, anchor string
-			if kind == "keypoint" {
-				err = q.QueryRowContext(ctx, `SELECT citations_json,'' FROM keypoint_index WHERE id=?`, objectID).Scan(&raw, &anchor)
-			} else {
-				err = q.QueryRowContext(ctx, `SELECT CASE WHEN kind='owner_reflection' THEN references_json ELSE citations_json END,anchor_json FROM owner_notes WHERE id=?`, objectID).Scan(&raw, &anchor)
-			}
-			if err != nil {
-				return err
-			}
-			var refs []string
-			if json.Unmarshal([]byte(raw), &refs) != nil || len(refs) != len(material.Segments) {
-				return ErrConflict
-			}
-			for i, id := range refs {
-				if material.Segments[i].SegmentID != id {
-					return ErrConflict
-				}
-			}
-			if strings.TrimSpace(anchor) != "" {
-				var capture models.NoteAnchor
-				if json.Unmarshal([]byte(anchor), &capture) != nil {
-					return ErrConflict
-				}
-				if capture.SnapshotID != "" && capture.SnapshotID != material.SnapshotID && len(refs) > 0 {
-					return ErrConflict
-				}
-			}
+	}
+	if strings.TrimSpace(anchor) != "" {
+		var capture models.NoteAnchor
+		if json.Unmarshal([]byte(anchor), &capture) != nil {
+			return ErrConflict
 		}
-		if material.SnapshotID != "" {
-			var valid bool
-			err = q.QueryRowContext(ctx, `SELECT status!='purged' AND source_type=? AND source_id=? FROM source_snapshots WHERE id=?`, material.SourceType, material.SourceID, material.SnapshotID).Scan(&valid)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && !valid {
-				return ErrConflict
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if kind == "keypoint" {
-			var valid bool
-			err = q.QueryRowContext(ctx, `SELECT stale_at IS NULL AND evidence_status!='stale' AND production_status!='dismissed' AND quality_status IN('ready','owner_confirmed') FROM keypoint_index WHERE id=?`, objectID).Scan(&valid)
-			if err != nil {
-				return err
-			}
-			if !valid {
-				return ErrConflict
-			}
+		if capture.SnapshotID != "" && capture.SnapshotID != material.SnapshotID && len(refs) > 0 {
+			return ErrConflict
 		}
 	}
 	return nil
@@ -487,103 +554,35 @@ func (s *Store) RetryQuestionStudyGeneration(ctx context.Context, id, key string
 		return nil, false, err
 	}
 	defer tx.Rollback()
-	var stored, existingJob string
-	err = tx.QueryRowContext(ctx, `SELECT payload_hash,job_id FROM question_study_requests WHERE request_key=?`, receiptKey).Scan(&stored, &existingJob)
-	if err == nil {
-		if stored != hash {
-			return nil, false, ErrConflict
-		}
+	existingJob, replay, err := questionStudyRetryReceipt(ctx, tx, receiptKey, hash)
+	if err != nil {
+		return nil, false, err
+	}
+	if replay {
 		if err = tx.Commit(); err != nil {
 			return nil, false, err
 		}
 		job, err := s.GetJob(ctx, existingJob)
 		return job, false, err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return nil, false, err
-	}
-	var status, frozen, checkpoint string
-	var revision int
-	var started bool
-	err = tx.QueryRowContext(ctx, `SELECT status,input_snapshot_json,checkpoint_json,control_revision,remote_call_started FROM processing_jobs WHERE id=? AND job_type='question_study'`, id).Scan(&status, &frozen, &checkpoint, &revision, &started)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, ErrNotFound
-	}
+	in, frozen, checkpoint, started, err := loadQuestionStudyRetry(ctx, tx, id, expected)
 	if err != nil {
 		return nil, false, err
 	}
-	if status != "failed" || revision != expected {
-		return nil, false, ErrConflict
-	}
-	var in QuestionStudyJobInput
-	if json.Unmarshal([]byte(frozen), &in) != nil || in.Version != QuestionStudyTaskVersion || (in.Stage != "generate" && in.Stage != "review") || in.Scope.Question == nil {
-		return nil, false, ErrInvalidEditorialState
-	}
-	var active bool
-	if err = tx.QueryRowContext(ctx, `SELECT purged=0 AND (CASE WHEN ?='review' THEN check_job_id ELSE generation_job_id END)=? FROM question_study_turns WHERE id=?`, in.Stage, id, in.TurnID).Scan(&active); err != nil {
-		return nil, false, err
-	}
-	if !active {
-		return nil, false, ErrConflict
-	}
-	if err = checkQuestionStudyDependencies(ctx, tx, in.TurnID, in.Config.Provider); err != nil {
-		return nil, false, err
-	}
-	if err = checkQuestionStudyScope(ctx, tx, in.Scope, in.Config.Provider); err != nil {
+	if err := checkQuestionStudyRetryTurn(ctx, tx, id, in); err != nil {
 		return nil, false, err
 	}
 	var saved QuestionStudyCheckpoint
 	if checkpoint != "" {
-		inputHash := fmt.Sprintf("%x", sha256.Sum256([]byte(frozen)))
-		if json.Unmarshal([]byte(checkpoint), &saved) != nil || saved.Version != in.Version || saved.JobID != id || saved.InputHash != inputHash || saved.Response == nil {
-			return nil, false, ErrConflict
-		}
-		if in.OriginJobID == "" {
-			in.OriginJobID = id
-		}
+		saved, err = restoreQuestionStudyRetryCheckpoint(id, frozen, checkpoint, &in)
 	} else {
-		if started && !allowUnknown {
-			return nil, false, fmt.Errorf("%w: 远端结果未知，重发可能再次计费，需要明确确认", ErrConflict)
-		}
-		in.OriginJobID = ""
-		if in.Stage == "review" && in.Answer != nil {
-			in.Estimate, err = provider.EstimateQuestionStudyReview(in.Scope, *in.Answer)
-		} else {
-			in.Estimate, err = provider.EstimateQuestionStudy(in.Scope)
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		if err = freezeQuestionStudyPrice(ctx, tx, in.Config.Provider, in.Model(), in.Estimate); err != nil {
-			return nil, false, err
-		}
+		err = estimateQuestionStudyRetry(ctx, tx, started, allowUnknown, &in)
 	}
-	jobID := uuid.NewString()
-	raw, _ := json.Marshal(in)
-	restored := ""
-	if checkpoint != "" {
-		saved.JobID = jobID
-		saved.InputHash = fmt.Sprintf("%x", sha256.Sum256(raw))
-		encoded, _ := json.Marshal(saved)
-		restored = string(encoded)
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,checkpoint_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'question_study',?,'question_study','queued',?,?,?,?,?,?,'study')`, jobID, in.Scope.Question.ID, "question-study:retry:"+key, string(raw), restored, in.Version, in.Config.Provider, in.Model())
 	if err != nil {
 		return nil, false, err
 	}
-	if err = checkRunControl(ctx, tx, jobID); err != nil {
-		return nil, false, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE processing_jobs SET control_revision=control_revision+1 WHERE id=?`, id); err != nil {
-		return nil, false, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE question_study_turns SET generation_job_id=CASE WHEN ?='generate' THEN ? ELSE generation_job_id END,check_job_id=CASE WHEN ?='review' THEN ? ELSE check_job_id END,state='queued',updated_at=datetime('now') WHERE id=?`, in.Stage, jobID, in.Stage, jobID, in.TurnID); err != nil {
-		return nil, false, err
-	}
-	if _, err = tx.ExecContext(ctx, `UPDATE question_study_sessions SET revision=revision+1,updated_at=datetime('now') WHERE id=(SELECT session_id FROM question_study_turns WHERE id=?)`, in.TurnID); err != nil {
-		return nil, false, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO question_study_requests(request_key,payload_hash,turn_id,job_id)VALUES(?,?,?,?)`, receiptKey, hash, in.TurnID, jobID); err != nil {
+	jobID := uuid.NewString()
+	if err := insertQuestionStudyRetry(ctx, tx, in, saved, id, jobID, key, receiptKey, hash); err != nil {
 		return nil, false, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -591,6 +590,122 @@ func (s *Store) RetryQuestionStudyGeneration(ctx context.Context, id, key string
 	}
 	job, err := s.GetJob(ctx, jobID)
 	return job, true, err
+}
+
+func questionStudyRetryReceipt(ctx context.Context, tx *sql.Tx, receiptKey, hash string) (string, bool, error) {
+	var stored, existingJob string
+	err := tx.QueryRowContext(ctx, `SELECT payload_hash,job_id FROM question_study_requests WHERE request_key=?`, receiptKey).Scan(&stored, &existingJob)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if stored != hash {
+		return "", false, ErrConflict
+	}
+	return existingJob, true, nil
+}
+
+func loadQuestionStudyRetry(ctx context.Context, tx *sql.Tx, id string, expected int) (QuestionStudyJobInput, string, string, bool, error) {
+	var status, frozen, checkpoint string
+	var revision int
+	var started bool
+	err := tx.QueryRowContext(ctx, `SELECT status,input_snapshot_json,checkpoint_json,control_revision,remote_call_started FROM processing_jobs WHERE id=? AND job_type='question_study'`, id).Scan(&status, &frozen, &checkpoint, &revision, &started)
+	if errors.Is(err, sql.ErrNoRows) {
+		return QuestionStudyJobInput{}, "", "", false, ErrNotFound
+	}
+	if err != nil {
+		return QuestionStudyJobInput{}, "", "", false, err
+	}
+	if status != "failed" || revision != expected {
+		return QuestionStudyJobInput{}, "", "", false, ErrConflict
+	}
+	var in QuestionStudyJobInput
+	if json.Unmarshal([]byte(frozen), &in) != nil || in.Version != QuestionStudyTaskVersion || (in.Stage != "generate" && in.Stage != "review") || in.Scope.Question == nil {
+		return QuestionStudyJobInput{}, "", "", false, ErrInvalidEditorialState
+	}
+	return in, frozen, checkpoint, started, nil
+}
+
+func checkQuestionStudyRetryTurn(ctx context.Context, tx *sql.Tx, id string, in QuestionStudyJobInput) error {
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT purged=0 AND (CASE WHEN ?='review' THEN check_job_id ELSE generation_job_id END)=? FROM question_study_turns WHERE id=?`, in.Stage, id, in.TurnID).Scan(&active); err != nil {
+		return err
+	}
+	if !active {
+		return ErrConflict
+	}
+	if err := checkQuestionStudyDependencies(ctx, tx, in.TurnID, in.Config.Provider); err != nil {
+		return err
+	}
+	if err := checkQuestionStudyScope(ctx, tx, in.Scope, in.Config.Provider); err != nil {
+		return err
+	}
+	return nil
+}
+
+func restoreQuestionStudyRetryCheckpoint(id, frozen, checkpoint string, in *QuestionStudyJobInput) (QuestionStudyCheckpoint, error) {
+	var saved QuestionStudyCheckpoint
+	inputHash := fmt.Sprintf("%x", sha256.Sum256([]byte(frozen)))
+	if json.Unmarshal([]byte(checkpoint), &saved) != nil || saved.Version != in.Version || saved.JobID != id || saved.InputHash != inputHash || saved.Response == nil {
+		return QuestionStudyCheckpoint{}, ErrConflict
+	}
+	if in.OriginJobID == "" {
+		in.OriginJobID = id
+	}
+	return saved, nil
+}
+
+func estimateQuestionStudyRetry(ctx context.Context, tx *sql.Tx, started, allowUnknown bool, in *QuestionStudyJobInput) error {
+	var err error
+	if started && !allowUnknown {
+		return fmt.Errorf("%w: 远端结果未知，重发可能再次计费，需要明确确认", ErrConflict)
+	}
+	in.OriginJobID = ""
+	if in.Stage == "review" && in.Answer != nil {
+		in.Estimate, err = provider.EstimateQuestionStudyReview(in.Scope, *in.Answer)
+	} else {
+		in.Estimate, err = provider.EstimateQuestionStudy(in.Scope)
+	}
+	if err != nil {
+		return err
+	}
+	if err := freezeQuestionStudyPrice(ctx, tx, in.Config.Provider, in.Model(), in.Estimate); err != nil {
+		return err
+	}
+	return nil
+}
+
+func insertQuestionStudyRetry(ctx context.Context, tx *sql.Tx, in QuestionStudyJobInput, saved QuestionStudyCheckpoint, id, jobID, key, receiptKey, hash string) error {
+	raw, _ := json.Marshal(in)
+	restored := ""
+	if saved.Response != nil {
+		saved.JobID = jobID
+		saved.InputHash = fmt.Sprintf("%x", sha256.Sum256(raw))
+		encoded, _ := json.Marshal(saved)
+		restored = string(encoded)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,checkpoint_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'question_study',?,'question_study','queued',?,?,?,?,?,?,'study')`, jobID, in.Scope.Question.ID, "question-study:retry:"+key, string(raw), restored, in.Version, in.Config.Provider, in.Model())
+	if err != nil {
+		return err
+	}
+	if err = checkRunControl(ctx, tx, jobID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE processing_jobs SET control_revision=control_revision+1 WHERE id=?`, id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE question_study_turns SET generation_job_id=CASE WHEN ?='generate' THEN ? ELSE generation_job_id END,check_job_id=CASE WHEN ?='review' THEN ? ELSE check_job_id END,state='queued',updated_at=datetime('now') WHERE id=?`, in.Stage, jobID, in.Stage, jobID, in.TurnID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE question_study_sessions SET revision=revision+1,updated_at=datetime('now') WHERE id=(SELECT session_id FROM question_study_turns WHERE id=?)`, in.TurnID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO question_study_requests(request_key,payload_hash,turn_id,job_id)VALUES(?,?,?,?)`, receiptKey, hash, in.TurnID, jobID); err != nil {
+		return err
+	}
+	return nil
 }
 
 func checkQuestionStudySource(ctx context.Context, q reviewReader, source QuestionStudySource, name string) error {

@@ -111,24 +111,12 @@ func (s *Store) GetListeningQueue(ctx context.Context) (*models.ListeningQueue, 
 // the existing identity and position even when the caller's revision is stale.
 // Other edits require an exact revision; none delete sources or enqueue models.
 func (s *Store) ChangeListeningQueue(ctx context.Context, expected int64, change ListeningQueueChange) (*models.ListeningQueue, error) {
-	if expected < 0 || len(change.Order) > 500 || len(change.ItemID) > 200 || len(change.SourceID) > 200 || len(change.PlanID) > 200 || len(change.ExcerptID) > 200 {
-		return nil, ErrInvalidEditorialState
+	if err := validateListeningQueueChange(expected, change); err != nil {
+		return nil, err
 	}
-	var excerpt *models.LearningExcerpt
-	if change.Action == "add" && change.Mode == "excerpt" {
-		var e error
-		excerpt, e = s.GetLearningExcerpt(ctx, change.ExcerptID)
-		if e != nil {
-			return nil, e
-		}
-		if excerpt.SourceType != change.SourceType || excerpt.SourceID != change.SourceID || change.PlanID != "" || change.PlanVersion != 0 {
-			return nil, ErrInvalidEditorialState
-		}
-		if _, e = s.CheckLearningExcerpt(ctx, excerpt); e != nil {
-			return nil, e
-		}
-	} else if change.Action == "add" && change.ExcerptID != "" {
-		return nil, ErrInvalidEditorialState
+	excerpt, err := s.prepareListeningQueueExcerpt(ctx, change)
+	if err != nil {
+		return nil, err
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -139,144 +127,19 @@ func (s *Store) ChangeListeningQueue(ctx context.Context, expected int64, change
 	if err := tx.QueryRowContext(ctx, `SELECT revision FROM listening_queue_state WHERE id=1`).Scan(&revision); err != nil {
 		return nil, err
 	}
-	if change.Action == "add" {
-		var existing string
-		err := tx.QueryRowContext(ctx, `SELECT id FROM listening_queue_entries WHERE source_type=? AND source_id=? AND mode=? AND plan_id=? AND plan_version=? AND excerpt_id=?`, change.SourceType, change.SourceID, change.Mode, change.PlanID, change.PlanVersion, change.ExcerptID).Scan(&existing)
-		if err == nil {
-			tx.Rollback()
-			return s.GetListeningQueue(ctx)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
+	duplicate, err := isDuplicateListeningQueueAdd(ctx, tx, change)
+	if err != nil {
+		return nil, err
+	}
+	if duplicate {
+		tx.Rollback()
+		return s.GetListeningQueue(ctx)
 	}
 	if revision != expected {
 		return nil, ErrConflict
 	}
-	switch change.Action {
-	case "add":
-		if (change.SourceType != models.SourceEpisode && change.SourceType != models.SourceUpload) || strings.TrimSpace(change.SourceID) == "" || (change.Mode != "original" && change.Mode != "dj" && change.Mode != "excerpt") {
-			return nil, ErrInvalidEditorialState
-		}
-		if change.Mode == "original" && (change.PlanID != "" || change.PlanVersion != 0) {
-			return nil, ErrInvalidEditorialState
-		}
-		if change.Mode == "dj" && (change.PlanID == "" || change.PlanVersion < 1) {
-			return nil, ErrInvalidEditorialState
-		}
-		var title, archived, hash, status string
-		query := `SELECT title,COALESCE(archived_at,'') FROM episodes WHERE id=?`
-		if change.SourceType == models.SourceUpload {
-			query = `SELECT original_filename,COALESCE(archived_at,'') FROM uploads WHERE id=?`
-		}
-		if err := tx.QueryRowContext(ctx, query, change.SourceID).Scan(&title, &archived); errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		} else if err != nil {
-			return nil, err
-		}
-		if archived != "" {
-			return nil, fmt.Errorf("%w: 来源已归档", ErrInvalidEditorialState)
-		}
-		err := tx.QueryRowContext(ctx, `SELECT sha256,status FROM evidence_audio WHERE source_type=? AND source_id=?`, change.SourceType, change.SourceID).Scan(&hash, &status)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if change.Mode == "excerpt" && (excerpt == nil || hash != excerpt.AudioSHA256 || status != "ready") {
-			return nil, ErrConflict
-		}
-		if change.Mode == "dj" {
-			var version int
-			if err := tx.QueryRowContext(ctx, `SELECT version FROM dj_plans WHERE id=? AND source_type=? AND source_id=?`, change.PlanID, change.SourceType, change.SourceID).Scan(&version); errors.Is(err, sql.ErrNoRows) {
-				return nil, ErrNotFound
-			} else if err != nil {
-				return nil, err
-			}
-			if version != change.PlanVersion {
-				return nil, ErrConflict
-			}
-		}
-		var count, position int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(position),0)+1 FROM listening_queue_entries`).Scan(&count, &position); err != nil {
-			return nil, err
-		}
-		if count >= 500 {
-			return nil, fmt.Errorf("%w: 收听队列最多500项，请移除已听条目", ErrInvalidEditorialState)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO listening_queue_entries(id,source_type,source_id,mode,plan_id,plan_version,audio_sha256,title,position,excerpt_id)VALUES(?,?,?,?,?,?,?,?,?,?)`, uuid.NewString(), change.SourceType, change.SourceID, change.Mode, change.PlanID, change.PlanVersion, hash, title, position, change.ExcerptID); err != nil {
-			return nil, err
-		}
-	case "play":
-		item, err := scanListeningQueueItem(tx.QueryRowContext(ctx, listeningQueueRows+` WHERE q.id=?`, change.ItemID))
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		} else if err != nil {
-			return nil, err
-		}
-		if !item.Available {
-			return nil, fmt.Errorf("%w: %s", ErrInvalidEditorialState, item.Reason)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id=? WHERE id=1`, item.ID); err != nil {
-			return nil, err
-		}
-	case "remove", "move_last":
-		statement := `DELETE FROM listening_queue_entries WHERE id=?`
-		if change.Action == "move_last" {
-			statement = `UPDATE listening_queue_entries SET position=(SELECT COALESCE(MAX(position),0)+1 FROM listening_queue_entries) WHERE id=?`
-		}
-		res, err := tx.ExecContext(ctx, statement, change.ItemID)
-		if err != nil {
-			return nil, err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil, ErrNotFound
-		}
-		if change.Action == "remove" {
-			if _, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id='' WHERE current_item_id=?`, change.ItemID); err != nil {
-				return nil, err
-			}
-		}
-	case "clear":
-		if _, err := tx.ExecContext(ctx, `DELETE FROM listening_queue_entries`); err != nil {
-			return nil, err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id='' WHERE id=1`); err != nil {
-			return nil, err
-		}
-	case "stop":
-		if _, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id='' WHERE id=1`); err != nil {
-			return nil, err
-		}
-	case "autoplay":
-		if change.Autoplay == nil {
-			return nil, ErrInvalidEditorialState
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET autoplay=? WHERE id=1`, *change.Autoplay); err != nil {
-			return nil, err
-		}
-	case "reorder":
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM listening_queue_entries`).Scan(&count); err != nil {
-			return nil, err
-		}
-		if len(change.Order) != count {
-			return nil, ErrConflict
-		}
-		seen := map[string]bool{}
-		for i, id := range change.Order {
-			if seen[id] || id == "" {
-				return nil, ErrInvalidEditorialState
-			}
-			seen[id] = true
-			res, err := tx.ExecContext(ctx, `UPDATE listening_queue_entries SET position=? WHERE id=?`, i+1, id)
-			if err != nil {
-				return nil, err
-			}
-			if n, _ := res.RowsAffected(); n != 1 {
-				return nil, ErrConflict
-			}
-		}
-	default:
-		return nil, ErrInvalidEditorialState
+	if err := applyListeningQueueChange(ctx, tx, change, excerpt); err != nil {
+		return nil, err
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET revision=revision+1 WHERE id=1 AND revision=?`, expected)
 	if err != nil {
@@ -289,6 +152,215 @@ func (s *Store) ChangeListeningQueue(ctx context.Context, expected int64, change
 		return nil, err
 	}
 	return s.GetListeningQueue(ctx)
+}
+
+func validateListeningQueueChange(expected int64, change ListeningQueueChange) error {
+	if expected < 0 || len(change.Order) > 500 || len(change.ItemID) > 200 || len(change.SourceID) > 200 || len(change.PlanID) > 200 || len(change.ExcerptID) > 200 {
+		return ErrInvalidEditorialState
+	}
+	return nil
+}
+
+func (s *Store) prepareListeningQueueExcerpt(ctx context.Context, change ListeningQueueChange) (*models.LearningExcerpt, error) {
+	if change.Action != "add" {
+		return nil, nil
+	}
+	if change.Mode != "excerpt" {
+		if change.ExcerptID != "" {
+			return nil, ErrInvalidEditorialState
+		}
+		return nil, nil
+	}
+	excerpt, err := s.GetLearningExcerpt(ctx, change.ExcerptID)
+	if err != nil {
+		return nil, err
+	}
+	if excerpt.SourceType != change.SourceType || excerpt.SourceID != change.SourceID || change.PlanID != "" || change.PlanVersion != 0 {
+		return nil, ErrInvalidEditorialState
+	}
+	if _, err := s.CheckLearningExcerpt(ctx, excerpt); err != nil {
+		return nil, err
+	}
+	return excerpt, nil
+}
+
+func isDuplicateListeningQueueAdd(ctx context.Context, tx *sql.Tx, change ListeningQueueChange) (bool, error) {
+	if change.Action != "add" {
+		return false, nil
+	}
+	var existing string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM listening_queue_entries WHERE source_type=? AND source_id=? AND mode=? AND plan_id=? AND plan_version=? AND excerpt_id=?`, change.SourceType, change.SourceID, change.Mode, change.PlanID, change.PlanVersion, change.ExcerptID).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func applyListeningQueueChange(ctx context.Context, tx *sql.Tx, change ListeningQueueChange, excerpt *models.LearningExcerpt) error {
+	switch change.Action {
+	case "add":
+		return addListeningQueueItem(ctx, tx, change, excerpt)
+	case "play":
+		return playListeningQueueItem(ctx, tx, change.ItemID)
+	case "remove", "move_last":
+		return removeOrMoveListeningQueueItem(ctx, tx, change)
+	case "clear":
+		if _, err := tx.ExecContext(ctx, `DELETE FROM listening_queue_entries`); err != nil {
+			return err
+		}
+		return stopListeningQueue(ctx, tx)
+	case "stop":
+		return stopListeningQueue(ctx, tx)
+	case "autoplay":
+		if change.Autoplay == nil {
+			return ErrInvalidEditorialState
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET autoplay=? WHERE id=1`, *change.Autoplay)
+		return err
+	case "reorder":
+		return reorderListeningQueue(ctx, tx, change.Order)
+	default:
+		return ErrInvalidEditorialState
+	}
+}
+
+func validateListeningQueueAdd(change ListeningQueueChange) error {
+	if (change.SourceType != models.SourceEpisode && change.SourceType != models.SourceUpload) || strings.TrimSpace(change.SourceID) == "" || (change.Mode != "original" && change.Mode != "dj" && change.Mode != "excerpt") {
+		return ErrInvalidEditorialState
+	}
+	if change.Mode == "original" && (change.PlanID != "" || change.PlanVersion != 0) {
+		return ErrInvalidEditorialState
+	}
+	if change.Mode == "dj" && (change.PlanID == "" || change.PlanVersion < 1) {
+		return ErrInvalidEditorialState
+	}
+	return nil
+}
+
+func addListeningQueueItem(ctx context.Context, tx *sql.Tx, change ListeningQueueChange, excerpt *models.LearningExcerpt) error {
+	if err := validateListeningQueueAdd(change); err != nil {
+		return err
+	}
+	title, err := listeningQueueSourceTitle(ctx, tx, change)
+	if err != nil {
+		return err
+	}
+	var hash, status string
+	err = tx.QueryRowContext(ctx, `SELECT sha256,status FROM evidence_audio WHERE source_type=? AND source_id=?`, change.SourceType, change.SourceID).Scan(&hash, &status)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if change.Mode == "excerpt" && (excerpt == nil || hash != excerpt.AudioSHA256 || status != "ready") {
+		return ErrConflict
+	}
+	if change.Mode == "dj" {
+		if err := checkListeningQueuePlan(ctx, tx, change); err != nil {
+			return err
+		}
+	}
+	var count, position int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MAX(position),0)+1 FROM listening_queue_entries`).Scan(&count, &position); err != nil {
+		return err
+	}
+	if count >= 500 {
+		return fmt.Errorf("%w: 收听队列最多500项，请移除已听条目", ErrInvalidEditorialState)
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO listening_queue_entries(id,source_type,source_id,mode,plan_id,plan_version,audio_sha256,title,position,excerpt_id)VALUES(?,?,?,?,?,?,?,?,?,?)`, uuid.NewString(), change.SourceType, change.SourceID, change.Mode, change.PlanID, change.PlanVersion, hash, title, position, change.ExcerptID)
+	return err
+}
+
+func listeningQueueSourceTitle(ctx context.Context, tx *sql.Tx, change ListeningQueueChange) (string, error) {
+	var title, archived string
+	query := `SELECT title,COALESCE(archived_at,'') FROM episodes WHERE id=?`
+	if change.SourceType == models.SourceUpload {
+		query = `SELECT original_filename,COALESCE(archived_at,'') FROM uploads WHERE id=?`
+	}
+	if err := tx.QueryRowContext(ctx, query, change.SourceID).Scan(&title, &archived); errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	} else if err != nil {
+		return "", err
+	}
+	if archived != "" {
+		return "", fmt.Errorf("%w: 来源已归档", ErrInvalidEditorialState)
+	}
+	return title, nil
+}
+
+func checkListeningQueuePlan(ctx context.Context, tx *sql.Tx, change ListeningQueueChange) error {
+	var version int
+	if err := tx.QueryRowContext(ctx, `SELECT version FROM dj_plans WHERE id=? AND source_type=? AND source_id=?`, change.PlanID, change.SourceType, change.SourceID).Scan(&version); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if version != change.PlanVersion {
+		return ErrConflict
+	}
+	return nil
+}
+
+func playListeningQueueItem(ctx context.Context, tx *sql.Tx, itemID string) error {
+	item, err := scanListeningQueueItem(tx.QueryRowContext(ctx, listeningQueueRows+` WHERE q.id=?`, itemID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if !item.Available {
+		return fmt.Errorf("%w: %s", ErrInvalidEditorialState, item.Reason)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id=? WHERE id=1`, item.ID)
+	return err
+}
+
+func removeOrMoveListeningQueueItem(ctx context.Context, tx *sql.Tx, change ListeningQueueChange) error {
+	statement := `DELETE FROM listening_queue_entries WHERE id=?`
+	if change.Action == "move_last" {
+		statement = `UPDATE listening_queue_entries SET position=(SELECT COALESCE(MAX(position),0)+1 FROM listening_queue_entries) WHERE id=?`
+	}
+	res, err := tx.ExecContext(ctx, statement, change.ItemID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	if change.Action == "remove" {
+		if _, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id='' WHERE current_item_id=?`, change.ItemID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stopListeningQueue(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `UPDATE listening_queue_state SET current_item_id='' WHERE id=1`)
+	return err
+}
+
+func reorderListeningQueue(ctx context.Context, tx *sql.Tx, order []string) error {
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM listening_queue_entries`).Scan(&count); err != nil {
+		return err
+	}
+	if len(order) != count {
+		return ErrConflict
+	}
+	seen := map[string]bool{}
+	for i, id := range order {
+		if seen[id] || id == "" {
+			return ErrInvalidEditorialState
+		}
+		seen[id] = true
+		res, err := tx.ExecContext(ctx, `UPDATE listening_queue_entries SET position=? WHERE id=?`, i+1, id)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return ErrConflict
+		}
+	}
+	return nil
 }
 
 // CheckListeningIdentity reads availability of a current session independently

@@ -72,75 +72,9 @@ func gapParentRead(ctx context.Context, reader evidenceGapReader, kind, id strin
 	var err error
 	switch kind {
 	case "question":
-		var body, goal string
-		err = reader.QueryRowContext(ctx, `SELECT revision,body,goal FROM learning_questions WHERE id=?`, id).Scan(&revision, &body, &goal)
-		if err == nil {
-			rows, e := reader.QueryContext(ctx, `SELECT kind,object_id,version,state FROM learning_question_links WHERE question_id=? ORDER BY kind,object_id`, id)
-			if e != nil {
-				return 0, "", nil, e
-			}
-			defer rows.Close()
-			scope = body + "\x00" + goal
-			for rows.Next() {
-				var k, o, st string
-				var v int
-				if e = rows.Scan(&k, &o, &v, &st); e != nil {
-					return 0, "", nil, e
-				}
-				scope += fmt.Sprintf("|%s:%s:%d:%s", k, o, v, st)
-			}
-			if e = rows.Err(); e != nil {
-				return 0, "", nil, e
-			}
-		}
-		if err == nil {
-			rows, e := reader.QueryContext(ctx, `SELECT t.id,t.state FROM question_study_turns t JOIN question_study_sessions se ON se.id=t.session_id WHERE se.question_id=? AND t.state='insufficient' AND t.purged=0 ORDER BY t.id LIMIT 20`, id)
-			if e != nil {
-				return 0, "", nil, e
-			}
-			for rows.Next() {
-				var turn, state string
-				if e = rows.Scan(&turn, &state); e != nil {
-					rows.Close()
-					return 0, "", nil, e
-				}
-				scope += "|turn:" + turn + ":" + state
-			}
-			e = rows.Err()
-			rows.Close()
-			if e != nil {
-				return 0, "", nil, e
-			}
-		}
-		if err == nil {
-			rows, e := reader.QueryContext(ctx, `SELECT c.id,c.topic_json,c.selection_json FROM knowledge_topic_candidates c JOIN knowledge_discovery_batches b ON b.id=c.batch_id WHERE json_valid(b.input_json) AND json_extract(b.input_json,'$.learning_question.id')=? AND json_extract(b.input_json,'$.learning_question.revision')=? UNION ALL SELECT p.id,p.analysis_json,p.material_fingerprint FROM knowledge_update_proposals p WHERE p.question_id=? AND p.question_revision=? ORDER BY 1 LIMIT 20`, id, revision, id, revision)
-			if e != nil {
-				return 0, "", nil, e
-			}
-			defer rows.Close()
-			var questionMissing struct {
-				Missing []string `json:"missing"`
-			}
-			for rows.Next() {
-				var object, body, selection string
-				if e = rows.Scan(&object, &body, &selection); e != nil {
-					return 0, "", nil, e
-				}
-				scope += "|missing:" + object + ":" + body + ":" + selection
-				var model struct {
-					Missing []string `json:"missing"`
-				}
-				if json.Unmarshal([]byte(body), &model) == nil {
-					for _, v := range model.Missing {
-						questionMissing.Missing = append(questionMissing.Missing, "关联文章范围的模型建议："+v)
-					}
-				}
-			}
-			if e = rows.Err(); e != nil {
-				return 0, "", nil, e
-			}
-			encoded, _ := json.Marshal(questionMissing)
-			raw = string(encoded)
+		revision, raw, scope, err = readQuestionGapParent(ctx, reader, id)
+		if err != nil {
+			return 0, "", nil, err
 		}
 	case "candidate":
 		err = reader.QueryRowContext(ctx, `SELECT c.topic_json,c.selection_json||b.input_hash,b.input_json FROM knowledge_topic_candidates c JOIN knowledge_discovery_batches b ON b.id=c.batch_id WHERE c.id=?`, id).Scan(&raw, &scope, &dependencyInput)
@@ -159,17 +93,11 @@ func gapParentRead(ctx context.Context, reader evidenceGapReader, kind, id strin
 		return 0, "", nil, err
 	}
 	if json.Valid([]byte(dependencyInput)) {
-		var missingSource int
-		e := reader.QueryRowContext(ctx, `SELECT count(*) FROM json_tree(?) ids JOIN json_tree(?) types ON types.parent=ids.parent AND types.key='source_type' WHERE ids.key='source_id' AND ids.value!='' AND ((types.value='episode' AND NOT EXISTS(SELECT 1 FROM episodes WHERE id=ids.value)) OR (types.value='upload' AND NOT EXISTS(SELECT 1 FROM uploads WHERE id=ids.value)) OR (types.value='document' AND NOT EXISTS(SELECT 1 FROM documents WHERE id=ids.value)))`, dependencyInput, dependencyInput).Scan(&missingSource)
-		if e != nil {
-			return 0, "", nil, e
+		purged, err := gapDependenciesPurged(ctx, reader, dependencyInput)
+		if err != nil {
+			return 0, "", nil, err
 		}
-		var missingSnapshot int
-		e = reader.QueryRowContext(ctx, `SELECT count(*) FROM json_tree(?) WHERE key='snapshot_id' AND value!='' AND NOT EXISTS(SELECT 1 FROM source_snapshots WHERE id=json_tree.value AND status!='purged')`, dependencyInput).Scan(&missingSnapshot)
-		if e != nil {
-			return 0, "", nil, e
-		}
-		if missingSource > 0 || missingSnapshot > 0 {
+		if purged {
 			scope += "|dependencies-purged"
 			raw = "{}"
 		}
@@ -185,6 +113,114 @@ func gapParentRead(ctx context.Context, reader evidenceGapReader, kind, id strin
 	}
 	return revision, gapDigest(fmt.Sprintf("%d:%s:%s", revision, raw, scope)), missing.Missing, nil
 }
+
+func gapDependenciesPurged(ctx context.Context, reader evidenceGapReader, dependencyInput string) (bool, error) {
+	var missingSource int
+	e := reader.QueryRowContext(ctx, `SELECT count(*) FROM json_tree(?) ids JOIN json_tree(?) types ON types.parent=ids.parent AND types.key='source_type' WHERE ids.key='source_id' AND ids.value!='' AND ((types.value='episode' AND NOT EXISTS(SELECT 1 FROM episodes WHERE id=ids.value)) OR (types.value='upload' AND NOT EXISTS(SELECT 1 FROM uploads WHERE id=ids.value)) OR (types.value='document' AND NOT EXISTS(SELECT 1 FROM documents WHERE id=ids.value)))`, dependencyInput, dependencyInput).Scan(&missingSource)
+	if e != nil {
+		return false, e
+	}
+	var missingSnapshot int
+	e = reader.QueryRowContext(ctx, `SELECT count(*) FROM json_tree(?) WHERE key='snapshot_id' AND value!='' AND NOT EXISTS(SELECT 1 FROM source_snapshots WHERE id=json_tree.value AND status!='purged')`, dependencyInput).Scan(&missingSnapshot)
+	if e != nil {
+		return false, e
+	}
+	return missingSource > 0 || missingSnapshot > 0, nil
+}
+
+func readQuestionGapParent(ctx context.Context, reader evidenceGapReader, id string) (int, string, string, error) {
+	var revision int
+	var body, goal string
+	err := reader.QueryRowContext(ctx, `SELECT revision,body,goal FROM learning_questions WHERE id=?`, id).Scan(&revision, &body, &goal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", "", ErrNotFound
+	}
+	if err != nil {
+		return 0, "", "", err
+	}
+	scope := body + "\x00" + goal
+	if err := appendQuestionGapLinks(ctx, reader, id, &scope); err != nil {
+		return 0, "", "", err
+	}
+	if err := appendQuestionGapTurns(ctx, reader, id, &scope); err != nil {
+		return 0, "", "", err
+	}
+	raw, err := appendQuestionGapMissing(ctx, reader, id, revision, &scope)
+	return revision, raw, scope, err
+}
+
+func appendQuestionGapLinks(ctx context.Context, reader evidenceGapReader, id string, scope *string) error {
+	rows, e := reader.QueryContext(ctx, `SELECT kind,object_id,version,state FROM learning_question_links WHERE question_id=? ORDER BY kind,object_id`, id)
+	if e != nil {
+		return e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, o, st string
+		var v int
+		if e = rows.Scan(&k, &o, &v, &st); e != nil {
+			return e
+		}
+		*scope += fmt.Sprintf("|%s:%s:%d:%s", k, o, v, st)
+	}
+	if e = rows.Err(); e != nil {
+		return e
+	}
+	return nil
+}
+
+func appendQuestionGapTurns(ctx context.Context, reader evidenceGapReader, id string, scope *string) error {
+	rows, e := reader.QueryContext(ctx, `SELECT t.id,t.state FROM question_study_turns t JOIN question_study_sessions se ON se.id=t.session_id WHERE se.question_id=? AND t.state='insufficient' AND t.purged=0 ORDER BY t.id LIMIT 20`, id)
+	if e != nil {
+		return e
+	}
+	for rows.Next() {
+		var turn, state string
+		if e = rows.Scan(&turn, &state); e != nil {
+			rows.Close()
+			return e
+		}
+		*scope += "|turn:" + turn + ":" + state
+	}
+	e = rows.Err()
+	rows.Close()
+	if e != nil {
+		return e
+	}
+	return nil
+}
+
+func appendQuestionGapMissing(ctx context.Context, reader evidenceGapReader, id string, revision int, scope *string) (string, error) {
+	rows, e := reader.QueryContext(ctx, `SELECT c.id,c.topic_json,c.selection_json FROM knowledge_topic_candidates c JOIN knowledge_discovery_batches b ON b.id=c.batch_id WHERE json_valid(b.input_json) AND json_extract(b.input_json,'$.learning_question.id')=? AND json_extract(b.input_json,'$.learning_question.revision')=? UNION ALL SELECT p.id,p.analysis_json,p.material_fingerprint FROM knowledge_update_proposals p WHERE p.question_id=? AND p.question_revision=? ORDER BY 1 LIMIT 20`, id, revision, id, revision)
+	if e != nil {
+		return "", e
+	}
+	defer rows.Close()
+	var questionMissing struct {
+		Missing []string `json:"missing"`
+	}
+	for rows.Next() {
+		var object, body, selection string
+		if e = rows.Scan(&object, &body, &selection); e != nil {
+			return "", e
+		}
+		*scope += "|missing:" + object + ":" + body + ":" + selection
+		var model struct {
+			Missing []string `json:"missing"`
+		}
+		if json.Unmarshal([]byte(body), &model) == nil {
+			for _, v := range model.Missing {
+				questionMissing.Missing = append(questionMissing.Missing, "关联文章范围的模型建议："+v)
+			}
+		}
+	}
+	if e = rows.Err(); e != nil {
+		return "", e
+	}
+	encoded, _ := json.Marshal(questionMissing)
+	return string(encoded), nil
+}
+
 func gapKind(text string) string {
 	for _, v := range []struct{ word, kind string }{{"反例", "counterexample"}, {"例子", "example"}, {"条件", "condition"}, {"比较", "comparison"}, {"实践", "practice"}} {
 		if strings.Contains(text, v.word) {
@@ -384,16 +420,7 @@ func (s *Store) findEvidenceGapCandidates(ctx context.Context, kind, id, gapID, 
 	if err != nil {
 		return EvidenceGapCandidates{}, err
 	}
-	found := false
-	for _, g := range gaps {
-		if g.ID == gapID && (allowExpired || g.State != "expired") {
-			found = true
-			if text == "" {
-				text = g.Explanation
-			}
-			break
-		}
-	}
+	text, found := evidenceGapQueryText(gaps, gapID, text, allowExpired)
 	if !found {
 		return EvidenceGapCandidates{}, ErrNotFound
 	}
@@ -410,116 +437,168 @@ func (s *Store) findEvidenceGapCandidates(ctx context.Context, kind, id, gapID, 
 		}
 	}
 	for _, hit := range result.Hits {
-		if hit.SnapshotID == "" && hit.SourceID != "" {
-			snapKind := models.SnapshotKindAudio
-			if hit.SourceType == "document" {
-				snapKind = models.SnapshotKindDocument
-			}
-			snapshot, e := s.getSourceSnapshotByUniqueKey(ctx, models.SourceType(hit.SourceType), hit.SourceID, snapKind, hit.Revision)
-			if e == nil && snapshot.Status != models.SnapshotPurged {
-				hit.SnapshotID = snapshot.ID
-			}
-		}
-		c := EvidenceGapCandidate{KnowledgeSearchHit: hit, Href: "/knowledge/search?q=" + url.QueryEscape(text)}
-		for _, l := range links {
-			if l.State == "confirmed" && (l.SourceID != "" && l.SourceType == hit.SourceType && l.SourceID == hit.SourceID || l.ObjectID == hit.ObjectID || hit.SnapshotID != "" && l.ObjectID == hit.SnapshotID) {
-				c.AlreadyLinked = true
-			}
-		}
-		if hit.Kind == "understanding" {
-			u, e := s.GetUnderstandingSnapshot(ctx, hit.ObjectID)
-			if e != nil {
-				return out, e
-			}
-			c.Href = "/questions/" + u.QuestionID + "/understandings"
-			c.Limitation = "个人理解快照；关联不会改变其模型外发权限"
-		}
-		if hit.SnapshotID != "" {
-			snap, segs, docs, e := s.SnapshotContent(ctx, hit.SnapshotID)
-			if e != nil {
-				c.Limitation = "冻结材料不可用"
-			} else if snap.Kind == models.SnapshotKindAudio {
-				matched := false
-				for _, seg := range segs {
-					if seg.ID == hit.SegmentID {
-						c.Start, c.End = seg.Start, seg.End
-						matched = true
-						break
-					}
-				}
-				if matched && c.Start < c.End {
-					a, e := s.SnapshotAudioIdentity(ctx, snap.ID)
-					c.Playable = e == nil && a.Status == models.AudioPlayable
-				}
-				if !c.Playable {
-					c.Limitation = "原音身份不匹配或实际片段不可用"
-				}
-				c.Href = "/evidence/" + snap.ID
-			} else {
-				c.Href = "/evidence/" + snap.ID
-				if len(docs) == 0 {
-					c.Limitation = "文档段落不可用"
-				}
-			}
-		} else if hit.SourceType == "episode" || hit.SourceType == "upload" {
-			c.RequiresProcessing = true
-			c.Limitation = "需要先处理并形成真实快照；本次不会自动处理"
+		c, err := s.buildEvidenceGapCandidate(ctx, hit, links, text)
+		if err != nil {
+			return out, err
 		}
 		out.Candidates = append(out.Candidates, c)
 	}
 	if len(out.Candidates) < 20 {
-		rows, e := s.DB.QueryContext(ctx, `SELECT source_type,source_id,title FROM (SELECT 'episode' source_type,id source_id,title,created_at FROM episodes WHERE COALESCE(current_transcript_version,0)=0 AND archived_at IS NULL UNION ALL SELECT 'upload',id,original_filename,created_at FROM uploads WHERE COALESCE(current_transcript_version,0)=0 AND archived_at IS NULL) WHERE instr(lower(title),lower(?))>0 ORDER BY created_at DESC,source_type,source_id LIMIT 20`, text)
-		sources := []KnowledgeSearchSource{}
-		if e == nil {
-			for rows.Next() {
-				var src KnowledgeSearchSource
-				if e = rows.Scan(&src.SourceType, &src.SourceID, &src.Title); e != nil {
-					break
-				}
-				sources = append(sources, src)
-			}
-			if e == nil {
-				e = rows.Err()
-			}
-			rows.Close()
-		}
-		if e != nil {
-			return out, e
-		}
-		seen := map[string]bool{}
-		for _, c := range out.Candidates {
-			seen[c.SourceType+":"+c.SourceID] = true
-		}
-		for _, src := range sources {
-			if len(out.Candidates) >= 20 {
-				break
-			}
-			if seen[src.SourceType+":"+src.SourceID] || src.SourceType == "document" {
-				continue
-			}
-			var version int
-			table := questionSourceTable(src.SourceType)
-			if table == "" {
-				continue
-			}
-			if e = s.DB.QueryRowContext(ctx, `SELECT COALESCE(current_transcript_version,0) FROM `+table+` WHERE id=?`, src.SourceID).Scan(&version); e != nil {
-				return out, e
-			}
-			if version > 0 {
-				continue
-			}
-			c := EvidenceGapCandidate{KnowledgeSearchHit: KnowledgeSearchHit{Key: "source_metadata:" + src.SourceType + ":" + src.SourceID, Kind: "source_metadata", ObjectID: src.SourceID, SourceType: src.SourceType, SourceID: src.SourceID, Title: src.Title, Reason: "来源标题匹配；正文尚未处理，未检验内容"}, RequiresProcessing: true, Limitation: "需要先处理；本次不会自动转录、生成DJ或调用模型", Href: "/sources/" + url.PathEscape(src.SourceType) + "/" + url.PathEscape(src.SourceID)}
-			for _, l := range links {
-				if l.State == "confirmed" && l.SourceType == src.SourceType && l.SourceID == src.SourceID {
-					c.AlreadyLinked = true
-				}
-			}
-			out.Candidates = append(out.Candidates, c)
-			out.Method = result.Method + "+source_titles"
-			seen[src.SourceType+":"+src.SourceID] = true
+		if err := s.appendEvidenceGapTitleCandidates(ctx, &out, links, text); err != nil {
+			return out, err
 		}
 	}
 	return out, nil
+}
+
+func evidenceGapQueryText(gaps []EvidenceGap, gapID, text string, allowExpired bool) (string, bool) {
+	for _, g := range gaps {
+		if g.ID == gapID && (allowExpired || g.State != "expired") {
+			if text == "" {
+				text = g.Explanation
+			}
+			return text, true
+		}
+	}
+	return text, false
+}
+
+func (s *Store) buildEvidenceGapCandidate(ctx context.Context, hit KnowledgeSearchHit, links []LearningQuestionRelation, text string) (EvidenceGapCandidate, error) {
+	hit.SnapshotID = s.resolveEvidenceGapHitSnapshot(ctx, hit)
+	c := EvidenceGapCandidate{KnowledgeSearchHit: hit, Href: "/knowledge/search?q=" + url.QueryEscape(text), AlreadyLinked: evidenceGapHitLinked(hit, links)}
+	if hit.Kind == "understanding" {
+		u, e := s.GetUnderstandingSnapshot(ctx, hit.ObjectID)
+		if e != nil {
+			return c, e
+		}
+		c.Href = "/questions/" + u.QuestionID + "/understandings"
+		c.Limitation = "个人理解快照；关联不会改变其模型外发权限"
+	}
+	if hit.SnapshotID != "" {
+		s.applyEvidenceGapSnapshot(ctx, &c)
+	} else if hit.SourceType == "episode" || hit.SourceType == "upload" {
+		c.RequiresProcessing = true
+		c.Limitation = "需要先处理并形成真实快照；本次不会自动处理"
+	}
+	return c, nil
+}
+
+func (s *Store) resolveEvidenceGapHitSnapshot(ctx context.Context, hit KnowledgeSearchHit) string {
+	if hit.SnapshotID == "" && hit.SourceID != "" {
+		snapKind := models.SnapshotKindAudio
+		if hit.SourceType == "document" {
+			snapKind = models.SnapshotKindDocument
+		}
+		snapshot, e := s.getSourceSnapshotByUniqueKey(ctx, models.SourceType(hit.SourceType), hit.SourceID, snapKind, hit.Revision)
+		if e == nil && snapshot.Status != models.SnapshotPurged {
+			return snapshot.ID
+		}
+	}
+	return hit.SnapshotID
+}
+
+func evidenceGapHitLinked(hit KnowledgeSearchHit, links []LearningQuestionRelation) bool {
+	for _, l := range links {
+		if l.State == "confirmed" && (l.SourceID != "" && l.SourceType == hit.SourceType && l.SourceID == hit.SourceID || l.ObjectID == hit.ObjectID || hit.SnapshotID != "" && l.ObjectID == hit.SnapshotID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) applyEvidenceGapSnapshot(ctx context.Context, c *EvidenceGapCandidate) {
+	snap, segs, docs, err := s.SnapshotContent(ctx, c.SnapshotID)
+	if err != nil {
+		c.Limitation = "冻结材料不可用"
+		return
+	}
+	c.Href = "/evidence/" + snap.ID
+	if snap.Kind == models.SnapshotKindAudio {
+		s.applyEvidenceGapAudio(ctx, c, snap.ID, segs)
+	} else if len(docs) == 0 {
+		c.Limitation = "文档段落不可用"
+	}
+}
+
+func (s *Store) applyEvidenceGapAudio(ctx context.Context, c *EvidenceGapCandidate, snapshotID string, segs []provider.Segment) {
+	matched := false
+	for _, seg := range segs {
+		if seg.ID == c.SegmentID {
+			c.Start, c.End = seg.Start, seg.End
+			matched = true
+			break
+		}
+	}
+	if matched && c.Start < c.End {
+		a, e := s.SnapshotAudioIdentity(ctx, snapshotID)
+		c.Playable = e == nil && a.Status == models.AudioPlayable
+	}
+	if !c.Playable {
+		c.Limitation = "原音身份不匹配或实际片段不可用"
+	}
+}
+
+func (s *Store) evidenceGapTitleSources(ctx context.Context, text string) ([]KnowledgeSearchSource, error) {
+	rows, e := s.DB.QueryContext(ctx, `SELECT source_type,source_id,title FROM (SELECT 'episode' source_type,id source_id,title,created_at FROM episodes WHERE COALESCE(current_transcript_version,0)=0 AND archived_at IS NULL UNION ALL SELECT 'upload',id,original_filename,created_at FROM uploads WHERE COALESCE(current_transcript_version,0)=0 AND archived_at IS NULL) WHERE instr(lower(title),lower(?))>0 ORDER BY created_at DESC,source_type,source_id LIMIT 20`, text)
+	sources := []KnowledgeSearchSource{}
+	if e == nil {
+		for rows.Next() {
+			var src KnowledgeSearchSource
+			if e = rows.Scan(&src.SourceType, &src.SourceID, &src.Title); e != nil {
+				break
+			}
+			sources = append(sources, src)
+		}
+		if e == nil {
+			e = rows.Err()
+		}
+		rows.Close()
+	}
+	if e != nil {
+		return nil, e
+	}
+	return sources, nil
+}
+
+func (s *Store) appendEvidenceGapTitleCandidates(ctx context.Context, out *EvidenceGapCandidates, links []LearningQuestionRelation, text string) error {
+	sources, err := s.evidenceGapTitleSources(ctx, text)
+	if err != nil {
+		return err
+	}
+	method := out.Method + "+source_titles"
+	seen := map[string]bool{}
+	for _, c := range out.Candidates {
+		seen[c.SourceType+":"+c.SourceID] = true
+	}
+	for _, src := range sources {
+		if len(out.Candidates) >= 20 {
+			break
+		}
+		if seen[src.SourceType+":"+src.SourceID] || src.SourceType == "document" {
+			continue
+		}
+		var version int
+		table := questionSourceTable(src.SourceType)
+		if table == "" {
+			continue
+		}
+		if e := s.DB.QueryRowContext(ctx, `SELECT COALESCE(current_transcript_version,0) FROM `+table+` WHERE id=?`, src.SourceID).Scan(&version); e != nil {
+			return e
+		}
+		if version > 0 {
+			continue
+		}
+		c := EvidenceGapCandidate{KnowledgeSearchHit: KnowledgeSearchHit{Key: "source_metadata:" + src.SourceType + ":" + src.SourceID, Kind: "source_metadata", ObjectID: src.SourceID, SourceType: src.SourceType, SourceID: src.SourceID, Title: src.Title, Reason: "来源标题匹配；正文尚未处理，未检验内容"}, RequiresProcessing: true, Limitation: "需要先处理；本次不会自动转录、生成DJ或调用模型", Href: "/sources/" + url.PathEscape(src.SourceType) + "/" + url.PathEscape(src.SourceID)}
+		for _, l := range links {
+			if l.State == "confirmed" && l.SourceType == src.SourceType && l.SourceID == src.SourceID {
+				c.AlreadyLinked = true
+			}
+		}
+		out.Candidates = append(out.Candidates, c)
+		out.Method = method
+		seen[src.SourceType+":"+src.SourceID] = true
+	}
+	return nil
 }
 
 // ConfirmEvidenceGapCandidate re-resolves a current local hit and delegates to

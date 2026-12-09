@@ -173,26 +173,8 @@ func (s *Store) BuildKnowledgeDiscoveryRequest(ctx context.Context, profile, nam
 		return base, 0, "", e
 	}
 	if scope.QuestionID != "" {
-		scope.Question, err = s.FreezeLearningQuestion(ctx, scope.QuestionID, automatic)
-		if err != nil {
+		if err := s.freezeDiscoveryQuestion(ctx, &base, &scope, automatic, &latest); err != nil {
 			return base, 0, "", err
-		}
-		if scope.ExpectedQuestionRevision > 0 && scope.Question.Revision != scope.ExpectedQuestionRevision {
-			return base, 0, "", ErrConflict
-		}
-		base.Question = scope.Question
-		latestQuestion, e := s.GetLearningQuestion(ctx, scope.QuestionID)
-		if e != nil {
-			return base, 0, "", e
-		}
-		latest = latestQuestion.UpdatedAt
-		clause, args := questionMaterialFilter(scope.Question)
-		var changed string
-		if e = s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(d.updated_at),'') FROM knowledge_search_docs d WHERE d.kind IN ('keypoint','source_note','owner_reflection','understanding') AND `+clause, args...).Scan(&changed); e != nil {
-			return base, 0, "", e
-		}
-		if changed > latest {
-			latest = changed
 		}
 	}
 	base.Materials = nil
@@ -202,79 +184,12 @@ func (s *Store) BuildKnowledgeDiscoveryRequest(ctx context.Context, profile, nam
 	if len(scope.MaterialIDs) > 20 || scope.HistoryCursor < 0 {
 		return base, 0, "", ErrInvalidEditorialState
 	}
-	cursor := int64(0)
-	if automatic && scope.QuestionID == "" {
-		err = s.DB.QueryRowContext(ctx, `SELECT last_seq FROM knowledge_discovery_cursors WHERE profile_id=?`, profile).Scan(&cursor)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return base, 0, "", err
-		}
+	ids, last, err := s.discoveryMaterialIDs(ctx, profile, name, scope, automatic)
+	if err != nil {
+		return base, 0, "", err
 	}
-	ids := append([]string(nil), scope.MaterialIDs...)
-	last := cursor
-	if scope.QuestionID == "" && (scope.ExploreHistory || automatic) {
-		start := cursor
-		if scope.ExploreHistory {
-			start = scope.HistoryCursor
-		}
-		rows, err := s.DB.QueryContext(ctx, `SELECT seq,material_id FROM knowledge_learning_changes WHERE seq>? ORDER BY seq LIMIT 20`, start)
-		if err != nil {
-			return base, 0, "", err
-		}
-		for rows.Next() {
-			var seq int64
-			var id string
-			if err := rows.Scan(&seq, &id); err != nil {
-				rows.Close()
-				return base, 0, "", err
-			}
-			ids = append(ids, id)
-			last = seq
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return base, 0, "", err
-		}
-	} else if len(ids) == 0 {
-		query := scopeQuery(scope)
-		if scope.Question != nil {
-			query.Recall, query.MetadataOnly = true, true
-			query.SendProvider, query.RecallProfileID = name, profile
-			query.PerPage = 200
-		}
-		result, err := s.SearchKnowledge(ctx, query)
-		if err != nil {
-			return base, 0, "", err
-		}
-		for _, hit := range result.Hits {
-			ids = append(ids, hit.ObjectID)
-		}
-		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM knowledge_learning_changes`).Scan(&last); err != nil {
-			return base, 0, "", err
-		}
-	}
-	seen := map[string]bool{}
-	for _, id := range ids {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		m, err := s.knowledgeMaterial(ctx, profile, name, id)
-		if err != nil {
-			return base, 0, "", err
-		}
-		if m == nil {
-			continue
-		}
-		allowed, err := s.scopeAllows(ctx, scope, *m)
-		if err != nil {
-			return base, 0, "", err
-		}
-		if !allowed {
-			continue
-		}
-		m.RetrievalReason = "发现种子：当前范围内新增、修改或选定的学习材料"
-		base.Materials = append(base.Materials, *m)
+	if err := s.appendDiscoveryMaterials(ctx, profile, name, scope, ids, &base); err != nil {
+		return base, 0, "", err
 	}
 	candidates := base.Materials
 	base.Materials = boundKnowledgeMaterials(candidates, 20)
@@ -289,6 +204,121 @@ func (s *Store) BuildKnowledgeDiscoveryRequest(ctx context.Context, profile, nam
 	}
 	return base, last, latest, nil
 }
+
+func (s *Store) freezeDiscoveryQuestion(ctx context.Context, base *provider.KnowledgeArticleRequest, scope *KnowledgeScope, automatic bool, latest *string) error {
+	question, err := s.FreezeLearningQuestion(ctx, scope.QuestionID, automatic)
+	if err != nil {
+		return err
+	}
+	if scope.ExpectedQuestionRevision > 0 && question.Revision != scope.ExpectedQuestionRevision {
+		return ErrConflict
+	}
+	base.Question = question
+	scope.Question = question
+	latestQuestion, e := s.GetLearningQuestion(ctx, scope.QuestionID)
+	if e != nil {
+		return e
+	}
+	*latest = latestQuestion.UpdatedAt
+	clause, args := questionMaterialFilter(scope.Question)
+	var changed string
+	if e = s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(d.updated_at),'') FROM knowledge_search_docs d WHERE d.kind IN ('keypoint','source_note','owner_reflection','understanding') AND `+clause, args...).Scan(&changed); e != nil {
+		return e
+	}
+	if changed > *latest {
+		*latest = changed
+	}
+	return nil
+}
+
+func (s *Store) discoveryMaterialIDs(ctx context.Context, profile, name string, scope KnowledgeScope, automatic bool) ([]string, int64, error) {
+	cursor := int64(0)
+	if automatic && scope.QuestionID == "" {
+		err := s.DB.QueryRowContext(ctx, `SELECT last_seq FROM knowledge_discovery_cursors WHERE profile_id=?`, profile).Scan(&cursor)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, 0, err
+		}
+	}
+	ids := append([]string(nil), scope.MaterialIDs...)
+	last := cursor
+	if scope.QuestionID == "" && (scope.ExploreHistory || automatic) {
+		start := cursor
+		if scope.ExploreHistory {
+			start = scope.HistoryCursor
+		}
+		return s.discoveryChangedMaterialIDs(ctx, start, ids, last)
+	}
+	if len(ids) == 0 {
+		query := scopeQuery(scope)
+		if scope.Question != nil {
+			query.Recall, query.MetadataOnly = true, true
+			query.SendProvider, query.RecallProfileID = name, profile
+			query.PerPage = 200
+		}
+		result, err := s.SearchKnowledge(ctx, query)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, hit := range result.Hits {
+			ids = append(ids, hit.ObjectID)
+		}
+		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM knowledge_learning_changes`).Scan(&last); err != nil {
+			return nil, 0, err
+		}
+	}
+	return ids, last, nil
+}
+
+func (s *Store) discoveryChangedMaterialIDs(ctx context.Context, start int64, ids []string, last int64) ([]string, int64, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT seq,material_id FROM knowledge_learning_changes WHERE seq>? ORDER BY seq LIMIT 20`, start)
+	if err != nil {
+		return nil, 0, err
+	}
+	for rows.Next() {
+		var seq int64
+		var id string
+		if err := rows.Scan(&seq, &id); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		ids = append(ids, id)
+		last = seq
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+	return ids, last, nil
+}
+
+func (s *Store) appendDiscoveryMaterials(ctx context.Context, profile, name string, scope KnowledgeScope, ids []string, base *provider.KnowledgeArticleRequest) error {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		m, err := s.knowledgeMaterial(ctx, profile, name, id)
+		if err != nil {
+			return err
+		}
+		if m == nil {
+			continue
+		}
+		allowed, err := s.scopeAllows(ctx, scope, *m)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			continue
+		}
+		m.RetrievalReason = "发现种子：当前范围内新增、修改或选定的学习材料"
+		base.Materials = append(base.Materials, *m)
+	}
+	return nil
+}
+
 func boundKnowledgeMaterials(materials []provider.KnowledgeMaterial, limit int) []provider.KnowledgeMaterial {
 	var out []provider.KnowledgeMaterial
 	size := 0

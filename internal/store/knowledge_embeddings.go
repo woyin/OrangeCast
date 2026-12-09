@@ -333,40 +333,88 @@ func (s *Store) adoptKnowledgeEmbeddings(ctx context.Context, id string, windows
 	if err != nil {
 		return 0, err
 	}
-	if len(windows) < 1 || len(windows) > provider.EmbeddingMaxBatch || result == nil || len(result.Vectors) != len(windows) || result.Model != cfg.Model || result.Dimensions != cfg.Dimensions {
-		return 0, ErrInvalidEditorialState
-	}
-	vectors := make([][]byte, len(windows))
-	seen := map[string]bool{}
-	for i, vec := range result.Vectors {
-		key := fmt.Sprintf("%s:%d", windows[i].DocKey, windows[i].WindowNo)
-		if len(vec) != cfg.Dimensions || seen[key] {
-			return 0, ErrInvalidEditorialState
-		}
-		seen[key] = true
-		var norm float64
-		var maxAbs float32
-		for _, v := range vec {
-			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-				return 0, ErrInvalidEditorialState
-			}
-			norm += float64(v) * float64(v)
-			if a := float32(math.Abs(float64(v))); a > maxAbs {
-				maxAbs = a
-			}
-		}
-		if math.Abs(norm-1) > .0001 {
-			return 0, ErrInvalidEditorialState
-		}
-		// Adopt the versioned compact payload: 4x fewer stored bytes and no
-		// quantize pass on later loads. Rows written earlier stay readable.
-		vectors[i] = encodeStoredSemanticVector(vec, maxAbs)
+	vectors, err := encodeKnowledgeEmbeddingBatch(cfg, windows, result)
+	if err != nil {
+		return 0, err
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
+	revision, err := checkEmbeddingAdoptionCapacity(ctx, tx, id, cfg, windows, jobID)
+	if err != nil {
+		return 0, err
+	}
+	adopted := 0
+	for i, window := range windows {
+		ok, err := adoptEmbeddingWindow(ctx, tx, id, cfg, revision, window, vectors[i])
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			adopted++
+		}
+	}
+	if jobID != "" {
+		if err := completeEmbeddingAdoptionJob(ctx, tx, jobID, adopted, len(windows)-adopted); err != nil {
+			return 0, err
+		}
+	}
+	if adopted > 0 {
+		if _, err = tx.ExecContext(ctx, `UPDATE knowledge_embedding_state SET index_epoch=index_epoch+1 WHERE id=1`); err != nil {
+			return 0, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+	return adopted, nil
+}
+
+func encodeKnowledgeEmbeddingBatch(cfg *KnowledgeEmbeddingConfig, windows []EmbeddingWindow, result *provider.EmbeddingResult) ([][]byte, error) {
+	if len(windows) < 1 || len(windows) > provider.EmbeddingMaxBatch || result == nil || len(result.Vectors) != len(windows) || result.Model != cfg.Model || result.Dimensions != cfg.Dimensions {
+		return nil, ErrInvalidEditorialState
+	}
+	vectors := make([][]byte, len(windows))
+	seen := map[string]bool{}
+	for i, vec := range result.Vectors {
+		key := fmt.Sprintf("%s:%d", windows[i].DocKey, windows[i].WindowNo)
+		if len(vec) != cfg.Dimensions || seen[key] {
+			return nil, ErrInvalidEditorialState
+		}
+		seen[key] = true
+		encoded, err := encodeAdoptedEmbeddingVector(vec)
+		if err != nil {
+			return nil, err
+		}
+		vectors[i] = encoded
+	}
+	return vectors, nil
+}
+
+func encodeAdoptedEmbeddingVector(vec []float32) ([]byte, error) {
+	var norm float64
+	var maxAbs float32
+	for _, v := range vec {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return nil, ErrInvalidEditorialState
+		}
+		norm += float64(v) * float64(v)
+		if a := float32(math.Abs(float64(v))); a > maxAbs {
+			maxAbs = a
+		}
+	}
+	if math.Abs(norm-1) > .0001 {
+		return nil, ErrInvalidEditorialState
+	}
+	// Adopt the versioned compact payload: 4x fewer stored bytes and no
+	// quantize pass on later loads. Rows written earlier stay readable.
+	return encodeStoredSemanticVector(vec, maxAbs), nil
+}
+
+func checkEmbeddingAdoptionCapacity(ctx context.Context, tx *sql.Tx, id string, cfg *KnowledgeEmbeddingConfig, windows []EmbeddingWindow, jobID string) (int, error) {
+	var err error
 	if jobID != "" {
 		if err = checkRunControl(ctx, tx, jobID); err != nil {
 			return 0, err
@@ -397,67 +445,68 @@ func (s *Store) adoptKnowledgeEmbeddings(ctx context.Context, id string, windows
 	if count+missing > cfg.WindowCapacity {
 		return 0, ErrInvalidEditorialState
 	}
-	adopted := 0
-	for i, window := range windows {
-		if window.ScopeRevision != revision {
-			return 0, ErrConflict
-		}
-		args := embeddingSQLArgs(cfg)
-		args = append(args, sql.Named("key", window.DocKey))
-		var doc embeddingDocument
-		err = tx.QueryRowContext(ctx, `SELECT d.key,d.revision,d.title,d.body,d.kind,d.object_id,d.source_type,d.source_id FROM knowledge_search_docs d WHERE d.key=:key AND `+embeddingDocumentQualified(), args...).Scan(&doc.key, &doc.revision, &doc.title, &doc.body, &doc.kind, &doc.objectID, &doc.sourceType, &doc.sourceID)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return 0, err
-		}
-		matches, e := embeddingSourcesMatch(ctx, tx, doc, window.Sources)
-		if e != nil {
-			return 0, e
-		}
-		if !matches {
-			continue
-		}
-		current, err := embeddingWindowsProfile(doc.key, doc.revision, doc.title, doc.body, revision, cfg.Profile)
-		if err != nil || window.WindowNo < 0 || window.WindowNo >= len(current) || current[window.WindowNo].ContentHash != window.ContentHash || current[window.WindowNo].Input != window.Input || window.Revision != doc.revision {
-			continue
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO knowledge_embedding_vectors(config_id,doc_key,window_no,revision,content_hash,dimensions,vector)VALUES(?,?,?,?,?,?,?) ON CONFLICT(config_id,doc_key,window_no) DO UPDATE SET revision=excluded.revision,content_hash=excluded.content_hash,dimensions=excluded.dimensions,vector=excluded.vector,created_at=datetime('now')`, id, window.DocKey, window.WindowNo, window.Revision, window.ContentHash, cfg.Dimensions, vectors[i])
-		if err != nil {
-			return 0, err
-		}
-		adopted++
-		var stored int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_embedding_vectors WHERE config_id=? AND doc_key=? AND revision=? AND dimensions=?`, id, window.DocKey, doc.revision, cfg.Dimensions).Scan(&stored); err != nil {
-			return 0, err
-		}
-		if stored == len(current) {
-			if _, err = tx.ExecContext(ctx, `DELETE FROM knowledge_embedding_events WHERE config_id=? AND doc_key=?`, id, window.DocKey); err != nil {
-				return 0, err
-			}
+	return revision, nil
+}
+
+func adoptEmbeddingWindow(ctx context.Context, tx *sql.Tx, id string, cfg *KnowledgeEmbeddingConfig, revision int, window EmbeddingWindow, vector []byte) (bool, error) {
+	if window.ScopeRevision != revision {
+		return false, ErrConflict
+	}
+	args := embeddingSQLArgs(cfg)
+	args = append(args, sql.Named("key", window.DocKey))
+	var doc embeddingDocument
+	err := tx.QueryRowContext(ctx, `SELECT d.key,d.revision,d.title,d.body,d.kind,d.object_id,d.source_type,d.source_id FROM knowledge_search_docs d WHERE d.key=:key AND `+embeddingDocumentQualified(), args...).Scan(&doc.key, &doc.revision, &doc.title, &doc.body, &doc.kind, &doc.objectID, &doc.sourceType, &doc.sourceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	matches, e := embeddingSourcesMatch(ctx, tx, doc, window.Sources)
+	if e != nil {
+		return false, e
+	}
+	if !matches {
+		return false, nil
+	}
+	current, err := embeddingWindowsProfile(doc.key, doc.revision, doc.title, doc.body, revision, cfg.Profile)
+	if err != nil || window.WindowNo < 0 || window.WindowNo >= len(current) || current[window.WindowNo].ContentHash != window.ContentHash || current[window.WindowNo].Input != window.Input || window.Revision != doc.revision {
+		return false, nil
+	}
+	if err := storeAdoptedEmbeddingWindow(ctx, tx, id, cfg.Dimensions, window, vector, len(current)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func storeAdoptedEmbeddingWindow(ctx context.Context, tx *sql.Tx, id string, dimensions int, window EmbeddingWindow, vector []byte, windowCount int) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO knowledge_embedding_vectors(config_id,doc_key,window_no,revision,content_hash,dimensions,vector)VALUES(?,?,?,?,?,?,?) ON CONFLICT(config_id,doc_key,window_no) DO UPDATE SET revision=excluded.revision,content_hash=excluded.content_hash,dimensions=excluded.dimensions,vector=excluded.vector,created_at=datetime('now')`, id, window.DocKey, window.WindowNo, window.Revision, window.ContentHash, dimensions, vector)
+	if err != nil {
+		return err
+	}
+	var stored int
+	if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_embedding_vectors WHERE config_id=? AND doc_key=? AND revision=? AND dimensions=?`, id, window.DocKey, window.Revision, dimensions).Scan(&stored); err != nil {
+		return err
+	}
+	if stored == windowCount {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM knowledge_embedding_events WHERE config_id=? AND doc_key=?`, id, window.DocKey); err != nil {
+			return err
 		}
 	}
-	if jobID != "" {
-		raw := fmt.Sprintf(`{"adopted":%d,"discarded":%d}`, adopted, len(windows)-adopted)
-		updated, e := tx.ExecContext(ctx, `UPDATE processing_jobs SET result_json=?,result_state='complete',updated_at=datetime('now') WHERE id=? AND status IN('running','queued') AND result_state!='complete'`, raw, jobID)
-		if e != nil {
-			return 0, e
-		}
-		n, _ := updated.RowsAffected()
-		if n != 1 {
-			return 0, ErrConflict
-		}
+	return nil
+}
+
+func completeEmbeddingAdoptionJob(ctx context.Context, tx *sql.Tx, jobID string, adopted, discarded int) error {
+	raw := fmt.Sprintf(`{"adopted":%d,"discarded":%d}`, adopted, discarded)
+	updated, e := tx.ExecContext(ctx, `UPDATE processing_jobs SET result_json=?,result_state='complete',updated_at=datetime('now') WHERE id=? AND status IN('running','queued') AND result_state!='complete'`, raw, jobID)
+	if e != nil {
+		return e
 	}
-	if adopted > 0 {
-		if _, err = tx.ExecContext(ctx, `UPDATE knowledge_embedding_state SET index_epoch=index_epoch+1 WHERE id=1`); err != nil {
-			return 0, err
-		}
+	n, _ := updated.RowsAffected()
+	if n != 1 {
+		return ErrConflict
 	}
-	if err = tx.Commit(); err != nil {
-		return 0, err
-	}
-	return adopted, nil
+	return nil
 }
 
 // KnowledgeEmbeddingStatus 读取索引状态，不启动增量任务。

@@ -516,27 +516,9 @@ func (s *Store) retrieveHybrid(ctx context.Context, req KnowledgeRetrieveQuery, 
 		}
 		return KnowledgeRetrieveResult{KnowledgeSearchResult: lexical, Method: "fts", LexicalCount: len(lexical.Hits), LexicalTotal: lexical.Total, Degradation: reason}, nil
 	}
-	if req.EmbeddingConfigID == "" {
-		return fallback("语义索引尚未配置或开启，本次使用FTS。")
-	}
-	cfg, err := s.GetKnowledgeEmbeddingConfig(ctx, req.EmbeddingConfigID)
-	if err != nil {
-		return fallback(semanticDegradation(err))
-	}
-	if !cfg.Enabled {
-		return fallback("语义索引已关闭，本次使用FTS。")
-	}
-	if !evaluation {
-		if !cfg.SemanticEnabled {
-			return fallback("语义检索未通过准入并开启，本次使用FTS。")
-		}
-		_, reason, e := s.KnowledgeEmbeddingQualityGate(ctx, cfg.ID)
-		if e != nil {
-			return fallback(semanticDegradation(e))
-		}
-		if reason != "" {
-			return fallback(reason)
-		}
+	cfg, reason := s.hybridEmbeddingConfig(ctx, req.EmbeddingConfigID, evaluation)
+	if reason != "" {
+		return fallback(reason)
 	}
 	epoch, err := s.embeddingEpoch(ctx)
 	if err != nil {
@@ -569,6 +551,53 @@ func (s *Store) retrieveHybrid(ctx context.Context, req KnowledgeRetrieveQuery, 
 		return KnowledgeRetrieveResult{}, err
 	}
 	ranked := protectKnowledgeLexicalRanks(fuseKnowledgeRanks(lexicalPool.Hits, semantic), lexicalPool.Hits)
+	currentHits, err := s.currentHybridHits(ctx, q, ranked)
+	if err != nil {
+		return KnowledgeRetrieveResult{}, err
+	}
+	if reason := s.recheckHybridEmbedding(ctx, cfg.ID, epoch, evaluation); reason != "" {
+		return fallback(reason)
+	}
+	hits := rankCurrentHybridHits(ranked, currentHits)
+	out := KnowledgeRetrieveResult{KnowledgeSearchResult: KnowledgeSearchResult{Total: len(hits), Page: q.Page, PerPage: q.PerPage}, Method: "rrf", LexicalCount: len(lexicalPool.Hits), LexicalTotal: lexicalPool.Total, SemanticCount: len(semantic), IndexedCount: matrix.Objects, IndexedWindows: len(matrix.Entries), CandidateLimit: knowledgeSemanticCandidateLimit, Coverage: "仅比较Owner选定、当前授权且版本有效的索引；不代表已覆盖整个知识库。"}
+	start := (out.Page - 1) * out.PerPage
+	if start < len(hits) {
+		end := start + out.PerPage
+		if end > len(hits) {
+			end = len(hits)
+		}
+		out.Hits = hits[start:end]
+	}
+	return out, nil
+}
+
+func (s *Store) hybridEmbeddingConfig(ctx context.Context, configID string, evaluation bool) (*KnowledgeEmbeddingConfig, string) {
+	if configID == "" {
+		return nil, "语义索引尚未配置或开启，本次使用FTS。"
+	}
+	cfg, err := s.GetKnowledgeEmbeddingConfig(ctx, configID)
+	if err != nil {
+		return nil, semanticDegradation(err)
+	}
+	if !cfg.Enabled {
+		return nil, "语义索引已关闭，本次使用FTS。"
+	}
+	if !evaluation {
+		if !cfg.SemanticEnabled {
+			return nil, "语义检索未通过准入并开启，本次使用FTS。"
+		}
+		_, reason, e := s.KnowledgeEmbeddingQualityGate(ctx, cfg.ID)
+		if e != nil {
+			return nil, semanticDegradation(e)
+		}
+		if reason != "" {
+			return nil, reason
+		}
+	}
+	return cfg, ""
+}
+
+func (s *Store) currentHybridHits(ctx context.Context, q KnowledgeSearchQuery, ranked []fusedKnowledgeRank) (map[string]KnowledgeSearchHit, error) {
 	keys := make([]string, len(ranked))
 	for i, item := range ranked {
 		keys[i] = item.Key
@@ -585,7 +614,7 @@ func (s *Store) retrieveHybrid(ctx context.Context, req KnowledgeRetrieveQuery, 
 		finalQuery.Page = page
 		eligible, err := s.searchKnowledgeKeys(ctx, finalQuery, keys)
 		if err != nil {
-			return KnowledgeRetrieveResult{}, err
+			return nil, err
 		}
 		for _, hit := range eligible.Hits {
 			currentHits[hit.Key] = hit
@@ -594,26 +623,34 @@ func (s *Store) retrieveHybrid(ctx context.Context, req KnowledgeRetrieveQuery, 
 			break
 		}
 	}
+	return currentHits, nil
+}
+
+func (s *Store) recheckHybridEmbedding(ctx context.Context, configID string, epoch embeddingEpoch, evaluation bool) string {
 	current, err := s.embeddingEpoch(ctx)
 	if err != nil {
-		return fallback(semanticDegradation(err))
+		return semanticDegradation(err)
 	}
 	if current != epoch {
-		return fallback(semanticDegradation(ErrConflict))
+		return semanticDegradation(ErrConflict)
 	}
 	if !evaluation {
-		refreshed, e := s.GetKnowledgeEmbeddingConfig(ctx, cfg.ID)
+		refreshed, e := s.GetKnowledgeEmbeddingConfig(ctx, configID)
 		if e != nil {
-			return fallback(semanticDegradation(e))
+			return semanticDegradation(e)
 		}
-		_, reason, e := s.KnowledgeEmbeddingQualityGate(ctx, cfg.ID)
+		_, reason, e := s.KnowledgeEmbeddingQualityGate(ctx, configID)
 		if e != nil {
-			return fallback(semanticDegradation(e))
+			return semanticDegradation(e)
 		}
 		if !refreshed.SemanticEnabled || reason != "" {
-			return fallback("检索期间准入或开关已失效，本次使用FTS。")
+			return "检索期间准入或开关已失效，本次使用FTS。"
 		}
 	}
+	return ""
+}
+
+func rankCurrentHybridHits(ranked []fusedKnowledgeRank, currentHits map[string]KnowledgeSearchHit) []KnowledgeSearchHit {
 	hits := make([]KnowledgeSearchHit, 0, len(ranked))
 	for _, item := range ranked {
 		hit, exists := currentHits[item.Key]
@@ -633,16 +670,7 @@ func (s *Store) retrieveHybrid(ctx context.Context, req KnowledgeRetrieveQuery, 
 		}
 		hits = append(hits, hit)
 	}
-	out := KnowledgeRetrieveResult{KnowledgeSearchResult: KnowledgeSearchResult{Total: len(hits), Page: q.Page, PerPage: q.PerPage}, Method: "rrf", LexicalCount: len(lexicalPool.Hits), LexicalTotal: lexicalPool.Total, SemanticCount: len(semantic), IndexedCount: matrix.Objects, IndexedWindows: len(matrix.Entries), CandidateLimit: knowledgeSemanticCandidateLimit, Coverage: "仅比较Owner选定、当前授权且版本有效的索引；不代表已覆盖整个知识库。"}
-	start := (out.Page - 1) * out.PerPage
-	if start < len(hits) {
-		end := start + out.PerPage
-		if end > len(hits) {
-			end = len(hits)
-		}
-		out.Hits = hits[start:end]
-	}
-	return out, nil
+	return hits
 }
 
 // Preserve the complete bounded FTS prefix rather than letting vector votes

@@ -28,10 +28,35 @@ func (s *Store) recallKnowledgePool(ctx context.Context, profile, name string, r
 	if err != nil {
 		return req, err
 	}
+	pool, seeds, coverage := knowledgeRecallCandidates(req.Materials, result)
+	admitted, err := s.admitKnowledgeRecallMaterials(ctx, profile, name, q.Text, req.Question, pool, seeds, coverage)
+	if err != nil {
+		return req, err
+	}
+	sort.Slice(admitted, func(i, j int) bool { return admitted[i].ID < admitted[j].ID })
+	req.Materials, req.Candidates, req.Coverage = admitted, pool, coverage
+	coverage.AdmittedCount = len(admitted)
+	if coverage.LimitReached {
+		coverage.Reason = "达到检索或正文容量上限；当前集合不足不表示全库没有其它合格材料"
+	} else {
+		coverage.Reason = "已检查本次文字匹配候选；未检验文字未匹配的其它材料"
+	}
+	finalizeKnowledgeRecall(&req, admitted, pool)
+	// Reuse the established chronological/relevant history union, without a second
+	// material retrieval or reading a library of full article bodies.
+	history, err := s.knowledgeDirectionHistory(ctx, profile, topic)
+	if err != nil {
+		return req, err
+	}
+	req.History = boundedKnowledgeRecallHistory(append(history, req.History...))
+	return req, nil
+}
+
+func knowledgeRecallCandidates(materials []provider.KnowledgeMaterial, result KnowledgeRetrieveResult) ([]provider.KnowledgeRecallCandidate, map[string]provider.KnowledgeMaterial, *provider.KnowledgeRecallCoverage) {
 	var pool []provider.KnowledgeRecallCandidate
 	seeds := map[string]provider.KnowledgeMaterial{}
 	seen := map[string]bool{}
-	for _, m := range req.Materials {
+	for _, m := range materials {
 		seeds[m.ID] = m
 		seen[m.ID] = true
 		pool = append(pool, provider.KnowledgeRecallCandidate{MaterialID: m.ID, SourceType: m.SourceType, SourceID: m.SourceID, Title: m.SourceTitle, State: "not_read", Reason: "发现种子", LexicalClue: knowledgeOppositionClue(m.Content)})
@@ -49,6 +74,10 @@ func (s *Store) recallKnowledgePool(ctx context.Context, profile, name string, r
 		pool = append(pool, provider.KnowledgeRecallCandidate{MaterialID: hit.ObjectID, SourceType: hit.SourceType, SourceID: hit.SourceID, Title: hit.Title, State: "not_read", Reason: hit.Reason, Rank: hit.Rank, LexicalClue: knowledgeOppositionClue(hit.Title + " " + hit.Snippet)})
 	}
 	coverage := &provider.KnowledgeRecallCoverage{Method: "lexical-diverse-v1", TotalMatches: result.Total, MetadataCount: len(pool), LimitReached: result.Total > len(result.Hits) || omittedMetadata}
+	return pool, seeds, coverage
+}
+
+func (s *Store) admitKnowledgeRecallMaterials(ctx context.Context, profile, name, text string, question *provider.FrozenLearningQuestion, pool []provider.KnowledgeRecallCandidate, seeds map[string]provider.KnowledgeMaterial, coverage *provider.KnowledgeRecallCoverage) ([]provider.KnowledgeMaterial, error) {
 	var admitted []provider.KnowledgeMaterial
 	bytes := 0
 	contents := map[string]bool{}
@@ -59,38 +88,14 @@ func (s *Store) recallKnowledgePool(ctx context.Context, profile, name string, r
 			coverage.LimitReached = true
 			continue
 		}
-		allowed, err := s.CanSendSourceToProvider(ctx, models.SourceType(c.SourceType), c.SourceID, name)
-		if c.SourceID == "" {
-			v, e := s.GetUnderstandingSnapshot(ctx, c.MaterialID)
-			if e == nil {
-				allowed, err = s.UnderstandingMaySend(ctx, v.ID, v.Version, name)
-			} else if e != ErrNotFound {
-				return req, e
-			}
-		}
+		m, read, err := s.readKnowledgeRecallMaterial(ctx, profile, name, c, seeds, coverage)
 		if err != nil {
-			return req, err
+			return nil, err
 		}
-		if !allowed {
-			c.State, c.Reason = "skipped", "来源策略禁止外发（程序检查，未读正文）"
+		if !read {
 			continue
 		}
-		m, ok := seeds[c.MaterialID]
-		if !ok {
-			item, err := s.knowledgeMaterial(ctx, profile, name, c.MaterialID)
-			if err != nil {
-				return req, err
-			}
-			coverage.ReadCount++
-			if item == nil {
-				c.State, c.Reason = "skipped", "来源或材料资格失效，未外发"
-				continue
-			}
-			m = *item
-		} else {
-			coverage.ReadCount++
-		}
-		if !questionAllowsMaterial(req.Question, m) {
+		if !questionAllowsMaterial(question, m) {
 			c.State, c.Reason = "skipped", "不属于冻结的问题材料范围"
 			continue
 		}
@@ -98,8 +103,8 @@ func (s *Store) recallKnowledgePool(ctx context.Context, profile, name string, r
 		if c.LexicalClue != "" {
 			m.RetrievalReason += "；" + c.LexicalClue
 		}
-		if err := s.compactKnowledgeEvidence(ctx, &m, q.Text); err != nil {
-			return req, err
+		if err := s.compactKnowledgeEvidence(ctx, &m, text); err != nil {
+			return nil, err
 		}
 		raw, _ := json.Marshal(m)
 		if len(raw) > 10000 || bytes+len(raw) > 40000 {
@@ -117,14 +122,45 @@ func (s *Store) recallKnowledgePool(ctx context.Context, profile, name string, r
 		c.State, c.Reason = "admitted", "采用完整材料/证据窗口，等待模型支持/补充/反方判断"
 		admitted = append(admitted, m)
 	}
-	sort.Slice(admitted, func(i, j int) bool { return admitted[i].ID < admitted[j].ID })
-	req.Materials, req.Candidates, req.Coverage = admitted, pool, coverage
-	coverage.AdmittedCount = len(admitted)
-	if coverage.LimitReached {
-		coverage.Reason = "达到检索或正文容量上限；当前集合不足不表示全库没有其它合格材料"
-	} else {
-		coverage.Reason = "已检查本次文字匹配候选；未检验文字未匹配的其它材料"
+	return admitted, nil
+}
+
+func (s *Store) readKnowledgeRecallMaterial(ctx context.Context, profile, name string, c *provider.KnowledgeRecallCandidate, seeds map[string]provider.KnowledgeMaterial, coverage *provider.KnowledgeRecallCoverage) (provider.KnowledgeMaterial, bool, error) {
+	allowed, err := s.CanSendSourceToProvider(ctx, models.SourceType(c.SourceType), c.SourceID, name)
+	if c.SourceID == "" {
+		v, e := s.GetUnderstandingSnapshot(ctx, c.MaterialID)
+		if e == nil {
+			allowed, err = s.UnderstandingMaySend(ctx, v.ID, v.Version, name)
+		} else if e != ErrNotFound {
+			return provider.KnowledgeMaterial{}, false, e
+		}
 	}
+	if err != nil {
+		return provider.KnowledgeMaterial{}, false, err
+	}
+	if !allowed {
+		c.State, c.Reason = "skipped", "来源策略禁止外发（程序检查，未读正文）"
+		return provider.KnowledgeMaterial{}, false, nil
+	}
+	m, ok := seeds[c.MaterialID]
+	if !ok {
+		item, err := s.knowledgeMaterial(ctx, profile, name, c.MaterialID)
+		if err != nil {
+			return provider.KnowledgeMaterial{}, false, err
+		}
+		coverage.ReadCount++
+		if item == nil {
+			c.State, c.Reason = "skipped", "来源或材料资格失效，未外发"
+			return provider.KnowledgeMaterial{}, false, nil
+		}
+		m = *item
+	} else {
+		coverage.ReadCount++
+	}
+	return m, true, nil
+}
+
+func finalizeKnowledgeRecall(req *provider.KnowledgeArticleRequest, admitted []provider.KnowledgeMaterial, pool []provider.KnowledgeRecallCandidate) {
 	for _, c := range pool {
 		if c.State != "admitted" {
 			req.Exclusions = append(req.Exclusions, provider.KnowledgeExclusion{MaterialID: c.MaterialID, Reason: c.Reason})
@@ -144,17 +180,13 @@ func (s *Store) recallKnowledgePool(ctx context.Context, profile, name string, r
 		}
 		req.Topic = &copyTopic
 	}
-	// Reuse the established chronological/relevant history union, without a second
-	// material retrieval or reading a library of full article bodies.
-	history, err := s.knowledgeDirectionHistory(ctx, profile, topic)
-	if err != nil {
-		return req, err
-	}
+}
+
+func boundedKnowledgeRecallHistory(history []provider.KnowledgeTopic) []provider.KnowledgeTopic {
 	seenHistory := map[string]bool{}
-	req.History = append(history, req.History...)
 	var bounded []provider.KnowledgeTopic
 	historyBytes := 0
-	for _, h := range req.History {
+	for _, h := range history {
 		key := h.ArticleID + "\x00" + h.Title + "\x00" + h.Question
 		if seenHistory[key] {
 			continue
@@ -167,8 +199,7 @@ func (s *Store) recallKnowledgePool(ctx context.Context, profile, name string, r
 		historyBytes += len(raw)
 		bounded = append(bounded, h)
 	}
-	req.History = bounded
-	return req, nil
+	return bounded
 }
 
 func knowledgeOppositionClue(text string) string {

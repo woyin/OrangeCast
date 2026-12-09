@@ -87,10 +87,8 @@ func (s *Store) SaveListeningProgressCAS(ctx context.Context, p *models.Listenin
 	if p != nil && p.ExcerptID != "" {
 		return nil, ErrInvalidEditorialState
 	}
-	if p == nil || p.SourceID == "" || !validSourceType(p.SourceType) || (p.Mode != "original" && p.Mode != "dj") || expected < 0 ||
-		math.IsNaN(p.ItemOffsetSeconds) || math.IsInf(p.ItemOffsetSeconds, 0) || p.ItemOffsetSeconds < 0 || p.ItemPosition < 0 ||
-		math.IsNaN(p.Speed) || math.IsInf(p.Speed, 0) || p.Speed < 0.5 || p.Speed > 3 {
-		return nil, ErrInvalidEditorialState
+	if err := validateListeningProgressCAS(p, expected); err != nil {
+		return nil, err
 	}
 	exists, err := s.sourceExists(ctx, p.SourceType, p.SourceID)
 	if err != nil {
@@ -102,13 +100,32 @@ func (s *Store) SaveListeningProgressCAS(ctx context.Context, p *models.Listenin
 	if err := s.checkProgressAudio(ctx, p); err != nil {
 		return nil, err
 	}
+	if err := s.checkListeningProgressPlan(ctx, p); err != nil {
+		return nil, err
+	}
+	if err := s.writeListeningProgressCAS(ctx, p, expected); err != nil {
+		return nil, err
+	}
+	return s.GetListeningProgressMode(ctx, p.SourceType, p.SourceID, p.Mode)
+}
+
+func validateListeningProgressCAS(p *models.ListeningProgress, expected int64) error {
+	if p == nil || p.SourceID == "" || !validSourceType(p.SourceType) || (p.Mode != "original" && p.Mode != "dj") || expected < 0 ||
+		math.IsNaN(p.ItemOffsetSeconds) || math.IsInf(p.ItemOffsetSeconds, 0) || p.ItemOffsetSeconds < 0 || p.ItemPosition < 0 ||
+		math.IsNaN(p.Speed) || math.IsInf(p.Speed, 0) || p.Speed < 0.5 || p.Speed > 3 {
+		return ErrInvalidEditorialState
+	}
+	return nil
+}
+
+func (s *Store) checkListeningProgressPlan(ctx context.Context, p *models.ListeningProgress) error {
 	if p.Mode == "dj" {
 		plan, err := s.GetDJPlan(ctx, p.PlanID)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if plan.SourceType != p.SourceType || plan.SourceID != p.SourceID || plan.Version != p.PlanVersion {
-			return nil, ErrConflict
+			return ErrConflict
 		}
 		valid := false
 		for _, item := range plan.Items {
@@ -118,11 +135,15 @@ func (s *Store) SaveListeningProgressCAS(ctx context.Context, p *models.Listenin
 			}
 		}
 		if !valid {
-			return nil, ErrInvalidEditorialState
+			return ErrInvalidEditorialState
 		}
 	} else if p.PlanID != "" || p.PlanVersion != 0 {
-		return nil, ErrInvalidEditorialState
+		return ErrInvalidEditorialState
 	}
+	return nil
+}
+
+func (s *Store) writeListeningProgressCAS(ctx context.Context, p *models.ListeningProgress, expected int64) error {
 	if p.ID == "" {
 		p.ID = uuid.NewString()
 	}
@@ -136,26 +157,26 @@ func (s *Store) SaveListeningProgressCAS(ctx context.Context, p *models.Listenin
  WHERE listening_progress.revision=? AND (listening_progress.audio_sha256='' OR excluded.audio_sha256!='')`, p.ID, p.SourceType, p.SourceID, p.Mode, p.PlanID, p.PlanVersion, p.ItemPosition, p.HighlightID, p.ItemOffsetSeconds, p.Speed, p.Seq, p.AudioSHA256, expected, expected)
 	// INSERT SELECT cannot update an existing row for expected>0. Use a guarded UPDATE.
 	if err != nil {
-		return nil, err
+		return err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if expected > 0 {
 		res, err = s.DB.ExecContext(ctx, `UPDATE listening_progress SET plan_id=?,plan_version=?,item_position=?,highlight_id=?,item_offset_seconds=?,speed=?,seq=?,audio_sha256=?,revision=revision+1,updated_at=datetime('now') WHERE source_type=? AND source_id=? AND mode=? AND revision=? AND (audio_sha256='' OR ?!='')`, p.PlanID, p.PlanVersion, p.ItemPosition, p.HighlightID, p.ItemOffsetSeconds, p.Speed, p.Seq, p.AudioSHA256, p.SourceType, p.SourceID, p.Mode, expected, p.AudioSHA256)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		n, err = res.RowsAffected()
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if n == 0 {
-		return nil, ErrConflict
+		return ErrConflict
 	}
-	return s.GetListeningProgressMode(ctx, p.SourceType, p.SourceID, p.Mode)
+	return nil
 }
 
 // GetListeningProgress returns the most recently saved mode for legacy clients.

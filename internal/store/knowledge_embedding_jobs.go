@@ -98,7 +98,7 @@ func (s *Store) ReserveKnowledgeEmbeddingPreflight(ctx context.Context, key stri
 }
 
 func (s *Store) reserveKnowledgeEmbeddingJob(ctx context.Context, key string, in KnowledgeEmbeddingJobInput, checkpoints ...string) (*models.ProcessingJob, bool, error) {
-	if in.Version != KnowledgeEmbeddingJobVersion || (in.Kind != "content" && in.Kind != "preflight" && in.Kind != "query") || in.Config.Provider == "" || in.Config.Model == "" || in.Estimate == nil {
+	if !validKnowledgeEmbeddingJobInput(in) {
 		return nil, false, ErrInvalidEditorialState
 	}
 	payload, _ := json.Marshal([]any{in.Version, in.Kind, in.Config, in.Windows, in.RetryOfID, in.RetryRevision, in.OriginJobID, in.UnknownRetry, in.Query, in.QueryHash, in.DeleteEpoch, in.ScopeRevision})
@@ -113,34 +113,16 @@ func (s *Store) reserveKnowledgeEmbeddingJob(ctx context.Context, key string, in
 	// Cache hit / pending task / expired generation admission is ONE transaction.
 	// Counting after an unlocked latest-state read creates duplicate paid queries.
 	if in.Kind == "query" && in.RetryOfID == "" {
-		if err = validateKnowledgeQueryEmbedding(ctx, tx, in); err != nil {
+		queryKey, existing, err := resolveKnowledgeQueryEmbeddingRequest(ctx, tx, in)
+		if err != nil {
 			return nil, false, err
 		}
-		var cached string
-		e := tx.QueryRowContext(ctx, `SELECT job_id FROM knowledge_query_embeddings WHERE config_id=? AND query_hash=? AND delete_epoch=? AND scope_revision=? AND expires_at>datetime('now')`, in.Config.ID, in.QueryHash, in.DeleteEpoch, in.ScopeRevision).Scan(&cached)
-		if e == nil {
+		if existing != nil {
 			tx.Rollback()
-			job, e := s.GetJob(ctx, cached)
-			return job, false, e
+			job, err := s.GetJob(ctx, *existing)
+			return job, false, err
 		}
-		if !errors.Is(e, sql.ErrNoRows) {
-			return nil, false, e
-		}
-		var latest, status string
-		e = tx.QueryRowContext(ctx, `SELECT id,status FROM processing_jobs WHERE source_type='knowledge_index' AND source_id=? AND json_extract(CASE WHEN json_valid(input_snapshot_json) THEN input_snapshot_json ELSE '{}' END,'$.kind')='query' AND json_extract(input_snapshot_json,'$.query_hash')=? AND COALESCE(json_extract(input_snapshot_json,'$.delete_epoch'),0)=? ORDER BY rowid DESC LIMIT 1`, in.Config.ID, in.QueryHash, in.DeleteEpoch).Scan(&latest, &status)
-		if e == nil && status != "succeeded" {
-			tx.Rollback()
-			job, e := s.GetJob(ctx, latest)
-			return job, false, e
-		}
-		if e != nil && !errors.Is(e, sql.ErrNoRows) {
-			return nil, false, e
-		}
-		var generation int
-		if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM processing_jobs WHERE source_type='knowledge_index' AND source_id=? AND json_extract(CASE WHEN json_valid(input_snapshot_json) THEN input_snapshot_json ELSE '{}' END,'$.kind')='query' AND json_extract(input_snapshot_json,'$.query_hash')=? AND COALESCE(json_extract(input_snapshot_json,'$.delete_epoch'),0)=?`, in.Config.ID, in.QueryHash, in.DeleteEpoch).Scan(&generation); err != nil {
-			return nil, false, err
-		}
-		key = fmt.Sprintf("query:%s:%s:%d:%d", in.Config.ID, in.QueryHash, in.DeleteEpoch, generation+1)
+		key = queryKey
 	}
 	var prior, priorHash string
 	err = tx.QueryRowContext(ctx, `SELECT job_id,payload_hash FROM knowledge_embedding_requests WHERE request_key=?`, key).Scan(&prior, &priorHash)
@@ -155,42 +137,8 @@ func (s *Store) reserveKnowledgeEmbeddingJob(ctx context.Context, key string, in
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, false, err
 	}
-	if in.RetryOfID != "" {
-		updated, e := tx.ExecContext(ctx, `UPDATE processing_jobs SET control_revision=control_revision+1 WHERE id=? AND status='failed' AND control_revision=?`, in.RetryOfID, in.RetryRevision)
-		if e != nil {
-			return nil, false, e
-		}
-		n, _ := updated.RowsAffected()
-		if n != 1 {
-			return nil, false, ErrConflict
-		}
-	}
-	if in.Kind == "content" && len(checkpoints) == 0 {
-		if err = validateEmbeddingWindows(ctx, tx, in); err != nil {
-			return nil, false, err
-		}
-	}
-	if in.Kind == "query" && len(checkpoints) == 0 {
-		if err = validateKnowledgeQueryEmbedding(ctx, tx, in); err != nil {
-			return nil, false, err
-		}
-	}
-	id := uuid.NewString()
-	checkpoint := ""
-	if len(checkpoints) == 1 {
-		var cp embeddingStoredCheckpoint
-		if json.Unmarshal([]byte(checkpoints[0]), &cp) != nil {
-			return nil, false, ErrInvalidEditorialState
-		}
-		cp.JobID = id
-		cp.InputFingerprint = fmt.Sprintf("%x", sha256.Sum256(raw))
-		b, _ := json.Marshal(cp)
-		checkpoint = string(b)
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,configured_provider,configured_model,config_version,checkpoint_json)VALUES(?,'knowledge_index',?,'knowledge_embedding','queued',?,?,?,?,?,?)`, id, in.Config.ID, key, string(raw), in.Config.Provider, in.Config.Model, in.Version, checkpoint); err != nil {
-		return nil, false, err
-	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO knowledge_embedding_requests(request_key,payload_hash,job_id)VALUES(?,?,?)`, key, hash, id); err != nil {
+	id, err := insertKnowledgeEmbeddingJob(ctx, tx, key, hash, raw, in, checkpoints)
+	if err != nil {
 		return nil, false, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -198,6 +146,79 @@ func (s *Store) reserveKnowledgeEmbeddingJob(ctx context.Context, key string, in
 	}
 	job, err := s.GetJob(ctx, id)
 	return job, true, err
+}
+
+func validKnowledgeEmbeddingJobInput(in KnowledgeEmbeddingJobInput) bool {
+	return in.Version == KnowledgeEmbeddingJobVersion && (in.Kind == "content" || in.Kind == "preflight" || in.Kind == "query") && in.Config.Provider != "" && in.Config.Model != "" && in.Estimate != nil
+}
+
+func resolveKnowledgeQueryEmbeddingRequest(ctx context.Context, tx *sql.Tx, in KnowledgeEmbeddingJobInput) (string, *string, error) {
+	if err := validateKnowledgeQueryEmbedding(ctx, tx, in); err != nil {
+		return "", nil, err
+	}
+	var cached string
+	e := tx.QueryRowContext(ctx, `SELECT job_id FROM knowledge_query_embeddings WHERE config_id=? AND query_hash=? AND delete_epoch=? AND scope_revision=? AND expires_at>datetime('now')`, in.Config.ID, in.QueryHash, in.DeleteEpoch, in.ScopeRevision).Scan(&cached)
+	if e == nil {
+		return "", &cached, nil
+	}
+	if !errors.Is(e, sql.ErrNoRows) {
+		return "", nil, e
+	}
+	var latest, status string
+	e = tx.QueryRowContext(ctx, `SELECT id,status FROM processing_jobs WHERE source_type='knowledge_index' AND source_id=? AND json_extract(CASE WHEN json_valid(input_snapshot_json) THEN input_snapshot_json ELSE '{}' END,'$.kind')='query' AND json_extract(input_snapshot_json,'$.query_hash')=? AND COALESCE(json_extract(input_snapshot_json,'$.delete_epoch'),0)=? ORDER BY rowid DESC LIMIT 1`, in.Config.ID, in.QueryHash, in.DeleteEpoch).Scan(&latest, &status)
+	if e == nil && status != "succeeded" {
+		return "", &latest, nil
+	}
+	if e != nil && !errors.Is(e, sql.ErrNoRows) {
+		return "", nil, e
+	}
+	var generation int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM processing_jobs WHERE source_type='knowledge_index' AND source_id=? AND json_extract(CASE WHEN json_valid(input_snapshot_json) THEN input_snapshot_json ELSE '{}' END,'$.kind')='query' AND json_extract(input_snapshot_json,'$.query_hash')=? AND COALESCE(json_extract(input_snapshot_json,'$.delete_epoch'),0)=?`, in.Config.ID, in.QueryHash, in.DeleteEpoch).Scan(&generation); err != nil {
+		return "", nil, err
+	}
+	return fmt.Sprintf("query:%s:%s:%d:%d", in.Config.ID, in.QueryHash, in.DeleteEpoch, generation+1), nil, nil
+}
+
+func insertKnowledgeEmbeddingJob(ctx context.Context, tx *sql.Tx, key, hash string, raw []byte, in KnowledgeEmbeddingJobInput, checkpoints []string) (string, error) {
+	if in.RetryOfID != "" {
+		updated, e := tx.ExecContext(ctx, `UPDATE processing_jobs SET control_revision=control_revision+1 WHERE id=? AND status='failed' AND control_revision=?`, in.RetryOfID, in.RetryRevision)
+		if e != nil {
+			return "", e
+		}
+		n, _ := updated.RowsAffected()
+		if n != 1 {
+			return "", ErrConflict
+		}
+	}
+	if in.Kind == "content" && len(checkpoints) == 0 {
+		if err := validateEmbeddingWindows(ctx, tx, in); err != nil {
+			return "", err
+		}
+	}
+	if in.Kind == "query" && len(checkpoints) == 0 {
+		if err := validateKnowledgeQueryEmbedding(ctx, tx, in); err != nil {
+			return "", err
+		}
+	}
+	id := uuid.NewString()
+	checkpoint := ""
+	if len(checkpoints) == 1 {
+		var cp embeddingStoredCheckpoint
+		if json.Unmarshal([]byte(checkpoints[0]), &cp) != nil {
+			return "", ErrInvalidEditorialState
+		}
+		cp.JobID = id
+		cp.InputFingerprint = fmt.Sprintf("%x", sha256.Sum256(raw))
+		b, _ := json.Marshal(cp)
+		checkpoint = string(b)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,configured_provider,configured_model,config_version,checkpoint_json)VALUES(?,'knowledge_index',?,'knowledge_embedding','queued',?,?,?,?,?,?)`, id, in.Config.ID, key, string(raw), in.Config.Provider, in.Config.Model, in.Version, checkpoint); err != nil {
+		return "", err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO knowledge_embedding_requests(request_key,payload_hash,job_id)VALUES(?,?,?)`, key, hash, id); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // These readers are deliberately transactional at the paid-call boundary.

@@ -220,42 +220,8 @@ func resolveUnderstandingReference(ctx context.Context, tx *sql.Tx, r Understand
 
 // SaveUnderstanding applies idempotent CAS in one transaction. It never resolves the question or selects current.
 func (s *Store) SaveUnderstanding(ctx context.Context, c SaveUnderstandingCommand) (*UnderstandingSnapshot, error) {
-	c.Answer = strings.TrimSpace(c.Answer)
-	if c.ModelDataPolicy == "" {
-		c.ModelDataPolicy = "local_only"
-	}
-	if _, e := uuid.Parse(c.RequestKey); e != nil || c.Answer == "" || len(c.Answer) > 40000 || len(c.Uncertainty) > 10000 || len(c.NextStep) > 10000 || len(c.References) > 100 || !validModelDataPolicy(models.ModelDataPolicy(c.ModelDataPolicy)) {
-		return nil, ErrInvalidEditorialState
-	}
-	if len(c.QuestionID) > 200 || len(c.ParentID) > 200 || len(c.ApprovedProviders) > 100 {
-		return nil, ErrInvalidEditorialState
-	}
-	seenReferences := map[string]bool{}
-	for _, r := range c.References {
-		if len(r.ObjectID) > 300 || len(r.Kind) > 40 || r.Version < 0 || (r.Kind != "keypoint" && r.Version < 1) {
-			return nil, ErrInvalidEditorialState
-		}
-		raw, _ := json.Marshal([]any{r.Kind, r.ObjectID, r.Version})
-		if seenReferences[string(raw)] {
-			return nil, ErrInvalidEditorialState
-		}
-		seenReferences[string(raw)] = true
-	}
-	for i := range c.References {
-		c.References[i].Body = ""
-		c.References[i].SourceID = ""
-		c.References[i].SourceType = ""
-		c.References[i].Purged = false
-		c.References[i].Changed = false
-	}
-	if c.ModelDataPolicy == "approved_providers_only" && len(c.ApprovedProviders) == 0 {
-		return nil, ErrInvalidEditorialState
-	}
-	for i := range c.ApprovedProviders {
-		c.ApprovedProviders[i] = strings.ToLower(strings.TrimSpace(c.ApprovedProviders[i]))
-		if c.ApprovedProviders[i] == "" || len(c.ApprovedProviders[i]) > 100 {
-			return nil, ErrInvalidEditorialState
-		}
+	if err := normalizeUnderstandingCommand(&c); err != nil {
+		return nil, err
 	}
 	raw, _ := json.Marshal(c)
 	sum := sha256.Sum256(raw)
@@ -277,59 +243,129 @@ func (s *Store) SaveUnderstanding(ctx context.Context, c SaveUnderstandingComman
 	if !errors.Is(e, sql.ErrNoRows) {
 		return nil, e
 	}
-	var qr int
-	if e = tx.QueryRowContext(ctx, `SELECT revision FROM learning_questions WHERE id=?`, c.QuestionID).Scan(&qr); errors.Is(e, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	} else if e != nil {
+	version, e := nextUnderstandingVersion(ctx, tx, c)
+	if e != nil {
 		return nil, e
 	}
-	if qr != c.QuestionRevision {
-		return nil, ErrConflict
-	}
-	if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO understanding_heads(question_id)VALUES(?)`, c.QuestionID); e != nil {
-		return nil, e
-	}
-	var hr, version int
-	var current string
-	if e = tx.QueryRowContext(ctx, `SELECT revision,current_snapshot_id FROM understanding_heads WHERE question_id=?`, c.QuestionID).Scan(&hr, &current); e != nil {
-		return nil, e
-	}
-	if hr != c.HeadRevision {
-		return nil, ErrConflict
-	}
-	if c.ParentID != "" {
-		var p string
-		if e = tx.QueryRowContext(ctx, `SELECT question_id FROM understanding_snapshots WHERE id=?`, c.ParentID).Scan(&p); e != nil || p != c.QuestionID {
-			return nil, ErrConflict
-		}
-	}
-	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM understanding_snapshots WHERE question_id=?`, c.QuestionID).Scan(&version); e != nil {
-		return nil, e
-	}
-	refs := make([]UnderstandingReference, len(c.References))
-	for i, r := range c.References {
-		refs[i], e = resolveUnderstandingReference(ctx, tx, r)
-		if e != nil {
-			return nil, e
-		}
-	}
-	id := uuid.NewString()
-	allowed, _ := json.Marshal(c.ApprovedProviders)
-	if _, e = tx.ExecContext(ctx, `INSERT INTO understanding_snapshots(id,question_id,version,parent_id,answer,uncertainty,next_step,model_data_policy,approved_providers_json,request_key,payload_hash)VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, c.QuestionID, version, c.ParentID, c.Answer, c.Uncertainty, c.NextStep, c.ModelDataPolicy, string(allowed), c.RequestKey, hash); e != nil {
-		return nil, e
-	}
-	for i, r := range refs {
-		if _, e = tx.ExecContext(ctx, `INSERT INTO understanding_references(snapshot_id,ordinal,kind,object_id,version,source_type,source_id,body)VALUES(?,?,?,?,?,?,?,?)`, id, i, r.Kind, r.ObjectID, r.Version, r.SourceType, r.SourceID, r.Body); e != nil {
-			return nil, e
-		}
-	}
-	if _, e = tx.ExecContext(ctx, `UPDATE understanding_heads SET revision=revision+1,updated_at=datetime('now') WHERE question_id=?`, c.QuestionID); e != nil {
+	id, e := insertUnderstandingSnapshot(ctx, tx, c, version, hash)
+	if e != nil {
 		return nil, e
 	}
 	if e = tx.Commit(); e != nil {
 		return nil, e
 	}
 	return s.GetUnderstandingSnapshot(ctx, id)
+}
+
+func normalizeUnderstandingCommand(c *SaveUnderstandingCommand) error {
+	c.Answer = strings.TrimSpace(c.Answer)
+	if c.ModelDataPolicy == "" {
+		c.ModelDataPolicy = "local_only"
+	}
+	if _, e := uuid.Parse(c.RequestKey); e != nil || c.Answer == "" || len(c.Answer) > 40000 || len(c.Uncertainty) > 10000 || len(c.NextStep) > 10000 || len(c.References) > 100 || !validModelDataPolicy(models.ModelDataPolicy(c.ModelDataPolicy)) {
+		return ErrInvalidEditorialState
+	}
+	if len(c.QuestionID) > 200 || len(c.ParentID) > 200 || len(c.ApprovedProviders) > 100 {
+		return ErrInvalidEditorialState
+	}
+	if err := normalizeUnderstandingReferences(c.References); err != nil {
+		return err
+	}
+	return normalizeUnderstandingProviders(c.ModelDataPolicy, c.ApprovedProviders)
+}
+
+func normalizeUnderstandingProviders(policy string, providers []string) error {
+	if policy == "approved_providers_only" && len(providers) == 0 {
+		return ErrInvalidEditorialState
+	}
+	for i := range providers {
+		providers[i] = strings.ToLower(strings.TrimSpace(providers[i]))
+		if providers[i] == "" || len(providers[i]) > 100 {
+			return ErrInvalidEditorialState
+		}
+	}
+	return nil
+}
+
+func normalizeUnderstandingReferences(references []UnderstandingReference) error {
+	seenReferences := map[string]bool{}
+	for _, r := range references {
+		if len(r.ObjectID) > 300 || len(r.Kind) > 40 || r.Version < 0 || (r.Kind != "keypoint" && r.Version < 1) {
+			return ErrInvalidEditorialState
+		}
+		raw, _ := json.Marshal([]any{r.Kind, r.ObjectID, r.Version})
+		if seenReferences[string(raw)] {
+			return ErrInvalidEditorialState
+		}
+		seenReferences[string(raw)] = true
+	}
+	for i := range references {
+		references[i].Body = ""
+		references[i].SourceID = ""
+		references[i].SourceType = ""
+		references[i].Purged = false
+		references[i].Changed = false
+	}
+	return nil
+}
+
+func nextUnderstandingVersion(ctx context.Context, tx *sql.Tx, c SaveUnderstandingCommand) (int, error) {
+	var e error
+	var qr int
+	if e = tx.QueryRowContext(ctx, `SELECT revision FROM learning_questions WHERE id=?`, c.QuestionID).Scan(&qr); errors.Is(e, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	} else if e != nil {
+		return 0, e
+	}
+	if qr != c.QuestionRevision {
+		return 0, ErrConflict
+	}
+	if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO understanding_heads(question_id)VALUES(?)`, c.QuestionID); e != nil {
+		return 0, e
+	}
+	var hr, version int
+	var current string
+	if e = tx.QueryRowContext(ctx, `SELECT revision,current_snapshot_id FROM understanding_heads WHERE question_id=?`, c.QuestionID).Scan(&hr, &current); e != nil {
+		return 0, e
+	}
+	if hr != c.HeadRevision {
+		return 0, ErrConflict
+	}
+	if c.ParentID != "" {
+		var p string
+		if e = tx.QueryRowContext(ctx, `SELECT question_id FROM understanding_snapshots WHERE id=?`, c.ParentID).Scan(&p); e != nil || p != c.QuestionID {
+			return 0, ErrConflict
+		}
+	}
+	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM understanding_snapshots WHERE question_id=?`, c.QuestionID).Scan(&version); e != nil {
+		return 0, e
+	}
+	return version, nil
+}
+
+func insertUnderstandingSnapshot(ctx context.Context, tx *sql.Tx, c SaveUnderstandingCommand, version int, hash string) (string, error) {
+	var e error
+	refs := make([]UnderstandingReference, len(c.References))
+	for i, r := range c.References {
+		refs[i], e = resolveUnderstandingReference(ctx, tx, r)
+		if e != nil {
+			return "", e
+		}
+	}
+	id := uuid.NewString()
+	allowed, _ := json.Marshal(c.ApprovedProviders)
+	if _, e = tx.ExecContext(ctx, `INSERT INTO understanding_snapshots(id,question_id,version,parent_id,answer,uncertainty,next_step,model_data_policy,approved_providers_json,request_key,payload_hash)VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, c.QuestionID, version, c.ParentID, c.Answer, c.Uncertainty, c.NextStep, c.ModelDataPolicy, string(allowed), c.RequestKey, hash); e != nil {
+		return "", e
+	}
+	for i, r := range refs {
+		if _, e = tx.ExecContext(ctx, `INSERT INTO understanding_references(snapshot_id,ordinal,kind,object_id,version,source_type,source_id,body)VALUES(?,?,?,?,?,?,?,?)`, id, i, r.Kind, r.ObjectID, r.Version, r.SourceType, r.SourceID, r.Body); e != nil {
+			return "", e
+		}
+	}
+	if _, e = tx.ExecContext(ctx, `UPDATE understanding_heads SET revision=revision+1,updated_at=datetime('now') WHERE question_id=?`, c.QuestionID); e != nil {
+		return "", e
+	}
+	return id, nil
 }
 
 // ChooseCurrentUnderstanding selects an existing version with question/head CAS and same-payload UUID replay.

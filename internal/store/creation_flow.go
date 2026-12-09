@@ -1655,83 +1655,107 @@ func (s *Store) recheckBriefRevisionTx(ctx context.Context, tx *sql.Tx, proposal
 		}
 	}
 	var snap struct {
-		Provider  string `json:"provider"`
-		Materials []struct {
-			ID          string            `json:"keyPointId"`
-			SourceType  models.SourceType `json:"sourceType"`
-			SourceID    string            `json:"sourceId"`
-			CardVersion int               `json:"cardVersion"`
-		} `json:"materials"`
+		Provider  string                  `json:"provider"`
+		Materials []briefRevisionMaterial `json:"materials"`
 	}
 	if err := json.Unmarshal([]byte(snapshotJSON), &snap); err != nil {
 		return fmt.Errorf("%w: revision Curator snapshot invalid", ErrInvalidEditorialState)
 	}
 	for _, id := range selected {
-		var sourceType, sourceID string
-		var frozenCardVersion int
-		for _, m := range snap.Materials {
-			if m.ID == id {
-				sourceType, sourceID, frozenCardVersion = string(m.SourceType), m.SourceID, m.CardVersion
-			}
-		}
-		if sourceType == "" || sourceID == "" {
-			return fmt.Errorf("%w: selected material missing frozen source", ErrInvalidEditorialState)
-		}
-		if sourceType != string(models.SourceEpisode) && sourceType != string(models.SourceUpload) && sourceType != string(models.SourceDocument) {
-			return fmt.Errorf("%w: frozen source type invalid", ErrInvalidEditorialState)
-		}
-		var actualType, actualSource string
-		var actualCardVersion int
-		if err := tx.QueryRowContext(ctx, `SELECT source_type,source_id,card_version FROM keypoint_index WHERE id=?`, id).Scan(&actualType, &actualSource, &actualCardVersion); err != nil {
-			return fmt.Errorf("%w: selected KeyPoint missing", ErrInvalidEditorialState)
-		}
-		if actualType != sourceType || actualSource != sourceID || (frozenCardVersion > 0 && actualCardVersion != frozenCardVersion) {
-			return fmt.Errorf("%w: selected material source/version differs from frozen snapshot", ErrInvalidEditorialState)
-		}
-		var quality, evidence, stale string
-		if err := tx.QueryRowContext(ctx, `SELECT quality_status,evidence_status,COALESCE(stale_at,'') FROM keypoint_index WHERE id=?`, id).Scan(&quality, &evidence, &stale); err != nil {
+		sourceType, sourceID, err := recheckBriefMaterialSourceTx(ctx, tx, id, snap.Materials)
+		if err != nil {
 			return err
 		}
-		if quality != string(models.KeyPointReady) && quality != string(models.KeyPointOwnerConfirmed) || evidence == "stale" || stale != "" {
-			return fmt.Errorf("%w: selected material stale or not ready", ErrInvalidEditorialState)
-		}
-		var excluded int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM editorial_relevance WHERE keypoint_id=? AND owner_override='excluded'`, id).Scan(&excluded); err != nil {
+		if err := recheckBriefMaterialEligibilityTx(ctx, tx, id); err != nil {
 			return err
 		}
-		if excluded > 0 {
-			return fmt.Errorf("%w: selected material excluded", ErrInvalidEditorialState)
+		if err := recheckBriefSourcePolicyTx(ctx, tx, sourceType, sourceID, snap.Provider); err != nil {
+			return err
 		}
-		var archived *string
-		var policy, approvedJSON string
-		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT archived_at,model_data_policy,approved_providers_json FROM %s WHERE id=?`, sourceTable(models.SourceType(sourceType))), sourceID).Scan(&archived, &policy, &approvedJSON); err != nil {
-			return fmt.Errorf("%w: frozen source unavailable", ErrInvalidEditorialState)
+	}
+	return nil
+}
+
+type briefRevisionMaterial struct {
+	ID          string            `json:"keyPointId"`
+	SourceType  models.SourceType `json:"sourceType"`
+	SourceID    string            `json:"sourceId"`
+	CardVersion int               `json:"cardVersion"`
+}
+
+func recheckBriefMaterialSourceTx(ctx context.Context, tx *sql.Tx, id string, materials []briefRevisionMaterial) (string, string, error) {
+	var sourceType, sourceID string
+	var frozenCardVersion int
+	for _, m := range materials {
+		if m.ID == id {
+			sourceType, sourceID, frozenCardVersion = string(m.SourceType), m.SourceID, m.CardVersion
 		}
-		if archived != nil {
-			return fmt.Errorf("%w: frozen source archived", ErrInvalidEditorialState)
+	}
+	if sourceType == "" || sourceID == "" {
+		return "", "", fmt.Errorf("%w: selected material missing frozen source", ErrInvalidEditorialState)
+	}
+	if sourceType != string(models.SourceEpisode) && sourceType != string(models.SourceUpload) && sourceType != string(models.SourceDocument) {
+		return "", "", fmt.Errorf("%w: frozen source type invalid", ErrInvalidEditorialState)
+	}
+	var actualType, actualSource string
+	var actualCardVersion int
+	if err := tx.QueryRowContext(ctx, `SELECT source_type,source_id,card_version FROM keypoint_index WHERE id=?`, id).Scan(&actualType, &actualSource, &actualCardVersion); err != nil {
+		return "", "", fmt.Errorf("%w: selected KeyPoint missing", ErrInvalidEditorialState)
+	}
+	if actualType != sourceType || actualSource != sourceID || (frozenCardVersion > 0 && actualCardVersion != frozenCardVersion) {
+		return "", "", fmt.Errorf("%w: selected material source/version differs from frozen snapshot", ErrInvalidEditorialState)
+	}
+	return sourceType, sourceID, nil
+}
+
+func recheckBriefMaterialEligibilityTx(ctx context.Context, tx *sql.Tx, id string) error {
+	var quality, evidence, stale string
+	if err := tx.QueryRowContext(ctx, `SELECT quality_status,evidence_status,COALESCE(stale_at,'') FROM keypoint_index WHERE id=?`, id).Scan(&quality, &evidence, &stale); err != nil {
+		return err
+	}
+	if quality != string(models.KeyPointReady) && quality != string(models.KeyPointOwnerConfirmed) || evidence == "stale" || stale != "" {
+		return fmt.Errorf("%w: selected material stale or not ready", ErrInvalidEditorialState)
+	}
+	var excluded int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM editorial_relevance WHERE keypoint_id=? AND owner_override='excluded'`, id).Scan(&excluded); err != nil {
+		return err
+	}
+	if excluded > 0 {
+		return fmt.Errorf("%w: selected material excluded", ErrInvalidEditorialState)
+	}
+	return nil
+}
+
+func recheckBriefSourcePolicyTx(ctx context.Context, tx *sql.Tx, sourceType, sourceID, providerName string) error {
+	var archived *string
+	var policy, approvedJSON string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT archived_at,model_data_policy,approved_providers_json FROM %s WHERE id=?`, sourceTable(models.SourceType(sourceType))), sourceID).Scan(&archived, &policy, &approvedJSON); err != nil {
+		return fmt.Errorf("%w: frozen source unavailable", ErrInvalidEditorialState)
+	}
+	if archived != nil {
+		return fmt.Errorf("%w: frozen source archived", ErrInvalidEditorialState)
+	}
+	switch models.ModelDataPolicy(policy) {
+	case models.ModelDataExternalAllowed:
+	case models.ModelDataLocalOnly:
+		return fmt.Errorf("%w: frozen Curator provider policy denied", ErrInvalidEditorialState)
+	case models.ModelDataApprovedProvidersOnly:
+		var approved []string
+		if err := json.Unmarshal([]byte(approvedJSON), &approved); err != nil {
+			return err
 		}
-		switch models.ModelDataPolicy(policy) {
-		case models.ModelDataExternalAllowed:
-		case models.ModelDataLocalOnly:
-			return fmt.Errorf("%w: frozen Curator provider policy denied", ErrInvalidEditorialState)
-		case models.ModelDataApprovedProvidersOnly:
-			var approved []string
-			if err := json.Unmarshal([]byte(approvedJSON), &approved); err != nil {
-				return err
+		matched := false
+		for _, name := range approved {
+			if strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(providerName)) && strings.TrimSpace(providerName) != "" {
+				matched = true
+				break
 			}
-			matched := false
-			for _, name := range approved {
-				if strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(snap.Provider)) && strings.TrimSpace(snap.Provider) != "" {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return fmt.Errorf("%w: frozen Curator provider not approved", ErrInvalidEditorialState)
-			}
-		default:
-			return fmt.Errorf("%w: unknown source model data policy", ErrInvalidEditorialState)
 		}
+		if !matched {
+			return fmt.Errorf("%w: frozen Curator provider not approved", ErrInvalidEditorialState)
+		}
+	default:
+		return fmt.Errorf("%w: unknown source model data policy", ErrInvalidEditorialState)
 	}
 	return nil
 }
@@ -1861,22 +1885,9 @@ func (s *Store) enqueueClaimWritingOnce(ctx context.Context, briefID string, exp
 	}
 	defer tx.Rollback()
 
-	// 1) 精确 confirmed + expected 验证：expected=current=confirmed 才可生成。
-	var proposalID string
-	var currentVersion, confirmedVersion int
-	var status string
-	err = tx.QueryRowContext(ctx, `SELECT creation_proposal_id,current_version,confirmed_version,status FROM creation_briefs WHERE id=?`, briefID).Scan(&proposalID, &currentVersion, &confirmedVersion, &status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
+	proposalID, confirmedVersion, err := confirmedClaimWritingBriefTx(ctx, tx, briefID, expectedVersion)
 	if err != nil {
 		return nil, err
-	}
-	if status != "confirmed" || confirmedVersion == 0 {
-		return nil, fmt.Errorf("%w: exact confirmed Brief required", ErrInvalidEditorialState)
-	}
-	if expectedVersion != currentVersion || expectedVersion != confirmedVersion {
-		return nil, fmt.Errorf("%w: expected v%d, current v%d, confirmed v%d", ErrCreationBriefVersionConflict, expectedVersion, currentVersion, confirmedVersion)
 	}
 	intentID := claimWritingIntentID(briefID, confirmedVersion)
 	// 完成态重复点击：意图已持久 → 直接复用同一 job（processing_jobs 的部分唯一
@@ -1885,37 +1896,14 @@ func (s *Store) enqueueClaimWritingOnce(ctx context.Context, briefID string, exp
 	switch err := tx.QueryRowContext(ctx, `SELECT job_id FROM claim_writing_intents WHERE intent_id=?`, intentID).Scan(&existingJobID); {
 	case err == nil:
 		// 同事务内回读任务行（不跨连接，避免单连接库死锁）。
-		job, gerr := scanProcessingJobRow(ctx, tx, existingJobID)
-		if gerr != nil {
-			return nil, gerr
-		}
-		return job, nil
+		return scanProcessingJobRow(ctx, tx, existingJobID)
 	case errors.Is(err, sql.ErrNoRows):
 		// 首次入队，继续。
 	default:
 		return nil, err
 	}
 
-	// 2) 持久文章链接：冻结全部精确桥接 ID；link 版本必须与确认版本一致。
-	var linkID, articleProposalID, articleBriefID string
-	var linkVersion int
-	err = tx.QueryRowContext(ctx, `SELECT id,article_proposal_id,article_brief_id,creation_brief_version FROM creation_article_links WHERE creation_brief_id=?`, briefID).Scan(&linkID, &articleProposalID, &articleBriefID, &linkVersion)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: confirmed Brief 缺少持久文章链接", ErrInvalidEditorialState)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if linkVersion != confirmedVersion {
-		return nil, fmt.Errorf("%w: 文章链接版本 %d 与确认版本 %d 不一致", ErrInvalidEditorialState, linkVersion, confirmedVersion)
-	}
-
-	// 3) Proposal 保持 accepted，读取画像与受众（同一事务内一致读）。
-	var profileID, audience string
-	err = tx.QueryRowContext(ctx, `SELECT editorial_profile_id,COALESCE(audience,'') FROM creation_proposals WHERE id=? AND status='accepted'`, proposalID).Scan(&profileID, &audience)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: creation proposal 不再是 accepted", ErrInvalidEditorialState)
-	}
+	linkID, articleProposalID, articleBriefID, profileID, audience, err := claimWritingArticleLinkTx(ctx, tx, briefID, proposalID, confirmedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -1934,32 +1922,9 @@ func (s *Store) enqueueClaimWritingOnce(ctx context.Context, briefID string, exp
 	if err != nil {
 		return nil, err
 	}
-	selected, _, ok := parseMaterialPlan(rev.MaterialPlanJSON)
-	if !ok || len(selected) == 0 {
-		return nil, fmt.Errorf("%w: selected materials required", ErrInvalidEditorialState)
-	}
-	var snap struct {
-		Provider  string                     `json:"provider"`
-		Materials []provider.ArticleMaterial `json:"materials"`
-	}
-	if err := json.Unmarshal([]byte(rev.CuratorInputSnapshotJSON), &snap); err != nil {
-		return nil, fmt.Errorf("%w: 冻结 Curator 材料快照不可解析: %w", ErrInvalidEditorialState, err)
-	}
-	byID := make(map[string]provider.ArticleMaterial, len(snap.Materials))
-	for _, m := range snap.Materials {
-		byID[m.KeyPointID] = m
-	}
-	materials := make([]provider.ArticleMaterial, 0, len(selected))
-	for _, id := range selected {
-		m, found := byID[id]
-		if !found {
-			return nil, fmt.Errorf("%w: 选中材料 %s 不在确认快照内", ErrInvalidEditorialState, id)
-		}
-		if m.SourceType == "" || m.SourceID == "" || m.CardVersion <= 0 ||
-			strings.TrimSpace(m.SourceTitle) == "" || strings.TrimSpace(m.Content) == "" || len(m.Citations) == 0 {
-			return nil, fmt.Errorf("%w: 冻结材料 %s 身份/内容/引用不完整", ErrInvalidEditorialState, id)
-		}
-		materials = append(materials, m)
+	materials, err := claimWritingFrozenMaterials(rev.MaterialPlanJSON, rev.CuratorInputSnapshotJSON)
+	if err != nil {
+		return nil, err
 	}
 
 	// 5b) R23：冻结选中的 OwnerNote（个人理解身份）——从 proposal 关联的构思
@@ -1969,16 +1934,9 @@ func (s *Store) enqueueClaimWritingOnce(ctx context.Context, briefID string, exp
 		return nil, err
 	}
 
-	// 6) 冻结 Writer 配置（R04）：读取当前 settings 的 Writer 角色并写入快照。
-	var writerProvider, writerModel string
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(writer_provider,''),COALESCE(writer_model,'') FROM settings WHERE id=1`).Scan(&writerProvider, &writerModel)
-	if errors.Is(err, sql.ErrNoRows) {
-		writerProvider, writerModel = "", ""
-	} else if err != nil {
+	writerProvider, writerModel, err := claimWriterSettingsTx(ctx, tx)
+	if err != nil {
 		return nil, err
-	}
-	if writerProvider == "" {
-		writerProvider = "groq"
 	}
 	model := provider.EffectiveModel(writerProvider, writerModel, string(models.JobClaimWriting))
 	input := ClaimWritingTaskInput{
@@ -2015,6 +1973,98 @@ func (s *Store) enqueueClaimWritingOnce(ctx context.Context, briefID string, exp
 		return nil, err
 	}
 	return &models.ProcessingJob{ID: jobID, SourceType: models.SourceEpisode, SourceID: draftID, JobType: models.JobClaimWriting, Status: models.StatusQueued}, nil
+}
+
+func confirmedClaimWritingBriefTx(ctx context.Context, tx *sql.Tx, briefID string, expectedVersion int) (string, int, error) {
+	// 1) 精确 confirmed + expected 验证：expected=current=confirmed 才可生成。
+	var proposalID string
+	var currentVersion, confirmedVersion int
+	var status string
+	err := tx.QueryRowContext(ctx, `SELECT creation_proposal_id,current_version,confirmed_version,status FROM creation_briefs WHERE id=?`, briefID).Scan(&proposalID, &currentVersion, &confirmedVersion, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, ErrNotFound
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	if status != "confirmed" || confirmedVersion == 0 {
+		return "", 0, fmt.Errorf("%w: exact confirmed Brief required", ErrInvalidEditorialState)
+	}
+	if expectedVersion != currentVersion || expectedVersion != confirmedVersion {
+		return "", 0, fmt.Errorf("%w: expected v%d, current v%d, confirmed v%d", ErrCreationBriefVersionConflict, expectedVersion, currentVersion, confirmedVersion)
+	}
+	return proposalID, confirmedVersion, nil
+}
+
+func claimWritingArticleLinkTx(ctx context.Context, tx *sql.Tx, briefID, proposalID string, confirmedVersion int) (linkID, articleProposalID, articleBriefID, profileID, audience string, err error) {
+	// 2) 持久文章链接：冻结全部精确桥接 ID；link 版本必须与确认版本一致。
+	var linkVersion int
+	err = tx.QueryRowContext(ctx, `SELECT id,article_proposal_id,article_brief_id,creation_brief_version FROM creation_article_links WHERE creation_brief_id=?`, briefID).Scan(&linkID, &articleProposalID, &articleBriefID, &linkVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", "", "", fmt.Errorf("%w: confirmed Brief 缺少持久文章链接", ErrInvalidEditorialState)
+	}
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	if linkVersion != confirmedVersion {
+		return "", "", "", "", "", fmt.Errorf("%w: 文章链接版本 %d 与确认版本 %d 不一致", ErrInvalidEditorialState, linkVersion, confirmedVersion)
+	}
+
+	// 3) Proposal 保持 accepted，读取画像与受众（同一事务内一致读）。
+	err = tx.QueryRowContext(ctx, `SELECT editorial_profile_id,COALESCE(audience,'') FROM creation_proposals WHERE id=? AND status='accepted'`, proposalID).Scan(&profileID, &audience)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", "", "", "", fmt.Errorf("%w: creation proposal 不再是 accepted", ErrInvalidEditorialState)
+	}
+	if err != nil {
+		return "", "", "", "", "", err
+	}
+	return linkID, articleProposalID, articleBriefID, profileID, audience, nil
+}
+
+func claimWritingFrozenMaterials(materialPlanJSON, snapshotJSON string) ([]provider.ArticleMaterial, error) {
+	selected, _, ok := parseMaterialPlan(materialPlanJSON)
+	if !ok || len(selected) == 0 {
+		return nil, fmt.Errorf("%w: selected materials required", ErrInvalidEditorialState)
+	}
+	var snap struct {
+		Provider  string                     `json:"provider"`
+		Materials []provider.ArticleMaterial `json:"materials"`
+	}
+	if err := json.Unmarshal([]byte(snapshotJSON), &snap); err != nil {
+		return nil, fmt.Errorf("%w: 冻结 Curator 材料快照不可解析: %w", ErrInvalidEditorialState, err)
+	}
+	byID := make(map[string]provider.ArticleMaterial, len(snap.Materials))
+	for _, m := range snap.Materials {
+		byID[m.KeyPointID] = m
+	}
+	materials := make([]provider.ArticleMaterial, 0, len(selected))
+	for _, id := range selected {
+		m, found := byID[id]
+		if !found {
+			return nil, fmt.Errorf("%w: 选中材料 %s 不在确认快照内", ErrInvalidEditorialState, id)
+		}
+		if m.SourceType == "" || m.SourceID == "" || m.CardVersion <= 0 ||
+			strings.TrimSpace(m.SourceTitle) == "" || strings.TrimSpace(m.Content) == "" || len(m.Citations) == 0 {
+			return nil, fmt.Errorf("%w: 冻结材料 %s 身份/内容/引用不完整", ErrInvalidEditorialState, id)
+		}
+		materials = append(materials, m)
+	}
+	return materials, nil
+}
+
+func claimWriterSettingsTx(ctx context.Context, tx *sql.Tx) (string, string, error) {
+	// 6) 冻结 Writer 配置（R04）：读取当前 settings 的 Writer 角色并写入快照。
+	var writerProvider, writerModel string
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(writer_provider,''),COALESCE(writer_model,'') FROM settings WHERE id=1`).Scan(&writerProvider, &writerModel)
+	if errors.Is(err, sql.ErrNoRows) {
+		writerProvider, writerModel = "", ""
+	} else if err != nil {
+		return "", "", err
+	}
+	if writerProvider == "" {
+		writerProvider = "groq"
+	}
+	return writerProvider, writerModel, nil
 }
 
 // findOrCreateWriterDraftTx 复用或建立 Writer 专属草稿映射（claim_writing_drafts，

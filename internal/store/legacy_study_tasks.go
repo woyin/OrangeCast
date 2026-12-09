@@ -128,26 +128,41 @@ func (s *Store) SubmitLegacyStudyTurn(ctx context.Context, sourceType models.Sou
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, false, err
 	}
-	// Permission is checked before reading the transcript, including local_only.
-	if err = checkQuestionStudySource(ctx, s.DB, QuestionStudySource{string(sourceType), sourceID}, cfg.Provider); err != nil {
+	in, err := s.freezeLegacyStudyInput(ctx, sourceType, sourceID, question, cfg)
+	if err != nil {
 		return nil, nil, false, err
+	}
+	return s.submitLegacyStudyInput(ctx, in, sessionID, expected, key, hash)
+}
+
+func (s *Store) freezeLegacyStudyInput(ctx context.Context, sourceType models.SourceType, sourceID, question string, cfg provider.QuestionStudyConfig) (LegacyStudyJobInput, error) {
+	// Permission is checked before reading the transcript, including local_only.
+	if err := checkQuestionStudySource(ctx, s.DB, QuestionStudySource{string(sourceType), sourceID}, cfg.Provider); err != nil {
+		return LegacyStudyJobInput{}, err
 	}
 	snapshot, err := s.FreezeSourceSnapshot(ctx, sourceType, sourceID)
 	if err != nil {
-		return nil, nil, false, err
+		return LegacyStudyJobInput{}, err
 	}
 	av, err := s.GetCurrentVersion(ctx, sourceType, sourceID, KindTranscript)
 	if err != nil {
-		return nil, nil, false, err
+		return LegacyStudyJobInput{}, err
 	}
 	if av.ID != snapshot.ContentVersionID || len(av.Payload) > 2*1024*1024 {
-		return nil, nil, false, ErrConflict
+		return LegacyStudyJobInput{}, ErrConflict
 	}
 	var tp provider.TranscriptPayload
 	if json.Unmarshal([]byte(av.Payload), &tp) != nil || len(tp.Segments) == 0 || len(tp.Segments) > 10000 {
-		return nil, nil, false, ErrInvalidEditorialState
+		return LegacyStudyJobInput{}, ErrInvalidEditorialState
 	}
-	scope := provider.LegacyStudyScope{Question: question, Segments: tp.Segments}
+	return LegacyStudyJobInput{
+		Version: LegacyStudyTaskVersion, Stage: "generate", SourceType: sourceType, SourceID: sourceID,
+		SnapshotID: snapshot.ID, ContentVersionID: av.ID, Config: cfg,
+		Scope: provider.LegacyStudyScope{Question: question, Segments: tp.Segments},
+	}, nil
+}
+
+func (s *Store) submitLegacyStudyInput(ctx context.Context, in LegacyStudyJobInput, sessionID string, expected int, key, hash string) (*LegacyStudyTurn, *models.ProcessingJob, bool, error) {
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, nil, false, err
@@ -168,96 +183,15 @@ func (s *Store) SubmitLegacyStudyTurn(ctx context.Context, sourceType models.Sou
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, false, err
 	}
-	if sessionID == "" {
-		if expected != 1 {
-			return nil, nil, false, ErrConflict
-		}
-		sessionID = uuid.NewString()
-		title := []rune(question)
-		if len(title) > 40 {
-			title = title[:40]
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO study_sessions(id,source_type,source_id,title)VALUES(?,?,?,?)`, sessionID, sourceType, sourceID, string(title))
-		if err != nil {
-			return nil, nil, false, err
-		}
-	}
-	var boundType, boundID string
-	var revision int
-	err = tx.QueryRowContext(ctx, `SELECT source_type,source_id,revision FROM study_sessions WHERE id=?`, sessionID).Scan(&boundType, &boundID, &revision)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, false, ErrNotFound
-	}
+	in.SessionID, err = prepareLegacyStudySession(ctx, tx, in.SourceType, in.SourceID, sessionID, expected, in.Scope.Question)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if boundType != string(sourceType) || boundID != sourceID || revision != expected {
-		return nil, nil, false, ErrConflict
-	}
-	var pending bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM legacy_study_turns WHERE session_id=? AND state IN('queued','running','response_saved','checking','unknown'))`, sessionID).Scan(&pending); err != nil {
-		return nil, nil, false, err
-	}
-	if pending {
-		return nil, nil, false, ErrConflict
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT role,content,reference_segment_ids FROM (SELECT rowid,role,content,reference_segment_ids FROM study_messages WHERE session_id=? AND suppressed=0 ORDER BY rowid DESC LIMIT 6) ORDER BY rowid`, sessionID)
+	in.Scope.History, err = loadLegacyStudyHistory(ctx, tx, in.SessionID)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	for rows.Next() {
-		var m provider.StudyChatMessage
-		var refs string
-		if err = rows.Scan(&m.Role, &m.Content, &refs); err != nil {
-			rows.Close()
-			return nil, nil, false, err
-		}
-		if len(m.Content) > 16384 {
-			rows.Close()
-			return nil, nil, false, ErrInvalidEditorialState
-		}
-		_ = json.Unmarshal([]byte(refs), &m.ReferenceSegmentIDs)
-		scope.History = append(scope.History, m)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, nil, false, err
-	}
-	estimate, err := provider.EstimateLegacyStudy(scope, "generate", nil)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if err = freezeQuestionStudyPrice(ctx, tx, cfg.Provider, cfg.GenerationModel, estimate); err != nil {
-		return nil, nil, false, err
-	}
-	turnID, jobID := uuid.NewString(), uuid.NewString()
-	in := LegacyStudyJobInput{Version: LegacyStudyTaskVersion, Stage: "generate", TurnID: turnID, SessionID: sessionID, SourceType: sourceType, SourceID: sourceID, SnapshotID: snapshot.ID, ContentVersionID: av.ID, Scope: scope, Config: cfg, Estimate: estimate}
-	if err = checkLegacyStudyScope(ctx, tx, in); err != nil {
-		return nil, nil, false, err
-	}
-	raw, _ := json.Marshal(in)
-	_, err = tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'study_chat',?,'question_study','queued',?,?,?,?,?,'study')`, jobID, sessionID, "legacy-study:"+turnID+":generate", string(raw), in.Version, cfg.Provider, in.Model())
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if err = checkRunControl(ctx, tx, jobID); err != nil {
-		return nil, nil, false, err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO legacy_study_turns(id,session_id,request_key,generation_job_id)VALUES(?,?,?,?)`, turnID, sessionID, key, jobID)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO legacy_study_requests(request_key,payload_hash,turn_id,job_id)VALUES(?,?,?,?)`, key, hash, turnID, jobID)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO study_messages(id,session_id,role,content)VALUES(?,?,'user',?)`, uuid.NewString(), sessionID, question)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE study_sessions SET revision=revision+1,updated_at=datetime('now') WHERE id=?`, sessionID)
-	if err != nil {
+	if err = insertLegacyStudyTurn(ctx, tx, in, key, hash); err != nil {
 		return nil, nil, false, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -266,6 +200,112 @@ func (s *Store) SubmitLegacyStudyTurn(ctx context.Context, sourceType models.Sou
 	t, j, e := s.LegacyStudyRequest(ctx, key)
 	return t, j, true, e
 }
+
+func prepareLegacyStudySession(ctx context.Context, tx *sql.Tx, sourceType models.SourceType, sourceID, sessionID string, expected int, question string) (string, error) {
+	if sessionID == "" {
+		if expected != 1 {
+			return "", ErrConflict
+		}
+		sessionID = uuid.NewString()
+		title := []rune(question)
+		if len(title) > 40 {
+			title = title[:40]
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO study_sessions(id,source_type,source_id,title)VALUES(?,?,?,?)`, sessionID, sourceType, sourceID, string(title))
+		if err != nil {
+			return "", err
+		}
+	}
+	var boundType, boundID string
+	var revision int
+	err := tx.QueryRowContext(ctx, `SELECT source_type,source_id,revision FROM study_sessions WHERE id=?`, sessionID).Scan(&boundType, &boundID, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if boundType != string(sourceType) || boundID != sourceID || revision != expected {
+		return "", ErrConflict
+	}
+	var pending bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM legacy_study_turns WHERE session_id=? AND state IN('queued','running','response_saved','checking','unknown'))`, sessionID).Scan(&pending); err != nil {
+		return "", err
+	}
+	if pending {
+		return "", ErrConflict
+	}
+	return sessionID, nil
+}
+
+func loadLegacyStudyHistory(ctx context.Context, tx *sql.Tx, sessionID string) ([]provider.StudyChatMessage, error) {
+	var history []provider.StudyChatMessage
+	rows, err := tx.QueryContext(ctx, `SELECT role,content,reference_segment_ids FROM (SELECT rowid,role,content,reference_segment_ids FROM study_messages WHERE session_id=? AND suppressed=0 ORDER BY rowid DESC LIMIT 6) ORDER BY rowid`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var m provider.StudyChatMessage
+		var refs string
+		if err = rows.Scan(&m.Role, &m.Content, &refs); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if len(m.Content) > 16384 {
+			rows.Close()
+			return nil, ErrInvalidEditorialState
+		}
+		_ = json.Unmarshal([]byte(refs), &m.ReferenceSegmentIDs)
+		history = append(history, m)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	return history, nil
+}
+
+func insertLegacyStudyTurn(ctx context.Context, tx *sql.Tx, in LegacyStudyJobInput, key, hash string) error {
+	estimate, err := provider.EstimateLegacyStudy(in.Scope, "generate", nil)
+	if err != nil {
+		return err
+	}
+	if err = freezeQuestionStudyPrice(ctx, tx, in.Config.Provider, in.Config.GenerationModel, estimate); err != nil {
+		return err
+	}
+	in.TurnID, in.Estimate = uuid.NewString(), estimate
+	jobID := uuid.NewString()
+	if err = checkLegacyStudyScope(ctx, tx, in); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(in)
+	_, err = tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'study_chat',?,'question_study','queued',?,?,?,?,?,'study')`, jobID, in.SessionID, "legacy-study:"+in.TurnID+":generate", string(raw), in.Version, in.Config.Provider, in.Model())
+	if err != nil {
+		return err
+	}
+	if err = checkRunControl(ctx, tx, jobID); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO legacy_study_turns(id,session_id,request_key,generation_job_id)VALUES(?,?,?,?)`, in.TurnID, in.SessionID, key, jobID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO legacy_study_requests(request_key,payload_hash,turn_id,job_id)VALUES(?,?,?,?)`, key, hash, in.TurnID, jobID)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO study_messages(id,session_id,role,content)VALUES(?,?,'user',?)`, uuid.NewString(), in.SessionID, in.Scope.Question)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE study_sessions SET revision=revision+1,updated_at=datetime('now') WHERE id=?`, in.SessionID)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
 func checkLegacyStudyScope(ctx context.Context, q reviewReader, in LegacyStudyJobInput) error {
 	if in.Version != LegacyStudyTaskVersion || !validLegacyConfig(in.Config) || (in.Stage != "generate" && in.Stage != "review") || in.Estimate == nil {
 		return ErrInvalidEditorialState
@@ -517,52 +557,76 @@ func (s *Store) RetryLegacyStudy(ctx context.Context, id, key string, expected i
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, false, err
 	}
-	var status, frozen, checkpoint string
-	var revision int
-	var started bool
-	err = tx.QueryRowContext(ctx, `SELECT status,input_snapshot_json,checkpoint_json,control_revision,remote_call_started FROM processing_jobs WHERE id=? AND source_type='study_chat'`, id).Scan(&status, &frozen, &checkpoint, &revision, &started)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, ErrNotFound
-	}
+	in, frozen, checkpoint, started, err := loadLegacyStudyRetryInput(ctx, tx, id, expected)
 	if err != nil {
 		return nil, false, err
 	}
+	jobID, raw, restored, err := prepareLegacyStudyRetry(ctx, tx, id, frozen, checkpoint, in, started, allowUnknown)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := insertLegacyStudyRetry(ctx, tx, id, key, receiptKey, hash, jobID, in, raw, restored); err != nil {
+		return nil, false, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	job, err := s.GetJob(ctx, jobID)
+	return job, true, err
+}
+
+func loadLegacyStudyRetryInput(ctx context.Context, tx *sql.Tx, id string, expected int) (LegacyStudyJobInput, string, string, bool, error) {
+	var status, frozen, checkpoint string
+	var revision int
+	var started bool
+	err := tx.QueryRowContext(ctx, `SELECT status,input_snapshot_json,checkpoint_json,control_revision,remote_call_started FROM processing_jobs WHERE id=? AND source_type='study_chat'`, id).Scan(&status, &frozen, &checkpoint, &revision, &started)
+	if errors.Is(err, sql.ErrNoRows) {
+		return LegacyStudyJobInput{}, "", "", false, ErrNotFound
+	}
+	if err != nil {
+		return LegacyStudyJobInput{}, "", "", false, err
+	}
 	if status != "failed" || revision != expected {
-		return nil, false, ErrConflict
+		return LegacyStudyJobInput{}, "", "", false, ErrConflict
 	}
 	var in LegacyStudyJobInput
 	if json.Unmarshal([]byte(frozen), &in) != nil || in.Version != LegacyStudyTaskVersion {
-		return nil, false, ErrInvalidEditorialState
+		return LegacyStudyJobInput{}, "", "", false, ErrInvalidEditorialState
 	}
 	if err = checkLegacyStudyScope(ctx, tx, in); err != nil {
-		return nil, false, err
+		return LegacyStudyJobInput{}, "", "", false, err
 	}
 	var active bool
 	if err = tx.QueryRowContext(ctx, `SELECT state!='accepted' AND CASE WHEN ?='review' THEN check_job_id ELSE generation_job_id END=? FROM legacy_study_turns WHERE id=?`, in.Stage, id, in.TurnID).Scan(&active); err != nil {
-		return nil, false, err
+		return LegacyStudyJobInput{}, "", "", false, err
 	}
 	if !active {
-		return nil, false, ErrConflict
+		return LegacyStudyJobInput{}, "", "", false, ErrConflict
 	}
+	return in, frozen, checkpoint, started, nil
+}
+
+func prepareLegacyStudyRetry(ctx context.Context, tx *sql.Tx, id, frozen, checkpoint string, in LegacyStudyJobInput, started, allowUnknown bool) (string, []byte, string, error) {
 	var saved QuestionStudyCheckpoint
 	if checkpoint != "" {
 		if json.Unmarshal([]byte(checkpoint), &saved) != nil || saved.Version != in.Version || saved.JobID != id || saved.InputHash != fmt.Sprintf("%x", sha256.Sum256([]byte(frozen))) || saved.Response == nil {
-			return nil, false, ErrConflict
+			return "", nil, "", ErrConflict
 		}
 		if in.OriginJobID == "" {
 			in.OriginJobID = id
 		}
 	} else {
 		if started && !allowUnknown {
-			return nil, false, fmt.Errorf("%w: 远端结果未知，新尝试可能再次计费", ErrConflict)
+			return "", nil, "", fmt.Errorf("%w: 远端结果未知，新尝试可能再次计费", ErrConflict)
 		}
 		in.OriginJobID = ""
+		var err error
 		in.Estimate, err = provider.EstimateLegacyStudy(in.Scope, in.Stage, in.Answer)
 		if err != nil {
-			return nil, false, err
+			return "", nil, "", err
 		}
 		if err = freezeQuestionStudyPrice(ctx, tx, in.Config.Provider, in.Model(), in.Estimate); err != nil {
-			return nil, false, err
+			return "", nil, "", err
 		}
 	}
 	jobID := uuid.NewString()
@@ -574,32 +638,32 @@ func (s *Store) RetryLegacyStudy(ctx context.Context, id, key string, expected i
 		encoded, _ := json.Marshal(saved)
 		restored = string(encoded)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,checkpoint_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'study_chat',?,'question_study','queued',?,?,?,?,?,?,'study')`, jobID, in.SessionID, "legacy-study:retry:"+key, string(raw), restored, in.Version, in.Config.Provider, in.Model())
+	return jobID, raw, restored, nil
+}
+
+func insertLegacyStudyRetry(ctx context.Context, tx *sql.Tx, id, key, receiptKey, hash, jobID string, in LegacyStudyJobInput, raw []byte, restored string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO processing_jobs(id,source_type,source_id,job_type,status,intent_id,input_snapshot_json,checkpoint_json,config_version,configured_provider,configured_model,run_lane)VALUES(?,'study_chat',?,'question_study','queued',?,?,?,?,?,?,'study')`, jobID, in.SessionID, "legacy-study:retry:"+key, string(raw), restored, in.Version, in.Config.Provider, in.Model())
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	if err = checkRunControl(ctx, tx, jobID); err != nil {
-		return nil, false, err
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE processing_jobs SET control_revision=control_revision+1 WHERE id=?`, id)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE legacy_study_turns SET generation_job_id=CASE WHEN ?='generate' THEN ? ELSE generation_job_id END,check_job_id=CASE WHEN ?='review' THEN ? ELSE check_job_id END,state='queued',feedback='' WHERE id=?`, in.Stage, jobID, in.Stage, jobID, in.TurnID)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE study_sessions SET revision=revision+1 WHERE id=?`, in.SessionID)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO legacy_study_requests(request_key,payload_hash,turn_id,job_id)VALUES(?,?,?,?)`, receiptKey, hash, in.TurnID, jobID)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, false, err
-	}
-	job, err := s.GetJob(ctx, jobID)
-	return job, true, err
+	return nil
 }

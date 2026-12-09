@@ -86,53 +86,21 @@ func indexCardKeyPoints(ctx context.Context, tx *sql.Tx, sourceType models.Sourc
 		description := strings.TrimSpace(kp.Description)
 		key := keyPointReconciliationKey(cites, content)
 		old, exists := oldRows[key]
-		kpID := ""
-		changed := false
+		var kpID string
+		var changed bool
+		var err error
 		if exists {
 			kpID = old.ID
 			matched[key] = true
-			if old.CardVersion != cardVersion || old.TimeStart != start || old.TimeEnd != end || old.Description != description {
-				if _, err := tx.ExecContext(ctx,
-					`UPDATE keypoint_index SET card_version=?, time_start=?, time_end=?, description=? WHERE id=?`,
-					cardVersion, start, end, description, kpID); err != nil {
-					return stats, fmt.Errorf("更新 keypoint_index: %w", err)
-				}
-				stats.Updated++
-				changed = true
-			} else {
-				stats.Kept++
-			}
-			// 重现的历史 stale 重点恢复有效。
-			if old.EvidenceStatus != "valid" {
-				if _, err := tx.ExecContext(ctx,
-					`UPDATE keypoint_index SET evidence_status='valid', stale_at=NULL, stale_reason='' WHERE id=?`, kpID); err != nil {
-					return stats, err
-				}
-			}
+			changed, err = reconcileMatchedKeyPoint(ctx, tx, old, cardVersion, start, end, description, stats)
 		} else {
-			kpID = uuid.NewString()
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO keypoint_index (id, source_type, source_id, source_title, content, description, citations_json, relation_kind, time_start, time_end, card_version, origin, production_status, evidence_status, quality_status, created_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
-				kpID, string(sourceType), sourceID, sourceTitle,
-				content, description,
-				string(citationsJSON), string(models.RelationCitation), start, end, cardVersion,
-				string(models.KeyPointAutomatic), string(models.KeyPointInbox), "valid", string(models.KeyPointNeedsReview)); err != nil {
-				return stats, fmt.Errorf("写入 keypoint_index: %w", err)
-			}
-			stats.New++
+			kpID, err = insertCardKeyPoint(ctx, tx, sourceType, sourceID, sourceTitle, content, description, citationsJSON, start, end, cardVersion, stats)
 			changed = true
 		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM keypoint_search WHERE keypoint_id=?`, kpID); err != nil {
+		if err != nil {
 			return stats, err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO keypoint_search (keypoint_id, content, description, source_title) VALUES (?, ?, ?, ?)`,
-			kpID, content, description, sourceTitle); err != nil {
-			return stats, err
-		}
-		if err := indexLocalKeyPointEmbedding(ctx, tx, kpID, content+" "+description+" "+sourceTitle); err != nil {
+		if err := refreshCardKeyPointSearch(ctx, tx, kpID, content, description, sourceTitle); err != nil {
 			return stats, err
 		}
 		// K03：MaterialChange 只标记"已具备发现资格重点的实质变化"——
@@ -147,6 +115,64 @@ func indexCardKeyPoints(ctx context.Context, tx *sql.Tx, sourceType models.Sourc
 		}
 	}
 
+	return stats, reconcileUnmatchedKeyPoints(ctx, tx, oldRows, matched, stats)
+}
+
+func insertCardKeyPoint(ctx context.Context, tx *sql.Tx, sourceType models.SourceType, sourceID, sourceTitle, content, description string, citationsJSON []byte, start, end float64, cardVersion int, stats *KeyPointReconcileStats) (string, error) {
+	kpID := uuid.NewString()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO keypoint_index (id, source_type, source_id, source_title, content, description, citations_json, relation_kind, time_start, time_end, card_version, origin, production_status, evidence_status, quality_status, created_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+		kpID, string(sourceType), sourceID, sourceTitle,
+		content, description,
+		string(citationsJSON), string(models.RelationCitation), start, end, cardVersion,
+		string(models.KeyPointAutomatic), string(models.KeyPointInbox), "valid", string(models.KeyPointNeedsReview)); err != nil {
+		return "", fmt.Errorf("写入 keypoint_index: %w", err)
+	}
+	stats.New++
+	return kpID, nil
+}
+
+func refreshCardKeyPointSearch(ctx context.Context, tx *sql.Tx, kpID, content, description, sourceTitle string) error {
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM keypoint_search WHERE keypoint_id=?`, kpID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO keypoint_search (keypoint_id, content, description, source_title) VALUES (?, ?, ?, ?)`,
+		kpID, content, description, sourceTitle); err != nil {
+		return err
+	}
+	if err := indexLocalKeyPointEmbedding(ctx, tx, kpID, content+" "+description+" "+sourceTitle); err != nil {
+		return err
+	}
+	return nil
+}
+
+func reconcileMatchedKeyPoint(ctx context.Context, tx *sql.Tx, old *automaticKeyPointRow, cardVersion int, start, end float64, description string, stats *KeyPointReconcileStats) (bool, error) {
+	changed := false
+	if old.CardVersion != cardVersion || old.TimeStart != start || old.TimeEnd != end || old.Description != description {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE keypoint_index SET card_version=?, time_start=?, time_end=?, description=? WHERE id=?`,
+			cardVersion, start, end, description, old.ID); err != nil {
+			return false, fmt.Errorf("更新 keypoint_index: %w", err)
+		}
+		stats.Updated++
+		changed = true
+	} else {
+		stats.Kept++
+	}
+	// 重现的历史 stale 重点恢复有效。
+	if old.EvidenceStatus != "valid" {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE keypoint_index SET evidence_status='valid', stale_at=NULL, stale_reason='' WHERE id=?`, old.ID); err != nil {
+			return false, err
+		}
+	}
+	return changed, nil
+}
+
+func reconcileUnmatchedKeyPoints(ctx context.Context, tx *sql.Tx, oldRows map[string]*automaticKeyPointRow, matched map[string]bool, stats *KeyPointReconcileStats) error {
 	// 未匹配旧自动重点：被人工派生/Owner 决策/Owner 触碰 → 标 stale 保留；否则删除。
 	for key, old := range oldRows {
 		if matched[key] {
@@ -154,26 +180,26 @@ func indexCardKeyPoints(ctx context.Context, tx *sql.Tx, sourceType models.Sourc
 		}
 		dep, err := keyPointHasDependencies(ctx, tx, old.ID, old.ProductionStatus, old.QualityStatus)
 		if err != nil {
-			return stats, err
+			return err
 		}
 		if dep {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE keypoint_index SET evidence_status='stale', stale_at=datetime('now'), stale_reason='重分析后未能匹配该重点' WHERE id=?`,
 				old.ID); err != nil {
-				return stats, err
+				return err
 			}
 			stats.Staled++
 		} else {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM keypoint_search WHERE keypoint_id=?`, old.ID); err != nil {
-				return stats, err
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM keypoint_index WHERE id=?`, old.ID); err != nil {
-				return stats, err
+				return err
 			}
 			stats.Removed++
 		}
 	}
-	return stats, nil
+	return nil
 }
 
 // keyPointHasDependencies 判断未被匹配的旧重点是否需要保留为 stale：

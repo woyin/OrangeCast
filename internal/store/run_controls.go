@@ -91,15 +91,7 @@ func (s *Store) ChangeRunControl(ctx context.Context, kind, target, action, reas
 	if expected < 1 || reason == "" || len([]rune(reason)) > 1000 || priority < -10 || priority > 10 {
 		return ErrInvalidEditorialState
 	}
-	if kind == "job" {
-		if action != "stop" && action != "priority" && action != "resume_queue" {
-			return ErrInvalidEditorialState
-		}
-	} else if kind == "lane" || kind == "direction" {
-		if action != "pause" && action != "resume" {
-			return ErrInvalidEditorialState
-		}
-	} else {
+	if !validRunControlAction(kind, action) {
 		return ErrInvalidEditorialState
 	}
 	raw, _ := json.Marshal([]any{kind, target, action, reason, expected, priority})
@@ -121,63 +113,9 @@ func (s *Store) ChangeRunControl(ctx context.Context, kind, target, action, reas
 		return err
 	}
 	if kind == "job" {
-		var status, lane string
-		var rev int
-		var stopped bool
-		if err = tx.QueryRowContext(ctx, `SELECT status,run_lane,control_revision,stop_requested FROM processing_jobs WHERE id=?`, target).Scan(&status, &lane, &rev, &stopped); errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		} else if err != nil {
-			return err
-		}
-		if lane == "" || rev != expected {
-			return ErrConflict
-		}
-		if action == "priority" {
-			if status != "queued" || stopped {
-				return ErrConflict
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE processing_jobs SET priority=?,control_revision=control_revision+1 WHERE id=?`, priority, target)
-		} else if action == "resume_queue" {
-			var remote bool
-			if err = tx.QueryRowContext(ctx, `SELECT remote_call_started FROM processing_jobs WHERE id=?`, target).Scan(&remote); err != nil {
-				return err
-			}
-			if status != "queued" || !stopped || remote {
-				return ErrConflict
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE processing_jobs SET stop_requested=0,control_revision=control_revision+1 WHERE id=?`, target)
-		} else {
-			if status != "queued" && status != "running" {
-				return ErrConflict
-			}
-			_, err = tx.ExecContext(ctx, `UPDATE processing_jobs SET stop_requested=1,control_revision=control_revision+1 WHERE id=?`, target)
-		}
+		err = changeJobRunControl(ctx, tx, target, action, expected, priority)
 	} else {
-		if kind == "direction" {
-			var exists bool
-			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE run_lane!='' AND source_type||':'||source_id=?)`, target).Scan(&exists); err != nil {
-				return err
-			}
-			if !exists {
-				return ErrNotFound
-			}
-		}
-		var rev int
-		err = tx.QueryRowContext(ctx, `SELECT revision FROM run_controls WHERE kind=? AND target=?`, kind, target).Scan(&rev)
-		if errors.Is(err, sql.ErrNoRows) && kind == "direction" {
-			rev = 1
-			_, err = tx.ExecContext(ctx, `INSERT INTO run_controls(kind,target)VALUES(?,?)`, kind, target)
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		if rev != expected {
-			return ErrConflict
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE run_controls SET paused=?,reason=?,revision=revision+1,updated_at=datetime('now') WHERE kind=? AND target=?`, action == "pause", reason, kind, target)
+		err = changeGroupRunControl(ctx, tx, kind, target, action, reason, expected)
 	}
 	if err != nil {
 		return err
@@ -186,6 +124,96 @@ func (s *Store) ChangeRunControl(ctx context.Context, kind, target, action, reas
 		return err
 	}
 	return tx.Commit()
+}
+
+func validRunControlAction(kind, action string) bool {
+	switch kind {
+	case "job":
+		return action == "stop" || action == "priority" || action == "resume_queue"
+	case "lane", "direction":
+		return action == "pause" || action == "resume"
+	default:
+		return false
+	}
+}
+
+func changeJobRunControl(ctx context.Context, tx *sql.Tx, target, action string, expected, priority int) error {
+	var status, lane string
+	var rev int
+	var stopped bool
+	if err := tx.QueryRowContext(ctx, `SELECT status,run_lane,control_revision,stop_requested FROM processing_jobs WHERE id=?`, target).Scan(&status, &lane, &rev, &stopped); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if lane == "" || rev != expected {
+		return ErrConflict
+	}
+	switch action {
+	case "priority":
+		return changeRunPriority(ctx, tx, target, status, stopped, priority)
+	case "resume_queue":
+		return resumeQueuedRun(ctx, tx, target, status, stopped)
+	default:
+		return stopRun(ctx, tx, target, status)
+	}
+}
+
+func changeRunPriority(ctx context.Context, tx *sql.Tx, target, status string, stopped bool, priority int) error {
+	if status != "queued" || stopped {
+		return ErrConflict
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE processing_jobs SET priority=?,control_revision=control_revision+1 WHERE id=?`, priority, target)
+	return err
+}
+
+func resumeQueuedRun(ctx context.Context, tx *sql.Tx, target, status string, stopped bool) error {
+	var remote bool
+	if err := tx.QueryRowContext(ctx, `SELECT remote_call_started FROM processing_jobs WHERE id=?`, target).Scan(&remote); err != nil {
+		return err
+	}
+	if status != "queued" || !stopped || remote {
+		return ErrConflict
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE processing_jobs SET stop_requested=0,control_revision=control_revision+1 WHERE id=?`, target)
+	return err
+}
+
+func stopRun(ctx context.Context, tx *sql.Tx, target, status string) error {
+	if status != "queued" && status != "running" {
+		return ErrConflict
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE processing_jobs SET stop_requested=1,control_revision=control_revision+1 WHERE id=?`, target)
+	return err
+}
+
+func changeGroupRunControl(ctx context.Context, tx *sql.Tx, kind, target, action, reason string, expected int) error {
+	if kind == "direction" {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE run_lane!='' AND source_type||':'||source_id=?)`, target).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return ErrNotFound
+		}
+	}
+	var rev int
+	err := tx.QueryRowContext(ctx, `SELECT revision FROM run_controls WHERE kind=? AND target=?`, kind, target).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) && kind == "direction" {
+		rev = 1
+		_, err = tx.ExecContext(ctx, `INSERT INTO run_controls(kind,target)VALUES(?,?)`, kind, target)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if rev != expected {
+		return ErrConflict
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE run_controls SET paused=?,reason=?,revision=revision+1,updated_at=datetime('now') WHERE kind=? AND target=?`, action == "pause", reason, kind, target)
+	return err
 }
 
 // RunRecord contains only recorded metadata; authenticated URLs and raw checkpoints stay private.

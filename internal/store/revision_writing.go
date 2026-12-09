@@ -315,9 +315,49 @@ func (s *Store) SaveClaimRevisionOutput(ctx context.Context, jobID string, resul
 	}
 	defer tx.Rollback()
 
+	input, err := loadClaimRevisionInputTx(ctx, tx, jobID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(providerName) == "" {
+		providerName = input.Provider
+	}
+	if strings.TrimSpace(modelName) == "" {
+		modelName = input.Model
+	}
+	if err := validateClaimRevisionOutput(input, result); err != nil {
+		return nil, err
+	}
+	existingID, replay, err := checkClaimRevisionReplayTx(ctx, tx, jobID, input, result)
+	if err != nil {
+		return nil, err
+	}
+	var revision *models.ArticleRevision
+	if !replay {
+		revision, err = insertClaimRevisionTx(ctx, tx, jobID, input, result, providerName, modelName)
+		if err != nil {
+			return nil, err
+		}
+		if err := insertClaimRevisionMapsTx(ctx, tx, revision.ID, input, result); err != nil {
+			return nil, err
+		}
+	}
+	if err := confirmRevisionJobResultTx(ctx, tx, jobID, input, result, providerName, modelName); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if replay {
+		return s.GetArticleRevision(ctx, existingID)
+	}
+	return revision, nil
+}
+
+func loadClaimRevisionInputTx(ctx context.Context, tx *sql.Tx, jobID string) (*RevisionWritingTaskInput, error) {
 	// 任务身份与冻结输入。
 	var jobType, snapshot string
-	err = tx.QueryRowContext(ctx, `SELECT job_type, COALESCE(input_snapshot_json,'') FROM processing_jobs WHERE id=?`, jobID).Scan(&jobType, &snapshot)
+	err := tx.QueryRowContext(ctx, `SELECT job_type, COALESCE(input_snapshot_json,'') FROM processing_jobs WHERE id=?`, jobID).Scan(&jobType, &snapshot)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: revision job missing", ErrNotFound)
 	}
@@ -331,14 +371,12 @@ func (s *Store) SaveClaimRevisionOutput(ctx context.Context, jobID string, resul
 	if err := json.Unmarshal([]byte(snapshot), input); err != nil || input.BaseRevisionID == "" || input.Kind != "ai_revision" {
 		return nil, fmt.Errorf("%w: AI 修订任务缺少冻结输入快照", ErrInvalidEditorialState)
 	}
-	if strings.TrimSpace(providerName) == "" {
-		providerName = input.Provider
-	}
-	if strings.TrimSpace(modelName) == "" {
-		modelName = input.Model
-	}
+	return input, nil
+}
+
+func validateClaimRevisionOutput(input *RevisionWritingTaskInput, result *provider.ClaimAwareWritingResult) error {
 	if strings.TrimSpace(result.Title) == "" || strings.TrimSpace(result.Markdown) == "" || len(result.ClaimMap) == 0 {
-		return nil, fmt.Errorf("%w: AI 修订必须返回非空标题、正文与完整 ClaimMap", ErrInvalidEditorialState)
+		return fmt.Errorf("%w: AI 修订必须返回非空标题、正文与完整 ClaimMap", ErrInvalidEditorialState)
 	}
 	// store 侧再次校验（不信任重放）：与 provider/queue 同一份专用修订校验
 	//（ValidateClaimMap + 新正文唯一 excerpt + 映射无重复 + 保留片段身份完整）。
@@ -351,107 +389,129 @@ func (s *Store) SaveClaimRevisionOutput(ctx context.Context, jobID string, resul
 		ExistingClaimMap: convertEntriesToProvider(input.ExistingClaimMap),
 	}
 	if err := provider.ValidateClaimRevisionMap(result, req); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidEditorialState, err)
+		return fmt.Errorf("%w: %v", ErrInvalidEditorialState, err)
 	}
+	return nil
+}
 
+func checkClaimRevisionReplayTx(ctx context.Context, tx *sql.Tx, jobID string, input *RevisionWritingTaskInput, result *provider.ClaimAwareWritingResult) (string, bool, error) {
 	// origin-job 幂等重放：同任务已落 revision 时校验 title/markdown/ClaimMap 完整
 	// 身份集合一致（excerpt/kind/materials/source/citations），任何漂移都拒绝。
 	var existingID, existingTitle, existingMarkdown string
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT id,title,markdown FROM article_revisions WHERE draft_id=? AND origin_job_id=?`,
 		input.DraftID, jobID).Scan(&existingID, &existingTitle, &existingMarkdown)
-	if err == nil {
-		if existingTitle != result.Title || existingMarkdown != result.Markdown {
-			return nil, fmt.Errorf("%w: 重放输出与持久修订不一致", ErrInvalidEditorialState)
-		}
-		rows, err := tx.QueryContext(ctx,
-			`SELECT excerpt, claim_kind, material_ids_json, source_title, citation_refs_json
-			 FROM claim_map_entries WHERE draft_id=? AND revision_id=? ORDER BY excerpt`, input.DraftID, existingID)
-		if err != nil {
-			return nil, err
-		}
-		persisted := map[string]models.ClaimMapEntry{}
-		persistedRows := 0
-		for rows.Next() {
-			var e models.ClaimMapEntry
-			var materials, citations string
-			if err := rows.Scan(&e.Excerpt, &e.ClaimKind, &materials, &e.SourceTitle, &citations); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if err := json.Unmarshal([]byte(materials), &e.MaterialIDs); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("解析持久 ClaimMap 材料 ID: %w", err)
-			}
-			if err := json.Unmarshal([]byte(citations), &e.CitationRefs); err != nil {
-				rows.Close()
-				return nil, fmt.Errorf("解析持久 ClaimMap 引用: %w", err)
-			}
-			if _, dup := persisted[e.Excerpt]; dup {
-				rows.Close()
-				return nil, fmt.Errorf("%w: 持久 ClaimMap 存在重复 excerpt %q（身份歧义）", ErrInvalidEditorialState, e.Excerpt)
-			}
-			persisted[e.Excerpt] = e
-			persistedRows++
-		}
-		if err := rows.Err(); err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if existingTitle != result.Title || existingMarkdown != result.Markdown {
+		return "", false, fmt.Errorf("%w: 重放输出与持久修订不一致", ErrInvalidEditorialState)
+	}
+	persisted, err := loadClaimRevisionReplayEntriesTx(ctx, tx, input.DraftID, existingID, len(result.ClaimMap))
+	if err != nil {
+		return "", false, err
+	}
+	if err := validateCanonicalClaimRevisionReplayTx(ctx, tx, existingID, result); err != nil {
+		return "", false, err
+	}
+	if err := validateClaimRevisionReplayEntries(persisted, result); err != nil {
+		return "", false, err
+	}
+	return existingID, true, nil
+}
+
+func loadClaimRevisionReplayEntriesTx(ctx context.Context, tx *sql.Tx, draftID, existingID string, claimCount int) (map[string]models.ClaimMapEntry, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT excerpt, claim_kind, material_ids_json, source_title, citation_refs_json
+		 FROM claim_map_entries WHERE draft_id=? AND revision_id=? ORDER BY excerpt`, draftID, existingID)
+	if err != nil {
+		return nil, err
+	}
+	persisted := map[string]models.ClaimMapEntry{}
+	persistedRows := 0
+	for rows.Next() {
+		var e models.ClaimMapEntry
+		var materials, citations string
+		if err := rows.Scan(&e.Excerpt, &e.ClaimKind, &materials, &e.SourceTitle, &citations); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		rows.Close()
-		if persistedRows != len(result.ClaimMap) {
-			return nil, fmt.Errorf("%w: 重放 ClaimMap 条数与持久不一致", ErrInvalidEditorialState)
+		if err := json.Unmarshal([]byte(materials), &e.MaterialIDs); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("解析持久 ClaimMap 材料 ID: %w", err)
 		}
-		// canonical claim_maps 投影必须与 result 同数量且身份一致（owner_claim 不属于 result，不比较）。
-		canonicalRows, err := listCanonicalClaimMapsTx(ctx, tx, existingID)
-		if err != nil {
-			return nil, err
+		if err := json.Unmarshal([]byte(citations), &e.CitationRefs); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("解析持久 ClaimMap 引用: %w", err)
 		}
-		if len(canonicalRows) != len(result.ClaimMap) {
-			return nil, fmt.Errorf("%w: 重放 canonical ClaimMap 条数与持久不一致", ErrInvalidEditorialState)
+		if _, dup := persisted[e.Excerpt]; dup {
+			rows.Close()
+			return nil, fmt.Errorf("%w: 持久 ClaimMap 存在重复 excerpt %q（身份歧义）", ErrInvalidEditorialState, e.Excerpt)
 		}
-		canonicalByExcerpt := make(map[string]canonicalClaimMap, len(canonicalRows))
-		for _, row := range canonicalRows {
-			if _, dup := canonicalByExcerpt[row.excerpt]; dup {
-				return nil, fmt.Errorf("%w: 持久 canonical ClaimMap 存在重复 excerpt %q", ErrInvalidEditorialState, row.excerpt)
-			}
-			canonicalByExcerpt[row.excerpt] = row
-		}
-		for _, e := range result.ClaimMap {
-			row, found := canonicalByExcerpt[e.Excerpt]
-			if !found {
-				return nil, fmt.Errorf("%w: canonical ClaimMap excerpt %q 不在持久记录", ErrInvalidEditorialState, e.Excerpt)
-			}
-			// canonical 投影无 source_title 列，比较 kind/materials/citations。
-			if row.claimKind != e.ClaimKind ||
-				!sameStringIdentity(row.materials, e.MaterialIDs) ||
-				!sameStringIdentity(row.citations, e.CitationRefs) {
-				return nil, fmt.Errorf("%w: canonical ClaimMap excerpt %q 身份与 result 不一致", ErrInvalidEditorialState, e.Excerpt)
-			}
-		}
-		for _, e := range result.ClaimMap {
-			p, found := persisted[e.Excerpt]
-			if !found {
-				return nil, fmt.Errorf("%w: 重放 ClaimMap excerpt %q 不在持久记录", ErrInvalidEditorialState, e.Excerpt)
-			}
-			if p.ClaimKind != e.ClaimKind || p.SourceTitle != e.SourceTitle ||
-				!sameStringIdentity(p.MaterialIDs, e.MaterialIDs) ||
-				!sameStringIdentity(p.CitationRefs, e.CitationRefs) {
-				return nil, fmt.Errorf("%w: 重放 ClaimMap excerpt %q 身份与持久不一致", ErrInvalidEditorialState, e.Excerpt)
-			}
-		}
-		if err := confirmRevisionJobResultTx(ctx, tx, jobID, input, result, providerName, modelName); err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return s.GetArticleRevision(ctx, existingID)
+		persisted[e.Excerpt] = e
+		persistedRows++
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err := rows.Err(); err != nil {
+		rows.Close()
 		return nil, err
 	}
+	rows.Close()
+	if persistedRows != claimCount {
+		return nil, fmt.Errorf("%w: 重放 ClaimMap 条数与持久不一致", ErrInvalidEditorialState)
+	}
+	return persisted, nil
+}
 
+func validateCanonicalClaimRevisionReplayTx(ctx context.Context, tx *sql.Tx, existingID string, result *provider.ClaimAwareWritingResult) error {
+	// canonical claim_maps 投影必须与 result 同数量且身份一致（owner_claim 不属于 result，不比较）。
+	canonicalRows, err := listCanonicalClaimMapsTx(ctx, tx, existingID)
+	if err != nil {
+		return err
+	}
+	if len(canonicalRows) != len(result.ClaimMap) {
+		return fmt.Errorf("%w: 重放 canonical ClaimMap 条数与持久不一致", ErrInvalidEditorialState)
+	}
+	canonicalByExcerpt := make(map[string]canonicalClaimMap, len(canonicalRows))
+	for _, row := range canonicalRows {
+		if _, dup := canonicalByExcerpt[row.excerpt]; dup {
+			return fmt.Errorf("%w: 持久 canonical ClaimMap 存在重复 excerpt %q", ErrInvalidEditorialState, row.excerpt)
+		}
+		canonicalByExcerpt[row.excerpt] = row
+	}
+	for _, e := range result.ClaimMap {
+		row, found := canonicalByExcerpt[e.Excerpt]
+		if !found {
+			return fmt.Errorf("%w: canonical ClaimMap excerpt %q 不在持久记录", ErrInvalidEditorialState, e.Excerpt)
+		}
+		// canonical 投影无 source_title 列，比较 kind/materials/citations。
+		if row.claimKind != e.ClaimKind ||
+			!sameStringIdentity(row.materials, e.MaterialIDs) ||
+			!sameStringIdentity(row.citations, e.CitationRefs) {
+			return fmt.Errorf("%w: canonical ClaimMap excerpt %q 身份与 result 不一致", ErrInvalidEditorialState, e.Excerpt)
+		}
+	}
+	return nil
+}
+
+func validateClaimRevisionReplayEntries(persisted map[string]models.ClaimMapEntry, result *provider.ClaimAwareWritingResult) error {
+	for _, e := range result.ClaimMap {
+		p, found := persisted[e.Excerpt]
+		if !found {
+			return fmt.Errorf("%w: 重放 ClaimMap excerpt %q 不在持久记录", ErrInvalidEditorialState, e.Excerpt)
+		}
+		if p.ClaimKind != e.ClaimKind || p.SourceTitle != e.SourceTitle ||
+			!sameStringIdentity(p.MaterialIDs, e.MaterialIDs) ||
+			!sameStringIdentity(p.CitationRefs, e.CitationRefs) {
+			return fmt.Errorf("%w: 重放 ClaimMap excerpt %q 身份与持久不一致", ErrInvalidEditorialState, e.Excerpt)
+		}
+	}
+	return nil
+}
+
+func insertClaimRevisionTx(ctx context.Context, tx *sql.Tx, jobID string, input *RevisionWritingTaskInput, result *provider.ClaimAwareWritingResult, providerName, modelName string) (*models.ArticleRevision, error) {
 	// CAS：base 仍为 current 才可保存；Owner 已产生新修订时不覆盖。
 	var currentID string
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(current_revision_id,'') FROM article_drafts WHERE id=?`, input.DraftID).Scan(&currentID); err != nil {
@@ -495,33 +555,31 @@ func (s *Store) SaveClaimRevisionOutput(ctx context.Context, jobID string, resul
 	} else if n != 1 {
 		return nil, fmt.Errorf("%w: base 修订已过期，AI 修订不覆盖", ErrConflict)
 	}
+	return revision, nil
+}
+
+func insertClaimRevisionMapsTx(ctx context.Context, tx *sql.Tx, revisionID string, input *RevisionWritingTaskInput, result *provider.ClaimAwareWritingResult) error {
 	for _, e := range result.ClaimMap {
 		materials, err := json.Marshal(e.MaterialIDs)
 		if err != nil {
-			return nil, fmt.Errorf("序列化 ClaimMap 材料: %w", err)
+			return fmt.Errorf("序列化 ClaimMap 材料: %w", err)
 		}
 		citations, err := json.Marshal(e.CitationRefs)
 		if err != nil {
-			return nil, fmt.Errorf("序列化 ClaimMap 引用: %w", err)
+			return fmt.Errorf("序列化 ClaimMap 引用: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO claim_maps (id,work_revision_id,claim_kind,excerpt,keypoint_ids_json,owner_claim,verified_fact_source_ids_json) VALUES (?,?,?,?,?,?,?)`,
-			uuid.NewString(), revision.ID, e.ClaimKind, e.Excerpt, string(materials), input.OwnerClaim, string(citations)); err != nil {
-			return nil, err
+			uuid.NewString(), revisionID, e.ClaimKind, e.Excerpt, string(materials), input.OwnerClaim, string(citations)); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO claim_map_entries (id,draft_id,revision_id,excerpt,claim_kind,material_ids_json,source_title,citation_refs_json) VALUES (?,?,?,?,?,?,?,?)`,
-			uuid.NewString(), input.DraftID, revision.ID, e.Excerpt, e.ClaimKind, string(materials), e.SourceTitle, string(citations)); err != nil {
-			return nil, err
+			uuid.NewString(), input.DraftID, revisionID, e.Excerpt, e.ClaimKind, string(materials), e.SourceTitle, string(citations)); err != nil {
+			return err
 		}
 	}
-	if err := confirmRevisionJobResultTx(ctx, tx, jobID, input, result, providerName, modelName); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return revision, nil
+	return nil
 }
 
 // sameStringIdentity 私有字符串集合比较（顺序无关）。

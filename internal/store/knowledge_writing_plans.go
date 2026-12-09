@@ -255,69 +255,90 @@ func checkWritingPlanMaterials(ctx context.Context, tx *sql.Tx, name string, mat
 			}
 			continue
 		}
-		st := models.SourceType(m.SourceType)
-		if !validSourceType(st) {
-			return ErrConflict
-		}
-		var archived sql.NullString
-		var policy, approved string
-		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT archived_at,model_data_policy,approved_providers_json FROM %s WHERE id=?`, sourceTable(st)), m.SourceID).Scan(&archived, &policy, &approved); err != nil {
+		if err := checkWritingPlanSource(ctx, tx, name, m); err != nil {
 			return err
 		}
-		allowed := policy == "external_allowed"
-		if policy == "approved_providers_only" {
-			var names []string
-			if err := json.Unmarshal([]byte(approved), &names); err != nil {
-				return err
-			}
-			for _, n := range names {
-				if name != "" && strings.EqualFold(strings.TrimSpace(n), strings.TrimSpace(name)) {
-					allowed = true
-				}
+		if err := checkWritingPlanSnapshot(ctx, tx, m); err != nil {
+			return err
+		}
+		if err := checkWritingPlanMaterialIdentity(ctx, tx, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkWritingPlanSource(ctx context.Context, tx *sql.Tx, name string, m provider.KnowledgeMaterial) error {
+	st := models.SourceType(m.SourceType)
+	if !validSourceType(st) {
+		return ErrConflict
+	}
+	var archived sql.NullString
+	var policy, approved string
+	if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT archived_at,model_data_policy,approved_providers_json FROM %s WHERE id=?`, sourceTable(st)), m.SourceID).Scan(&archived, &policy, &approved); err != nil {
+		return err
+	}
+	allowed := policy == "external_allowed"
+	if policy == "approved_providers_only" {
+		var names []string
+		if err := json.Unmarshal([]byte(approved), &names); err != nil {
+			return err
+		}
+		for _, n := range names {
+			if name != "" && strings.EqualFold(strings.TrimSpace(n), strings.TrimSpace(name)) {
+				allowed = true
 			}
 		}
-		if archived.Valid || !allowed {
+	}
+	if archived.Valid || !allowed {
+		return ErrConflict
+	}
+	return nil
+}
+
+func checkWritingPlanSnapshot(ctx context.Context, tx *sql.Tx, m provider.KnowledgeMaterial) error {
+	if m.SnapshotID == "" {
+		return nil
+	}
+	var sourceID, sourceType, kind, status string
+	var version int
+	if err := tx.QueryRowContext(ctx, `SELECT source_id,source_type,kind,status,content_version FROM source_snapshots WHERE id=?`, m.SnapshotID).Scan(&sourceID, &sourceType, &kind, &status, &version); err != nil {
+		return err
+	}
+	if sourceID != m.SourceID || sourceType != m.SourceType || status == "purged" {
+		return ErrConflict
+	}
+	if kind == "audio" && m.Kind != "owner_reflection" {
+		var current sql.NullInt64
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT current_transcript_version FROM %s WHERE id=?`, sourceTable(models.SourceType(m.SourceType))), m.SourceID).Scan(&current); err != nil {
+			return err
+		}
+		if !current.Valid || current.Int64 != int64(version) {
 			return ErrConflict
 		}
-		if m.SnapshotID != "" {
-			var sourceID, sourceType, kind, status string
-			var version int
-			if err := tx.QueryRowContext(ctx, `SELECT source_id,source_type,kind,status,content_version FROM source_snapshots WHERE id=?`, m.SnapshotID).Scan(&sourceID, &sourceType, &kind, &status, &version); err != nil {
-				return err
-			}
-			if sourceID != m.SourceID || sourceType != m.SourceType || status == "purged" {
-				return ErrConflict
-			}
-			if kind == "audio" && m.Kind != "owner_reflection" {
-				var current sql.NullInt64
-				if err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT current_transcript_version FROM %s WHERE id=?`, sourceTable(st)), m.SourceID).Scan(&current); err != nil {
-					return err
-				}
-				if !current.Valid || current.Int64 != int64(version) {
-					return ErrConflict
-				}
-			}
-		}
+	}
+	return nil
+}
 
-		if m.Kind == "keypoint" {
-			var content, description, quality, production string
-			var version int
-			var stale sql.NullString
-			if err := tx.QueryRowContext(ctx, `SELECT content,description,card_version,quality_status,production_status,stale_at FROM keypoint_index WHERE id=?`, m.ID).Scan(&content, &description, &version, &quality, &production, &stale); err != nil {
-				return err
-			}
-			if content != m.Content || description != m.Description || version != m.Version || stale.Valid || production == "dismissed" || (quality != "ready" && quality != "owner_confirmed") {
-				return ErrConflict
-			}
-		} else {
-			var content, kind string
-			var revision int
-			if err := tx.QueryRowContext(ctx, `SELECT content,kind,revision FROM owner_notes WHERE id=?`, m.ID).Scan(&content, &kind, &revision); err != nil {
-				return err
-			}
-			if content != m.Content || kind != m.Kind || revision != m.Version {
-				return ErrConflict
-			}
+func checkWritingPlanMaterialIdentity(ctx context.Context, tx *sql.Tx, m provider.KnowledgeMaterial) error {
+	if m.Kind == "keypoint" {
+		var content, description, quality, production string
+		var version int
+		var stale sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT content,description,card_version,quality_status,production_status,stale_at FROM keypoint_index WHERE id=?`, m.ID).Scan(&content, &description, &version, &quality, &production, &stale); err != nil {
+			return err
+		}
+		if content != m.Content || description != m.Description || version != m.Version || stale.Valid || production == "dismissed" || (quality != "ready" && quality != "owner_confirmed") {
+			return ErrConflict
+		}
+	} else {
+		var content, kind string
+		var revision int
+		if err := tx.QueryRowContext(ctx, `SELECT content,kind,revision FROM owner_notes WHERE id=?`, m.ID).Scan(&content, &kind, &revision); err != nil {
+			return err
+		}
+		if content != m.Content || kind != m.Kind || revision != m.Version {
+			return ErrConflict
 		}
 	}
 	return nil

@@ -319,6 +319,21 @@ func (s *Store) AdoptVoiceIntoReflection(ctx context.Context, id, key, voiceID, 
 	if old, e := reflectionReplay(ctx, tx, key, id, hash); old != nil || e != nil {
 		return old, e
 	}
+	r, err := loadDraftReflection(ctx, tx, id, expected)
+	if err != nil {
+		return nil, err
+	}
+	text, err := reflectionVoiceText(ctx, tx, r, voiceID, voiceRevision)
+	if err != nil {
+		return nil, err
+	}
+	if err := applyReflectionVoice(ctx, tx, r, id, voiceID, field, text, voiceRevision); err != nil {
+		return nil, err
+	}
+	return commitReflectionAction(ctx, tx, key, id, hash)
+}
+
+func loadDraftReflection(ctx context.Context, tx *sql.Tx, id string, expected int) (*ListeningReflection, error) {
 	r, err := scanReflection(tx.QueryRowContext(ctx, `SELECT `+reflectionColumns+` FROM listening_reflections WHERE id=?`, id))
 	if err != nil {
 		return nil, err
@@ -326,51 +341,63 @@ func (s *Store) AdoptVoiceIntoReflection(ctx context.Context, id, key, voiceID, 
 	if r.State != "draft" || r.Revision != expected {
 		return nil, ErrConflict
 	}
+	return r, nil
+}
+
+func reflectionVoiceText(ctx context.Context, tx *sql.Tx, r *ListeningReflection, voiceID string, voiceRevision int) (string, error) {
 	v, err := scanVoice(tx.QueryRowContext(ctx, `SELECT `+voiceColumns+` FROM voice_note_drafts WHERE id=?`, voiceID))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	if v.Revision != voiceRevision || v.State == "deleted" || v.State == "saved" || strings.TrimSpace(v.Text) == "" || v.ExpiresAt <= time.Now().UTC().Format("2006-01-02 15:04:05") {
-		return nil, ErrConflict
+		return "", ErrConflict
 	}
 	var anchor models.NoteAnchor
 	if err = json.Unmarshal([]byte(v.AnchorJSON), &anchor); err != nil {
-		return nil, err
+		return "", err
 	}
 	if string(v.SourceType) != r.Capture.SourceType || v.SourceID != r.Capture.SourceID || reflectionHash(anchor) != reflectionHash(r.Capture.Anchor) {
-		return nil, ErrConflict
+		return "", ErrConflict
 	}
-	if err = checkReflectionCapture(ctx, tx, r.Capture); err != nil {
-		return nil, err
+	return v.Text, nil
+}
+
+func applyReflectionVoice(ctx context.Context, tx *sql.Tx, r *ListeningReflection, id, voiceID, field, text string, voiceRevision int) error {
+	if err := checkReflectionCapture(ctx, tx, r.Capture); err != nil {
+		return err
 	}
 	var target string
-	err = tx.QueryRowContext(ctx, `SELECT reflection_id FROM voice_reflection_adoptions WHERE voice_id=?`, voiceID).Scan(&target)
+	err := tx.QueryRowContext(ctx, `SELECT reflection_id FROM voice_reflection_adoptions WHERE voice_id=?`, voiceID).Scan(&target)
 	if err == nil && target != id {
-		return nil, ErrConflict
+		return ErrConflict
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+		return err
 	}
 	switch field {
 	case "remember":
-		r.Answers.Remember = v.Text
+		r.Answers.Remember = text
 	case "uncertain":
-		r.Answers.Uncertain = v.Text
+		r.Answers.Uncertain = text
 	case "apply":
-		r.Answers.Apply = v.Text
+		r.Answers.Apply = text
 	}
 	r.Answers, err = r.Answers.normalized()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	raw, _ := json.Marshal(r.Answers)
 	if _, err = tx.ExecContext(ctx, `UPDATE listening_reflections SET answers_json=?,revision=revision+1,updated_at=datetime('now') WHERE id=?`, string(raw), id); err != nil {
-		return nil, err
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO voice_reflection_adoptions(voice_id,reflection_id,field,voice_revision)VALUES(?,?,?,?) ON CONFLICT(voice_id) DO UPDATE SET field=excluded.field,voice_revision=excluded.voice_revision`, voiceID, id, field, voiceRevision); err != nil {
-		return nil, err
+		return err
 	}
-	r, err = scanReflection(tx.QueryRowContext(ctx, `SELECT `+reflectionColumns+` FROM listening_reflections WHERE id=?`, id))
+	return nil
+}
+
+func commitReflectionAction(ctx context.Context, tx *sql.Tx, key, id, hash string) (*ListeningReflection, error) {
+	r, err := scanReflection(tx.QueryRowContext(ctx, `SELECT `+reflectionColumns+` FROM listening_reflections WHERE id=?`, id))
 	if err != nil {
 		return nil, err
 	}
@@ -450,18 +477,9 @@ func (s *Store) SaveListeningReflection(ctx context.Context, id, key string, exp
 		Revision   int
 		Answers    ReflectionAnswers
 	}{id, "save", expected, a})
-	r, err := s.GetListeningReflection(ctx, id)
+	prepared, err := s.prepareListeningReflectionNote(ctx, id, a)
 	if err != nil {
 		return nil, err
-	}
-	var prepared *models.OwnerNote
-	if r.State == "draft" {
-		anchor, _ := json.Marshal(r.Capture.Anchor)
-		refs, _ := json.Marshal(r.Capture.Anchor.SegmentIDs)
-		prepared, err = s.prepareOwnerNote(ctx, models.OwnerNote{SourceType: r.Capture.SourceType, SourceID: r.Capture.SourceID, Kind: "owner_reflection", Content: a.Content(), AnchorJSON: string(anchor), ReferencesJSON: string(refs)})
-		if err != nil {
-			return nil, err
-		}
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -469,86 +487,114 @@ func (s *Store) SaveListeningReflection(ctx context.Context, id, key string, exp
 	}
 	defer tx.Rollback()
 	if old, e := reflectionReplay(ctx, tx, key, id, hash); old != nil || e != nil {
-		if e != nil {
-			return nil, e
-		}
-		if old.State != "saved" {
-			return nil, ErrConflict
-		}
-		var exists int
-		if e = tx.QueryRowContext(ctx, `SELECT 1 FROM owner_notes WHERE id=?`, old.SavedNoteID).Scan(&exists); errors.Is(e, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return old, e
+		return savedReflectionReplay(ctx, tx, old, e)
 	}
-	r, err = scanReflection(tx.QueryRowContext(ctx, `SELECT `+reflectionColumns+` FROM listening_reflections WHERE id=?`, id))
+	r, err := loadDraftReflection(ctx, tx, id, expected)
 	if err != nil {
 		return nil, err
 	}
-	if r.State != "draft" || r.Revision != expected || prepared == nil {
+	if prepared == nil {
 		return nil, ErrConflict
 	}
-	if err = checkReflectionCapture(ctx, tx, r.Capture); err != nil {
+	if err := checkReflectionSave(ctx, tx, r, id); err != nil {
 		return nil, err
 	}
-	if err = checkReflectionQuestion(ctx, tx, r.QuestionID, r.QuestionRevision); err != nil {
+	if err := insertReflectionNote(ctx, tx, r, prepared); err != nil {
 		return nil, err
+	}
+	if err := markReflectionSaved(ctx, tx, r, id, a, prepared.ID); err != nil {
+		return nil, err
+	}
+	return commitReflectionAction(ctx, tx, key, id, hash)
+}
+
+func (s *Store) prepareListeningReflectionNote(ctx context.Context, id string, a ReflectionAnswers) (*models.OwnerNote, error) {
+	r, err := s.GetListeningReflection(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if r.State == "draft" {
+		anchor, _ := json.Marshal(r.Capture.Anchor)
+		refs, _ := json.Marshal(r.Capture.Anchor.SegmentIDs)
+		return s.prepareOwnerNote(ctx, models.OwnerNote{SourceType: r.Capture.SourceType, SourceID: r.Capture.SourceID, Kind: "owner_reflection", Content: a.Content(), AnchorJSON: string(anchor), ReferencesJSON: string(refs)})
+	}
+	return nil, nil
+}
+
+func savedReflectionReplay(ctx context.Context, tx *sql.Tx, old *ListeningReflection, err error) (*ListeningReflection, error) {
+	if err != nil {
+		return nil, err
+	}
+	if old.State != "saved" {
+		return nil, ErrConflict
+	}
+	var exists int
+	if err = tx.QueryRowContext(ctx, `SELECT 1 FROM owner_notes WHERE id=?`, old.SavedNoteID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return old, err
+}
+
+func checkReflectionSave(ctx context.Context, tx *sql.Tx, r *ListeningReflection, id string) error {
+	if err := checkReflectionCapture(ctx, tx, r.Capture); err != nil {
+		return err
+	}
+	if err := checkReflectionQuestion(ctx, tx, r.QuestionID, r.QuestionRevision); err != nil {
+		return err
 	}
 	if r.QuestionID != "" {
 		var count int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM learning_question_links WHERE question_id=?`, r.QuestionID).Scan(&count); err != nil {
-			return nil, err
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM learning_question_links WHERE question_id=?`, r.QuestionID).Scan(&count); err != nil {
+			return err
 		}
 		if count >= 200 {
-			return nil, ErrInvalidEditorialState
+			return ErrInvalidEditorialState
 		}
 	}
 	var voicePending int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM voice_note_drafts v JOIN voice_reflection_adoptions a ON a.voice_id=v.id WHERE a.reflection_id=? AND v.state IN('queued','transcribing')`, id).Scan(&voicePending); err != nil {
-		return nil, err
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM voice_note_drafts v JOIN voice_reflection_adoptions a ON a.voice_id=v.id WHERE a.reflection_id=? AND v.state IN('queued','transcribing')`, id).Scan(&voicePending); err != nil {
+		return err
 	}
 	if voicePending > 0 {
-		return nil, fmt.Errorf("%w: 关联录音仍在转写，请等结果返回后保存", ErrConflict)
+		return fmt.Errorf("%w: 关联录音仍在转写，请等结果返回后保存", ErrConflict)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO owner_notes(id,source_type,source_id,kind,content,citations_json,references_json,anchor_json)VALUES(?,?,?,?,?,?,?,?)`, prepared.ID, prepared.SourceType, prepared.SourceID, prepared.Kind, prepared.Content, prepared.CitationsJSON, prepared.ReferencesJSON, prepared.AnchorJSON)
+	return nil
+}
+
+func insertReflectionNote(ctx context.Context, tx *sql.Tx, r *ListeningReflection, prepared *models.OwnerNote) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO owner_notes(id,source_type,source_id,kind,content,citations_json,references_json,anchor_json)VALUES(?,?,?,?,?,?,?,?)`, prepared.ID, prepared.SourceType, prepared.SourceID, prepared.Kind, prepared.Content, prepared.CitationsJSON, prepared.ReferencesJSON, prepared.AnchorJSON)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if r.QuestionID != "" {
 		if err = insertQuestionRelation(ctx, tx, r.QuestionID, provider.LearningQuestionLink{Kind: "note", ObjectID: prepared.ID, SourceType: prepared.SourceType, SourceID: prepared.SourceID, Version: 1}, "confirmed", "owner"); err != nil {
-			return nil, err
+			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE learning_questions SET revision=revision+1,updated_at=datetime('now') WHERE id=?`, r.QuestionID); err != nil {
-			return nil, err
+			return err
 		}
 		if err = questionOperation(ctx, tx, r.QuestionID, r.QuestionRevision+1, "note", prepared.ID); err != nil {
-			return nil, err
+			return err
 		}
 	}
+	return nil
+}
+
+func markReflectionSaved(ctx context.Context, tx *sql.Tx, r *ListeningReflection, id string, a ReflectionAnswers, noteID string) error {
 	r.Answers = a
 	r.State = "saved"
-	r.SavedNoteID = prepared.ID
+	r.SavedNoteID = noteID
 	r.Revision++
 	raw, _ := json.Marshal(a)
-	_, err = tx.ExecContext(ctx, `UPDATE listening_reflections SET answers_json=?,state='saved',saved_note_id=?,revision=?,updated_at=datetime('now') WHERE id=?`, string(raw), prepared.ID, r.Revision, id)
+	_, err := tx.ExecContext(ctx, `UPDATE listening_reflections SET answers_json=?,state='saved',saved_note_id=?,revision=?,updated_at=datetime('now') WHERE id=?`, string(raw), noteID, r.Revision, id)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO voice_audio_cleanup(file) SELECT v.audio_file FROM voice_note_drafts v JOIN voice_reflection_adoptions a ON a.voice_id=v.id WHERE a.reflection_id=? AND v.audio_file!=''`, id); err != nil {
-		return nil, err
+		return err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE voice_note_drafts SET state='saved',note_id=?,revision=revision+1,keep_audio=0,audio_file='',asr_text='',updated_at=datetime('now') WHERE state!='deleted' AND id IN(SELECT voice_id FROM voice_reflection_adoptions WHERE reflection_id=?)`, prepared.ID, id); err != nil {
-		return nil, err
+	if _, err = tx.ExecContext(ctx, `UPDATE voice_note_drafts SET state='saved',note_id=?,revision=revision+1,keep_audio=0,audio_file='',asr_text='',updated_at=datetime('now') WHERE state!='deleted' AND id IN(SELECT voice_id FROM voice_reflection_adoptions WHERE reflection_id=?)`, noteID, id); err != nil {
+		return err
 	}
-	r, err = scanReflection(tx.QueryRowContext(ctx, `SELECT `+reflectionColumns+` FROM listening_reflections WHERE id=?`, id))
-	if err != nil {
-		return nil, err
-	}
-	if err = recordReflectionAction(ctx, tx, key, id, hash, r); err != nil {
-		return nil, err
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
-	return r, nil
+	return nil
 }

@@ -53,144 +53,58 @@ func OfflineOperationHash(op OfflineOperation) string {
 // constraints, then commits the note/draft/independent progress and its deduplication
 // receipt in one transaction. Conflicts leave browser text untouched; no AI runs.
 func (s *Store) ApplyOfflineOperation(ctx context.Context, session, namespace string, op OfflineOperation) (*OfflineReceipt, error) {
-	if op.SchemaVersion != 1 || op.Namespace != namespace || op.EditedAt <= 0 || op.EditedAt > time.Now().Unix()+300 || uuid.Validate(op.UUID) != nil || len(op.Payload) == 0 || len(op.Payload) > 65536 || !json.Valid(op.Payload) || op.ExpectedRevision < 0 || op.PayloadHash != OfflineOperationHash(op) {
-		return nil, ErrInvalidEditorialState
+	if err := validateOfflineOperation(namespace, op); err != nil {
+		return nil, err
 	}
 	if _, err := s.ValidateOfflineDevice(ctx, session, namespace); err != nil {
 		return nil, err
 	}
 	// Replayed accepted commands do not prepare or mutate business objects again.
-	var priorHash, prior string
-	err := s.DB.QueryRowContext(ctx, `SELECT payload_hash,receipt_json FROM offline_operation_receipts WHERE namespace=? AND uuid=?`, namespace, op.UUID).Scan(&priorHash, &prior)
-	if err == nil {
-		if priorHash != op.PayloadHash {
-			return nil, ErrConflict
-		}
-		var r OfflineReceipt
-		err = json.Unmarshal([]byte(prior), &r)
-		return &r, err
+	if receipt, err := findOfflineOperationReceipt(ctx, s.DB, namespace, op); receipt != nil || err != nil {
+		return receipt, err
 	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	prepared, err := s.prepareOfflineOperation(ctx, op)
+	if err != nil {
 		return nil, err
-	}
-	var note *models.OwnerNote
-	var progress models.ListeningProgress
-	var excerpt *models.LearningExcerpt
-	var draft struct {
-		ID      string `json:"id"`
-		Content string `json:"content"`
-	}
-	switch op.Kind {
-	case "owner_note":
-		var input models.OwnerNote
-		if json.Unmarshal(op.Payload, &input) != nil {
-			return nil, ErrInvalidEditorialState
-		}
-		if utf8.RuneCountInString(input.Content) > 20000 {
-			return nil, ErrInvalidEditorialState
-		}
-		input.SourceType = string(op.SourceType)
-		input.SourceID = op.SourceID
-		var current *models.OwnerNote
-		if op.ExpectedRevision > 0 {
-			current, err = s.GetOwnerNote(ctx, input.ID)
-			if err != nil {
-				return nil, err
-			}
-			if current.SourceType != string(op.SourceType) || current.SourceID != op.SourceID || int64(current.Revision) != op.ExpectedRevision {
-				return nil, ErrConflict
-			}
-			input.Kind = current.Kind
-		}
-		note, err = s.prepareOwnerNote(ctx, input)
-		if err != nil {
-			return nil, err
-		}
-		if current != nil {
-			note.ID = current.ID
-		}
-		var anchor models.NoteAnchor
-		if json.Unmarshal([]byte(note.AnchorJSON), &anchor) != nil || anchor.SnapshotID != op.SnapshotID {
-			return nil, ErrConflict
-		}
-	case "original_progress":
-		if json.Unmarshal(op.Payload, &progress) != nil {
-			return nil, ErrInvalidEditorialState
-		}
-		if progress.Mode != "" && progress.Mode != "original" || progress.ExcerptID != "" {
-			return nil, ErrInvalidEditorialState
-		}
-		progress.SourceType = op.SourceType
-		progress.SourceID = op.SourceID
-		progress.Mode = "original"
-		if progress.PlanID != "" || progress.PlanVersion != 0 || progress.ItemPosition != 0 || progress.HighlightID != "" || progress.AudioSHA256 == "" || progress.ItemOffsetSeconds < 0 || math.IsNaN(progress.ItemOffsetSeconds) || math.IsInf(progress.ItemOffsetSeconds, 0) || math.IsNaN(progress.Speed) || math.IsInf(progress.Speed, 0) || progress.Speed < 0.5 || progress.Speed > 3 {
-			return nil, ErrInvalidEditorialState
-		}
-		if err = s.checkProgressAudio(ctx, &progress); err != nil {
-			return nil, err
-		}
-		progress.ID = uuid.NewString()
-	case "excerpt_progress":
-		if json.Unmarshal(op.Payload, &progress) != nil || progress.Mode != "excerpt" || progress.ExcerptID == "" || progress.PlanID != "" || progress.PlanVersion != 0 || progress.ItemPosition != 0 || progress.HighlightID != "" || progress.AudioSHA256 == "" || math.IsNaN(progress.ItemOffsetSeconds) || math.IsInf(progress.ItemOffsetSeconds, 0) || math.IsNaN(progress.Speed) || math.IsInf(progress.Speed, 0) || progress.Speed < 0.5 || progress.Speed > 3 {
-			return nil, ErrInvalidEditorialState
-		}
-		excerpt, err = s.GetLearningExcerpt(ctx, progress.ExcerptID)
-		if err != nil {
-			return nil, err
-		}
-		if excerpt.SourceType != op.SourceType || excerpt.SourceID != op.SourceID || excerpt.SnapshotID != op.SnapshotID || excerpt.AudioSHA256 != progress.AudioSHA256 {
-			return nil, ErrConflict
-		}
-		if progress.ItemOffsetSeconds < excerpt.StartSeconds || progress.ItemOffsetSeconds > excerpt.EndSeconds {
-			return nil, ErrInvalidEditorialState
-		}
-		if _, err = s.CheckLearningExcerpt(ctx, excerpt); err != nil {
-			return nil, err
-		}
-		progress.ID = uuid.NewString()
-	case "organizing_draft":
-		if json.Unmarshal(op.Payload, &draft) != nil || strings.TrimSpace(draft.Content) == "" || utf8.RuneCountInString(draft.Content) > 20000 {
-			return nil, ErrInvalidEditorialState
-		}
-		if op.ExpectedRevision == 0 {
-			draft.ID = uuid.NewString()
-		} else if uuid.Validate(draft.ID) != nil {
-			return nil, ErrInvalidEditorialState
-		}
-	default:
-		return nil, ErrInvalidEditorialState
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	var authorized int
-	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM offline_devices d JOIN offline_epoch e ON e.epoch=d.epoch WHERE d.namespace=? AND d.session_hash=? AND d.revoked=0 AND d.issued_at<=? AND d.expires_at>?`, namespace, session, time.Now().Unix(), time.Now().Unix()).Scan(&authorized); err != nil {
+	if err := checkOfflineOperationScopeTx(ctx, tx, session, namespace, op); err != nil {
 		return nil, err
 	}
-	if authorized != 1 {
-		return nil, ErrOfflineRevoked
-	}
-	if err = checkOfflinePackScopeTx(ctx, tx, namespace, op); err != nil {
-		return nil, err
-	}
-	if err = checkOfflineSourceTx(ctx, tx, op); err != nil {
-		return nil, err
-	}
-	if excerpt != nil {
-		var snapshot, sha, segments string
-		var start, end float64
-		if err = tx.QueryRowContext(ctx, `SELECT snapshot_id,audio_sha256,segment_ids_json,start_seconds,end_seconds FROM learning_excerpts WHERE id=? AND source_type=? AND source_id=?`, excerpt.ID, op.SourceType, op.SourceID).Scan(&snapshot, &sha, &segments, &start, &end); err != nil {
-			return nil, ErrConflict
-		}
-		ids, _ := json.Marshal(excerpt.SegmentIDs)
-		if snapshot != excerpt.SnapshotID || sha != excerpt.AudioSHA256 || segments != string(ids) || start != excerpt.StartSeconds || end != excerpt.EndSeconds {
-			return nil, ErrConflict
+	if prepared.excerpt != nil {
+		if err := checkOfflineExcerptTx(ctx, tx, op, prepared.excerpt); err != nil {
+			return nil, err
 		}
 	}
 	// A concurrent replay also sees the same receipt within the write transaction.
-	err = tx.QueryRowContext(ctx, `SELECT payload_hash,receipt_json FROM offline_operation_receipts WHERE namespace=? AND uuid=?`, namespace, op.UUID).Scan(&priorHash, &prior)
+	if receipt, err := findOfflineOperationReceipt(ctx, tx, namespace, op); receipt != nil || err != nil {
+		return receipt, err
+	}
+	return commitOfflineOperation(ctx, tx, namespace, op, prepared)
+}
+
+func validateOfflineOperation(namespace string, op OfflineOperation) error {
+	if op.SchemaVersion != 1 || op.Namespace != namespace || op.EditedAt <= 0 || op.EditedAt > time.Now().Unix()+300 || uuid.Validate(op.UUID) != nil {
+		return ErrInvalidEditorialState
+	}
+	if len(op.Payload) == 0 || len(op.Payload) > 65536 || !json.Valid(op.Payload) {
+		return ErrInvalidEditorialState
+	}
+	if op.ExpectedRevision < 0 || op.PayloadHash != OfflineOperationHash(op) {
+		return ErrInvalidEditorialState
+	}
+	return nil
+}
+
+func findOfflineOperationReceipt(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, namespace string, op OfflineOperation) (*OfflineReceipt, error) {
+	var priorHash, prior string
+	err := db.QueryRowContext(ctx, `SELECT payload_hash,receipt_json FROM offline_operation_receipts WHERE namespace=? AND uuid=?`, namespace, op.UUID).Scan(&priorHash, &prior)
 	if err == nil {
 		if priorHash != op.PayloadHash {
 			return nil, ErrConflict
@@ -202,44 +116,171 @@ func (s *Store) ApplyOfflineOperation(ctx context.Context, session, namespace st
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	r := &OfflineReceipt{UUID: op.UUID, Status: "ack", Revision: op.ExpectedRevision + 1}
-	var result sql.Result
+	return nil, nil
+}
+
+type offlineDraftInput struct {
+	ID      string `json:"id"`
+	Content string `json:"content"`
+}
+
+type preparedOfflineOperation struct {
+	note     *models.OwnerNote
+	progress models.ListeningProgress
+	excerpt  *models.LearningExcerpt
+	draft    offlineDraftInput
+}
+
+func (s *Store) prepareOfflineOperation(ctx context.Context, op OfflineOperation) (preparedOfflineOperation, error) {
+	var prepared preparedOfflineOperation
+	var err error
 	switch op.Kind {
 	case "owner_note":
-		r.ObjectID = note.ID
-		if op.ExpectedRevision == 0 {
-			result, err = tx.ExecContext(ctx, `INSERT INTO owner_notes(id,source_type,source_id,kind,content,citations_json,references_json,anchor_json)VALUES(?,?,?,?,?,?,?,?)`, note.ID, note.SourceType, note.SourceID, note.Kind, note.Content, note.CitationsJSON, note.ReferencesJSON, note.AnchorJSON)
-		} else {
-			result, err = tx.ExecContext(ctx, `UPDATE owner_notes SET content=?,citations_json=?,references_json=?,anchor_json=?,revision=revision+1,updated_at=datetime('now') WHERE id=? AND source_type=? AND source_id=? AND kind=? AND revision=?`, note.Content, note.CitationsJSON, note.ReferencesJSON, note.AnchorJSON, note.ID, note.SourceType, note.SourceID, note.Kind, op.ExpectedRevision)
-		}
-	case "organizing_draft":
-		r.ObjectID = draft.ID
-		if op.ExpectedRevision == 0 {
-			result, err = tx.ExecContext(ctx, `INSERT INTO offline_organizing_drafts(id,namespace,source_type,source_id,snapshot_id,content)VALUES(?,?,?,?,?,?)`, draft.ID, namespace, op.SourceType, op.SourceID, op.SnapshotID, draft.Content)
-		} else {
-			result, err = tx.ExecContext(ctx, `UPDATE offline_organizing_drafts SET content=?,revision=revision+1,updated_at=datetime('now') WHERE id=? AND namespace=? AND source_type=? AND source_id=? AND snapshot_id=? AND revision=?`, draft.Content, draft.ID, namespace, op.SourceType, op.SourceID, op.SnapshotID, op.ExpectedRevision)
-		}
-	case "excerpt_progress":
-		r.ObjectID = progress.ID
-		if op.ExpectedRevision == 0 {
-			result, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO learning_excerpt_progress(id,excerpt_id,item_offset_seconds,speed,seq)VALUES(?,?,?,?,?)`, progress.ID, excerpt.ID, progress.ItemOffsetSeconds, progress.Speed, progress.Seq)
-		} else {
-			result, err = tx.ExecContext(ctx, `UPDATE learning_excerpt_progress SET item_offset_seconds=?,speed=?,seq=?,revision=revision+1,updated_at=datetime('now') WHERE excerpt_id=? AND revision=?`, progress.ItemOffsetSeconds, progress.Speed, progress.Seq, excerpt.ID, op.ExpectedRevision)
-			if err == nil {
-				err = tx.QueryRowContext(ctx, `SELECT id FROM learning_excerpt_progress WHERE excerpt_id=?`, excerpt.ID).Scan(&r.ObjectID)
-			}
-		}
+		prepared.note, err = s.prepareOfflineOwnerNote(ctx, op)
 	case "original_progress":
-		r.ObjectID = progress.ID
-		if op.ExpectedRevision == 0 {
-			result, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO listening_progress(id,source_type,source_id,mode,item_offset_seconds,speed,seq,audio_sha256)VALUES(?,?,?,'original',?,?,?,?)`, progress.ID, op.SourceType, op.SourceID, progress.ItemOffsetSeconds, progress.Speed, progress.Seq, progress.AudioSHA256)
-		} else {
-			result, err = tx.ExecContext(ctx, `UPDATE listening_progress SET item_offset_seconds=?,speed=?,seq=?,audio_sha256=?,revision=revision+1,updated_at=datetime('now') WHERE source_type=? AND source_id=? AND mode='original' AND revision=? AND audio_sha256=?`, progress.ItemOffsetSeconds, progress.Speed, progress.Seq, progress.AudioSHA256, op.SourceType, op.SourceID, op.ExpectedRevision, progress.AudioSHA256)
-			if err == nil {
-				err = tx.QueryRowContext(ctx, `SELECT id FROM listening_progress WHERE source_type=? AND source_id=? AND mode='original'`, op.SourceType, op.SourceID).Scan(&r.ObjectID)
-			}
-		}
+		prepared.progress, err = s.prepareOfflineOriginalProgress(ctx, op)
+	case "excerpt_progress":
+		prepared.progress, prepared.excerpt, err = s.prepareOfflineExcerptProgress(ctx, op)
+	case "organizing_draft":
+		prepared.draft, err = prepareOfflineOrganizingDraft(op)
+	default:
+		return prepared, ErrInvalidEditorialState
 	}
+	return prepared, err
+}
+
+func (s *Store) prepareOfflineOwnerNote(ctx context.Context, op OfflineOperation) (*models.OwnerNote, error) {
+	var input models.OwnerNote
+	if json.Unmarshal(op.Payload, &input) != nil {
+		return nil, ErrInvalidEditorialState
+	}
+	if utf8.RuneCountInString(input.Content) > 20000 {
+		return nil, ErrInvalidEditorialState
+	}
+	input.SourceType = string(op.SourceType)
+	input.SourceID = op.SourceID
+	var current *models.OwnerNote
+	if op.ExpectedRevision > 0 {
+		var err error
+		current, err = s.GetOwnerNote(ctx, input.ID)
+		if err != nil {
+			return nil, err
+		}
+		if current.SourceType != string(op.SourceType) || current.SourceID != op.SourceID || int64(current.Revision) != op.ExpectedRevision {
+			return nil, ErrConflict
+		}
+		input.Kind = current.Kind
+	}
+	note, err := s.prepareOwnerNote(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	if current != nil {
+		note.ID = current.ID
+	}
+	var anchor models.NoteAnchor
+	if json.Unmarshal([]byte(note.AnchorJSON), &anchor) != nil || anchor.SnapshotID != op.SnapshotID {
+		return nil, ErrConflict
+	}
+	return note, nil
+}
+
+func (s *Store) prepareOfflineOriginalProgress(ctx context.Context, op OfflineOperation) (models.ListeningProgress, error) {
+	var progress models.ListeningProgress
+	if json.Unmarshal(op.Payload, &progress) != nil {
+		return progress, ErrInvalidEditorialState
+	}
+	if progress.Mode != "" && progress.Mode != "original" || progress.ExcerptID != "" {
+		return progress, ErrInvalidEditorialState
+	}
+	progress.SourceType = op.SourceType
+	progress.SourceID = op.SourceID
+	progress.Mode = "original"
+	if progress.ItemOffsetSeconds < 0 || !validOfflineProgress(progress) {
+		return progress, ErrInvalidEditorialState
+	}
+	if err := s.checkProgressAudio(ctx, &progress); err != nil {
+		return progress, err
+	}
+	progress.ID = uuid.NewString()
+	return progress, nil
+}
+
+func (s *Store) prepareOfflineExcerptProgress(ctx context.Context, op OfflineOperation) (models.ListeningProgress, *models.LearningExcerpt, error) {
+	var progress models.ListeningProgress
+	if json.Unmarshal(op.Payload, &progress) != nil || progress.Mode != "excerpt" || progress.ExcerptID == "" || !validOfflineProgress(progress) {
+		return progress, nil, ErrInvalidEditorialState
+	}
+	excerpt, err := s.GetLearningExcerpt(ctx, progress.ExcerptID)
+	if err != nil {
+		return progress, nil, err
+	}
+	if excerpt.SourceType != op.SourceType || excerpt.SourceID != op.SourceID || excerpt.SnapshotID != op.SnapshotID || excerpt.AudioSHA256 != progress.AudioSHA256 {
+		return progress, nil, ErrConflict
+	}
+	if progress.ItemOffsetSeconds < excerpt.StartSeconds || progress.ItemOffsetSeconds > excerpt.EndSeconds {
+		return progress, nil, ErrInvalidEditorialState
+	}
+	if _, err := s.CheckLearningExcerpt(ctx, excerpt); err != nil {
+		return progress, nil, err
+	}
+	progress.ID = uuid.NewString()
+	return progress, excerpt, nil
+}
+
+func validOfflineProgress(progress models.ListeningProgress) bool {
+	if progress.PlanID != "" || progress.PlanVersion != 0 || progress.ItemPosition != 0 || progress.HighlightID != "" || progress.AudioSHA256 == "" {
+		return false
+	}
+	if math.IsNaN(progress.ItemOffsetSeconds) || math.IsInf(progress.ItemOffsetSeconds, 0) || math.IsNaN(progress.Speed) || math.IsInf(progress.Speed, 0) {
+		return false
+	}
+	return progress.Speed >= 0.5 && progress.Speed <= 3
+}
+
+func prepareOfflineOrganizingDraft(op OfflineOperation) (offlineDraftInput, error) {
+	var draft offlineDraftInput
+	if json.Unmarshal(op.Payload, &draft) != nil || strings.TrimSpace(draft.Content) == "" || utf8.RuneCountInString(draft.Content) > 20000 {
+		return draft, ErrInvalidEditorialState
+	}
+	if op.ExpectedRevision == 0 {
+		draft.ID = uuid.NewString()
+	} else if uuid.Validate(draft.ID) != nil {
+		return draft, ErrInvalidEditorialState
+	}
+	return draft, nil
+}
+
+func checkOfflineOperationScopeTx(ctx context.Context, tx *sql.Tx, session, namespace string, op OfflineOperation) error {
+	var authorized int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM offline_devices d JOIN offline_epoch e ON e.epoch=d.epoch WHERE d.namespace=? AND d.session_hash=? AND d.revoked=0 AND d.issued_at<=? AND d.expires_at>?`, namespace, session, time.Now().Unix(), time.Now().Unix()).Scan(&authorized); err != nil {
+		return err
+	}
+	if authorized != 1 {
+		return ErrOfflineRevoked
+	}
+	if err := checkOfflinePackScopeTx(ctx, tx, namespace, op); err != nil {
+		return err
+	}
+	return checkOfflineSourceTx(ctx, tx, op)
+}
+
+func checkOfflineExcerptTx(ctx context.Context, tx *sql.Tx, op OfflineOperation, excerpt *models.LearningExcerpt) error {
+	var snapshot, sha, segments string
+	var start, end float64
+	if err := tx.QueryRowContext(ctx, `SELECT snapshot_id,audio_sha256,segment_ids_json,start_seconds,end_seconds FROM learning_excerpts WHERE id=? AND source_type=? AND source_id=?`, excerpt.ID, op.SourceType, op.SourceID).Scan(&snapshot, &sha, &segments, &start, &end); err != nil {
+		return ErrConflict
+	}
+	ids, _ := json.Marshal(excerpt.SegmentIDs)
+	if snapshot != excerpt.SnapshotID || sha != excerpt.AudioSHA256 || segments != string(ids) || start != excerpt.StartSeconds || end != excerpt.EndSeconds {
+		return ErrConflict
+	}
+	return nil
+}
+
+func commitOfflineOperation(ctx context.Context, tx *sql.Tx, namespace string, op OfflineOperation, prepared preparedOfflineOperation) (*OfflineReceipt, error) {
+	r := &OfflineReceipt{UUID: op.UUID, Status: "ack", Revision: op.ExpectedRevision + 1}
+	result, err := writeOfflineOperationTx(ctx, tx, namespace, op, prepared, r)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrConflict
 	}
@@ -262,6 +303,62 @@ func (s *Store) ApplyOfflineOperation(ctx context.Context, session, namespace st
 	}
 	return r, nil
 }
+
+func writeOfflineOperationTx(ctx context.Context, tx *sql.Tx, namespace string, op OfflineOperation, prepared preparedOfflineOperation, r *OfflineReceipt) (sql.Result, error) {
+	switch op.Kind {
+	case "owner_note":
+		r.ObjectID = prepared.note.ID
+		return writeOfflineOwnerNote(ctx, tx, op, prepared.note)
+	case "organizing_draft":
+		r.ObjectID = prepared.draft.ID
+		return writeOfflineOrganizingDraft(ctx, tx, namespace, op, prepared.draft)
+	case "excerpt_progress":
+		return writeOfflineExcerptProgress(ctx, tx, op, prepared.progress, prepared.excerpt.ID, r)
+	case "original_progress":
+		return writeOfflineOriginalProgress(ctx, tx, op, prepared.progress, r)
+	default:
+		return nil, ErrInvalidEditorialState
+	}
+}
+
+func writeOfflineOwnerNote(ctx context.Context, tx *sql.Tx, op OfflineOperation, note *models.OwnerNote) (sql.Result, error) {
+	if op.ExpectedRevision == 0 {
+		return tx.ExecContext(ctx, `INSERT INTO owner_notes(id,source_type,source_id,kind,content,citations_json,references_json,anchor_json)VALUES(?,?,?,?,?,?,?,?)`, note.ID, note.SourceType, note.SourceID, note.Kind, note.Content, note.CitationsJSON, note.ReferencesJSON, note.AnchorJSON)
+	}
+	return tx.ExecContext(ctx, `UPDATE owner_notes SET content=?,citations_json=?,references_json=?,anchor_json=?,revision=revision+1,updated_at=datetime('now') WHERE id=? AND source_type=? AND source_id=? AND kind=? AND revision=?`, note.Content, note.CitationsJSON, note.ReferencesJSON, note.AnchorJSON, note.ID, note.SourceType, note.SourceID, note.Kind, op.ExpectedRevision)
+}
+
+func writeOfflineOrganizingDraft(ctx context.Context, tx *sql.Tx, namespace string, op OfflineOperation, draft offlineDraftInput) (sql.Result, error) {
+	if op.ExpectedRevision == 0 {
+		return tx.ExecContext(ctx, `INSERT INTO offline_organizing_drafts(id,namespace,source_type,source_id,snapshot_id,content)VALUES(?,?,?,?,?,?)`, draft.ID, namespace, op.SourceType, op.SourceID, op.SnapshotID, draft.Content)
+	}
+	return tx.ExecContext(ctx, `UPDATE offline_organizing_drafts SET content=?,revision=revision+1,updated_at=datetime('now') WHERE id=? AND namespace=? AND source_type=? AND source_id=? AND snapshot_id=? AND revision=?`, draft.Content, draft.ID, namespace, op.SourceType, op.SourceID, op.SnapshotID, op.ExpectedRevision)
+}
+
+func writeOfflineExcerptProgress(ctx context.Context, tx *sql.Tx, op OfflineOperation, progress models.ListeningProgress, excerptID string, r *OfflineReceipt) (sql.Result, error) {
+	r.ObjectID = progress.ID
+	if op.ExpectedRevision == 0 {
+		return tx.ExecContext(ctx, `INSERT OR IGNORE INTO learning_excerpt_progress(id,excerpt_id,item_offset_seconds,speed,seq)VALUES(?,?,?,?,?)`, progress.ID, excerptID, progress.ItemOffsetSeconds, progress.Speed, progress.Seq)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE learning_excerpt_progress SET item_offset_seconds=?,speed=?,seq=?,revision=revision+1,updated_at=datetime('now') WHERE excerpt_id=? AND revision=?`, progress.ItemOffsetSeconds, progress.Speed, progress.Seq, excerptID, op.ExpectedRevision)
+	if err == nil {
+		err = tx.QueryRowContext(ctx, `SELECT id FROM learning_excerpt_progress WHERE excerpt_id=?`, excerptID).Scan(&r.ObjectID)
+	}
+	return result, err
+}
+
+func writeOfflineOriginalProgress(ctx context.Context, tx *sql.Tx, op OfflineOperation, progress models.ListeningProgress, r *OfflineReceipt) (sql.Result, error) {
+	r.ObjectID = progress.ID
+	if op.ExpectedRevision == 0 {
+		return tx.ExecContext(ctx, `INSERT OR IGNORE INTO listening_progress(id,source_type,source_id,mode,item_offset_seconds,speed,seq,audio_sha256)VALUES(?,?,?,'original',?,?,?,?)`, progress.ID, op.SourceType, op.SourceID, progress.ItemOffsetSeconds, progress.Speed, progress.Seq, progress.AudioSHA256)
+	}
+	result, err := tx.ExecContext(ctx, `UPDATE listening_progress SET item_offset_seconds=?,speed=?,seq=?,audio_sha256=?,revision=revision+1,updated_at=datetime('now') WHERE source_type=? AND source_id=? AND mode='original' AND revision=? AND audio_sha256=?`, progress.ItemOffsetSeconds, progress.Speed, progress.Seq, progress.AudioSHA256, op.SourceType, op.SourceID, op.ExpectedRevision, progress.AudioSHA256)
+	if err == nil {
+		err = tx.QueryRowContext(ctx, `SELECT id FROM listening_progress WHERE source_type=? AND source_id=? AND mode='original'`, op.SourceType, op.SourceID).Scan(&r.ObjectID)
+	}
+	return result, err
+}
+
 func checkOfflineSourceTx(ctx context.Context, tx *sql.Tx, op OfflineOperation) error {
 	if !validSourceType(op.SourceType) || op.SourceID == "" || op.SnapshotID == "" {
 		return ErrInvalidEditorialState

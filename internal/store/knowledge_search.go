@@ -90,38 +90,11 @@ type knowledgeSearchPlan struct {
 // knowledgePlan centralizes source, version and Owner scope predicates for FTS
 // and vector candidates. Building a plan never queues or calls a provider.
 func (s *Store) knowledgePlan(ctx context.Context, q KnowledgeSearchQuery) (knowledgeSearchPlan, error) {
-	if len([]rune(q.Text)) > 200 || len(q.Theme) > 200 || len(q.SourceID) > 200 || len(q.PodcastID) > 200 {
-		return knowledgeSearchPlan{}, ErrInvalidEditorialState
+	if err := validateKnowledgeSearchFilters(q); err != nil {
+		return knowledgeSearchPlan{}, err
 	}
-	if q.SourceType != "" && !validSourceType(models.SourceType(q.SourceType)) {
-		return knowledgeSearchPlan{}, ErrInvalidEditorialState
-	}
-	for _, value := range []string{q.From, q.Until} {
-		if value != "" {
-			if _, err := time.Parse("2006-01-02", value); err != nil {
-				return knowledgeSearchPlan{}, ErrInvalidEditorialState
-			}
-		}
-	}
-	if q.From != "" && q.Until != "" && q.From > q.Until {
-		return knowledgeSearchPlan{}, ErrInvalidEditorialState
-	}
-	allowed := map[string]bool{"": true, "original": true, "document": true, "keypoint": true, "source_note": true, "owner_reflection": true, "article": true, "notes": true, "materials": true, "understanding": true}
-	if !allowed[q.Kind] {
-		return knowledgeSearchPlan{}, ErrInvalidEditorialState
-	}
-	if q.Page < 1 {
-		q.Page = 1
-	}
-	if q.Page > 10000 {
-		return knowledgeSearchPlan{}, ErrInvalidEditorialState
-	}
-	maxPage := 100
-	if q.Recall && q.MetadataOnly {
-		maxPage = 200
-	}
-	if q.PerPage < 1 || q.PerPage > maxPage {
-		q.PerPage = 20
+	if err := normalizeKnowledgeSearchPage(&q); err != nil {
+		return knowledgeSearchPlan{}, err
 	}
 	lexicalText := knowledgeNaturalQuery(q.Text)
 	match := knowledgeMatchQuery(lexicalText)
@@ -131,62 +104,130 @@ func (s *Store) knowledgePlan(ctx context.Context, q KnowledgeSearchQuery) (know
 	if strings.TrimSpace(q.Text) != "" && match == "" {
 		return knowledgeSearchPlan{Query: q, Empty: true}, nil
 	}
+	const ftsJoin = " JOIN knowledge_search_fts f ON f.rowid=d.rowid"
+	const ftsRank = "bm25(knowledge_search_fts,3.0,5.0,1.0)"
 	join := ""
 	rank := "0.0"
-	where := []string{"1=1"}
-	var args []any
+	filters := knowledgeSearchFilters{where: []string{"1=1"}}
 	if clause, extra := questionMaterialFilter(q.Question); clause != "" {
-		where = append(where, clause)
-		args = append(args, extra...)
+		filters.where = append(filters.where, clause)
+		filters.args = append(filters.args, extra...)
 	}
 	if match != "" {
-		join = " JOIN knowledge_search_fts f ON f.rowid=d.rowid"
-		rank = "bm25(knowledge_search_fts,3.0,5.0,1.0)"
-		where = append(where, "knowledge_search_fts MATCH ?")
-		args = append(args, match)
-		clause, extra := knowledgePhraseFilter(lexicalText)
-		if clause != "" && !q.Recall {
-			where = append(where, clause)
-			args = append(args, extra...)
-		}
+		join = ftsJoin
+		rank = ftsRank
+		filters.addTextMatch(match, lexicalText, q.Recall)
 	}
-	if q.Kind == "materials" {
-		where = append(where, "d.kind IN ('keypoint','source_note','owner_reflection','understanding')")
-	} else if q.Kind == "notes" {
-		where = append(where, "d.kind IN ('source_note','owner_reflection')")
-	} else if q.Kind != "" {
-		where = append(where, "d.kind=?")
-		args = append(args, q.Kind)
-	}
-	for _, filter := range []struct{ field, value string }{{"source_type", q.SourceType}, {"source_id", q.SourceID}} {
-		if filter.value != "" {
-			where = append(where, "(d."+filter.field+"=? OR (d.kind='article' AND EXISTS(SELECT 1 FROM knowledge_article_material_refs m WHERE m.article_id=d.object_id AND m.revision=d.revision AND m."+filter.field+"=?)) OR (d.kind='understanding' AND EXISTS(SELECT 1 FROM understanding_references ur WHERE ur.snapshot_id=d.object_id AND ur.purged=0 AND (ur."+filter.field+"=? OR (ur.kind='article' AND EXISTS(SELECT 1 FROM knowledge_article_material_refs um WHERE um.article_id=ur.object_id AND um.revision=ur.version AND um."+filter.field+"=?))))))")
-			args = append(args, filter.value, filter.value, filter.value, filter.value)
-		}
-	}
-	if q.PodcastID != "" {
-		where = append(where, "EXISTS(SELECT 1 FROM episodes ep WHERE ep.podcast_id=? AND ((d.source_type='episode' AND ep.id=d.source_id) OR (d.kind='article' AND EXISTS(SELECT 1 FROM knowledge_article_material_refs m WHERE m.article_id=d.object_id AND m.revision=d.revision AND m.source_type='episode' AND m.source_id=ep.id))))")
-		args = append(args, q.PodcastID)
-	}
+	filters.addKindAndSource(q)
 	if q.Theme != "" {
 		themeMatch := knowledgeMatchQuery(q.Theme)
 		if themeMatch == "" {
 			return knowledgeSearchPlan{Query: q, Empty: true}, nil
 		}
-		if match == "" {
-			join = " JOIN knowledge_search_fts f ON f.rowid=d.rowid"
-			rank = "bm25(knowledge_search_fts,3.0,5.0,1.0)"
-		}
-		where = append(where, "knowledge_search_fts MATCH ?")
-		args = append(args, themeMatch)
+		join = ftsJoin
+		rank = ftsRank
+		filters.where = append(filters.where, "knowledge_search_fts MATCH ?")
+		filters.args = append(filters.args, themeMatch)
 	}
+	filters.addVisibility(q)
+	filters.addRecallPolicy(q)
+	if q.Kind == "keypoint" {
+		join += " JOIN keypoint_index live_k ON live_k.id=d.object_id"
+	}
+	if q.Kind == "" || q.Kind == "original" {
+		if err := s.checkKnowledgeSearchIndex(ctx, q.SourceID); err != nil {
+			return knowledgeSearchPlan{}, err
+		}
+	}
+	from := " FROM knowledge_search_docs d" + join + " WHERE " + strings.Join(filters.where, " AND ")
+	return knowledgeSearchPlan{Query: q, From: from, Rank: rank, Args: filters.args}, nil
+}
+
+func validateKnowledgeSearchFilters(q KnowledgeSearchQuery) error {
+	if len([]rune(q.Text)) > 200 || len(q.Theme) > 200 || len(q.SourceID) > 200 || len(q.PodcastID) > 200 {
+		return ErrInvalidEditorialState
+	}
+	if q.SourceType != "" && !validSourceType(models.SourceType(q.SourceType)) {
+		return ErrInvalidEditorialState
+	}
+	for _, value := range []string{q.From, q.Until} {
+		if value != "" {
+			if _, err := time.Parse("2006-01-02", value); err != nil {
+				return ErrInvalidEditorialState
+			}
+		}
+	}
+	if q.From != "" && q.Until != "" && q.From > q.Until {
+		return ErrInvalidEditorialState
+	}
+	allowed := map[string]bool{"": true, "original": true, "document": true, "keypoint": true, "source_note": true, "owner_reflection": true, "article": true, "notes": true, "materials": true, "understanding": true}
+	if !allowed[q.Kind] {
+		return ErrInvalidEditorialState
+	}
+	return nil
+}
+
+func normalizeKnowledgeSearchPage(q *KnowledgeSearchQuery) error {
+	if q.Page < 1 {
+		q.Page = 1
+	}
+	if q.Page > 10000 {
+		return ErrInvalidEditorialState
+	}
+	maxPage := 100
+	if q.Recall && q.MetadataOnly {
+		maxPage = 200
+	}
+	if q.PerPage < 1 || q.PerPage > maxPage {
+		q.PerPage = 20
+	}
+	return nil
+}
+
+type knowledgeSearchFilters struct {
+	where []string
+	args  []any
+}
+
+func (filters *knowledgeSearchFilters) addTextMatch(match, lexicalText string, recall bool) {
+	filters.where = append(filters.where, "knowledge_search_fts MATCH ?")
+	filters.args = append(filters.args, match)
+	clause, extra := knowledgePhraseFilter(lexicalText)
+	if clause != "" && !recall {
+		filters.where = append(filters.where, clause)
+		filters.args = append(filters.args, extra...)
+	}
+}
+
+func (filters *knowledgeSearchFilters) addKindAndSource(q KnowledgeSearchQuery) {
+	if q.Kind == "materials" {
+		filters.where = append(filters.where, "d.kind IN ('keypoint','source_note','owner_reflection','understanding')")
+	} else if q.Kind == "notes" {
+		filters.where = append(filters.where, "d.kind IN ('source_note','owner_reflection')")
+	} else if q.Kind != "" {
+		filters.where = append(filters.where, "d.kind=?")
+		filters.args = append(filters.args, q.Kind)
+	}
+	for _, filter := range []struct{ field, value string }{{"source_type", q.SourceType}, {"source_id", q.SourceID}} {
+		if filter.value != "" {
+			filters.where = append(filters.where, "(d."+filter.field+"=? OR (d.kind='article' AND EXISTS(SELECT 1 FROM knowledge_article_material_refs m WHERE m.article_id=d.object_id AND m.revision=d.revision AND m."+filter.field+"=?)) OR (d.kind='understanding' AND EXISTS(SELECT 1 FROM understanding_references ur WHERE ur.snapshot_id=d.object_id AND ur.purged=0 AND (ur."+filter.field+"=? OR (ur.kind='article' AND EXISTS(SELECT 1 FROM knowledge_article_material_refs um WHERE um.article_id=ur.object_id AND um.revision=ur.version AND um."+filter.field+"=?))))))")
+			filters.args = append(filters.args, filter.value, filter.value, filter.value, filter.value)
+		}
+	}
+	if q.PodcastID != "" {
+		filters.where = append(filters.where, "EXISTS(SELECT 1 FROM episodes ep WHERE ep.podcast_id=? AND ((d.source_type='episode' AND ep.id=d.source_id) OR (d.kind='article' AND EXISTS(SELECT 1 FROM knowledge_article_material_refs m WHERE m.article_id=d.object_id AND m.revision=d.revision AND m.source_type='episode' AND m.source_id=ep.id))))")
+		filters.args = append(filters.args, q.PodcastID)
+	}
+}
+
+func (filters *knowledgeSearchFilters) addVisibility(q KnowledgeSearchQuery) {
 	if q.From != "" {
-		where = append(where, "d.created_at>=?")
-		args = append(args, q.From)
+		filters.where = append(filters.where, "d.created_at>=?")
+		filters.args = append(filters.args, q.From)
 	}
 	if q.Until != "" {
-		where = append(where, "d.created_at<=?")
-		args = append(args, q.Until+" 23:59:59")
+		filters.where = append(filters.where, "d.created_at<=?")
+		filters.args = append(filters.args, q.Until+" 23:59:59")
 	}
 	visibility := []string{"'current'"}
 	if q.IncludeDrafts {
@@ -195,37 +236,38 @@ func (s *Store) knowledgePlan(ctx context.Context, q KnowledgeSearchQuery) (know
 	if q.IncludeHistory {
 		visibility = append(visibility, "'history'", "'invalid'")
 	}
-	where = append(where, "d.visibility IN ("+strings.Join(visibility, ",")+")")
+	filters.where = append(filters.where, "d.visibility IN ("+strings.Join(visibility, ",")+")")
 	// Archive filtering is local; external-send policy is checked only at the paid seam.
-	where = append(where, `(d.source_id='' OR (d.source_type='episode' AND EXISTS(SELECT 1 FROM episodes e WHERE e.id=d.source_id AND e.archived_at IS NULL)) OR (d.source_type='upload' AND EXISTS(SELECT 1 FROM uploads u WHERE u.id=d.source_id AND u.archived_at IS NULL)) OR (d.source_type='document' AND EXISTS(SELECT 1 FROM documents x WHERE x.id=d.source_id AND x.archived_at IS NULL)))`)
-	if q.Recall && q.SendProvider != "" {
-		var policies []string
-		for _, source := range []struct{ kind, table string }{{"episode", "episodes"}, {"upload", "uploads"}, {"document", "documents"}} {
-			policies = append(policies, "(d.source_type='"+source.kind+"' AND EXISTS(SELECT 1 FROM "+source.table+" p WHERE p.id=d.source_id AND (p.model_data_policy='external_allowed' OR (p.model_data_policy='approved_providers_only' AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(p.approved_providers_json) THEN p.approved_providers_json ELSE '[]' END) a WHERE lower(trim(a.value))=lower(trim(?)))))))")
-			args = append(args, q.SendProvider)
-		}
-		where = append(where, "("+strings.Join(policies, " OR ")+" OR "+understandingSendSQL("d", ":understanding_provider", false)+")")
-		args = append(args, sql.Named("understanding_provider", q.SendProvider))
-		where = append(where, "(d.kind!='keypoint' OR EXISTS(SELECT 1 FROM keypoint_index k WHERE k.id=d.object_id AND k.stale_at IS NULL AND k.evidence_status!='stale' AND k.production_status!='dismissed' AND k.quality_status IN ('ready','owner_confirmed')))")
-		if q.RecallProfileID != "" {
-			where = append(where, "(d.kind!='keypoint' OR NOT EXISTS(SELECT 1 FROM editorial_relevance er WHERE er.keypoint_id=d.object_id AND er.editorial_profile_id=? AND (er.owner_override='excluded' OR er.assessment='irrelevant')))")
-			args = append(args, q.RecallProfileID)
-		}
+	filters.where = append(filters.where, `(d.source_id='' OR (d.source_type='episode' AND EXISTS(SELECT 1 FROM episodes e WHERE e.id=d.source_id AND e.archived_at IS NULL)) OR (d.source_type='upload' AND EXISTS(SELECT 1 FROM uploads u WHERE u.id=d.source_id AND u.archived_at IS NULL)) OR (d.source_type='document' AND EXISTS(SELECT 1 FROM documents x WHERE x.id=d.source_id AND x.archived_at IS NULL)))`)
+}
+
+func (filters *knowledgeSearchFilters) addRecallPolicy(q KnowledgeSearchQuery) {
+	if !q.Recall || q.SendProvider == "" {
+		return
 	}
-	if q.Kind == "keypoint" {
-		join += " JOIN keypoint_index live_k ON live_k.id=d.object_id"
+	var policies []string
+	for _, source := range []struct{ kind, table string }{{"episode", "episodes"}, {"upload", "uploads"}, {"document", "documents"}} {
+		policies = append(policies, "(d.source_type='"+source.kind+"' AND EXISTS(SELECT 1 FROM "+source.table+" p WHERE p.id=d.source_id AND (p.model_data_policy='external_allowed' OR (p.model_data_policy='approved_providers_only' AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(p.approved_providers_json) THEN p.approved_providers_json ELSE '[]' END) a WHERE lower(trim(a.value))=lower(trim(?)))))))")
+		filters.args = append(filters.args, q.SendProvider)
 	}
-	if q.Kind == "" || q.Kind == "original" {
-		var failures int
-		if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_search_docs WHERE kind='index_error' AND (?='' OR source_id=?)`, q.SourceID, q.SourceID).Scan(&failures); err != nil {
-			return knowledgeSearchPlan{}, err
-		}
-		if failures > 0 {
-			return knowledgeSearchPlan{}, fmt.Errorf("来源转录损坏，全文索引不完整，请处理来源后重建")
-		}
+	filters.where = append(filters.where, "("+strings.Join(policies, " OR ")+" OR "+understandingSendSQL("d", ":understanding_provider", false)+")")
+	filters.args = append(filters.args, sql.Named("understanding_provider", q.SendProvider))
+	filters.where = append(filters.where, "(d.kind!='keypoint' OR EXISTS(SELECT 1 FROM keypoint_index k WHERE k.id=d.object_id AND k.stale_at IS NULL AND k.evidence_status!='stale' AND k.production_status!='dismissed' AND k.quality_status IN ('ready','owner_confirmed')))")
+	if q.RecallProfileID != "" {
+		filters.where = append(filters.where, "(d.kind!='keypoint' OR NOT EXISTS(SELECT 1 FROM editorial_relevance er WHERE er.keypoint_id=d.object_id AND er.editorial_profile_id=? AND (er.owner_override='excluded' OR er.assessment='irrelevant')))")
+		filters.args = append(filters.args, q.RecallProfileID)
 	}
-	from := " FROM knowledge_search_docs d" + join + " WHERE " + strings.Join(where, " AND ")
-	return knowledgeSearchPlan{Query: q, From: from, Rank: rank, Args: args}, nil
+}
+
+func (s *Store) checkKnowledgeSearchIndex(ctx context.Context, sourceID string) error {
+	var failures int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_search_docs WHERE kind='index_error' AND (?='' OR source_id=?)`, sourceID, sourceID).Scan(&failures); err != nil {
+		return err
+	}
+	if failures > 0 {
+		return fmt.Errorf("来源转录损坏，全文索引不完整，请处理来源后重建")
+	}
+	return nil
 }
 
 // SearchKnowledge 通过统一检索入口读取本地知识结果。
