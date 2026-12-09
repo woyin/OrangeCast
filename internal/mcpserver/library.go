@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/woyin/orangecast/internal/models"
@@ -23,6 +24,8 @@ func LibraryTools(s *store.Store, publicURL string) []Tool {
 		h.getTranscriptSegmentsTool(),
 		h.listNotesTool(),
 		h.listQuestionsTool(),
+		h.getQuestionBundleTool(),
+		h.getThemeBundleTool(),
 	}
 }
 
@@ -411,6 +414,211 @@ func (handlers libraryToolHandlers) listQuestions(ctx context.Context, raw json.
 		fmt.Fprintf(&b, "%d. [%s] %s\n   目标：%s\n", i+1, q.Status, q.Body, q.Goal)
 	}
 	return b.String(), nil
+}
+
+func (handlers libraryToolHandlers) getQuestionBundleTool() Tool {
+	return Tool{
+		Name:        "get_question_bundle",
+		Description: "读取学习问题及其关联来源、证据和个人笔记。",
+		Schema: map[string]any{"type": "object", "required": []string{"question_id"}, "properties": map[string]any{
+			"question_id": map[string]any{"type": "string"},
+		}},
+		Run: handlers.getQuestionBundle,
+	}
+}
+
+func (handlers libraryToolHandlers) getThemeBundleTool() Tool {
+	return Tool{
+		Name:        "get_theme_bundle",
+		Description: "列出主题，或读取一个主题下关联的要点及其原始引用。",
+		Schema: map[string]any{"type": "object", "properties": map[string]any{
+			"theme_id": map[string]any{"type": "string"},
+		}},
+		Run: handlers.getThemeBundle,
+	}
+}
+
+type bundleKeyPoint struct {
+	ID          string            `json:"id"`
+	Content     string            `json:"content"`
+	Description string            `json:"description"`
+	Citations   json.RawMessage   `json:"citations"`
+	SourceType  models.SourceType `json:"source_type"`
+	SourceID    string            `json:"source_id"`
+	SourceTitle string            `json:"source_title"`
+	SourceURL   string            `json:"source_url"`
+	CardVersion int               `json:"card_version"`
+	Start       float64           `json:"start_seconds"`
+	End         float64           `json:"end_seconds"`
+}
+
+func (handlers libraryToolHandlers) bundleSourceLink(sourceType, sourceID string, position float64) string {
+	id := url.PathEscape(sourceID)
+	if sourceType == string(models.SourceDocument) {
+		return fmt.Sprintf("%s/documents/%s#%s-p%04d", handlers.baseURL, id, id, int(position))
+	}
+	return handlers.sourceLink(sourceType, id, position)
+}
+
+func (handlers libraryToolHandlers) keyPointBundleEntry(ctx context.Context, id string) (*bundleKeyPoint, error) {
+	point, err := handlers.store.GetKeyPoint(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &bundleKeyPoint{
+		ID: point.ID, Content: point.Content, Description: point.Description,
+		Citations: json.RawMessage(point.CitationsJSON), CardVersion: point.CardVersion,
+		SourceType: point.SourceType, SourceID: point.SourceID, SourceTitle: point.SourceTitle,
+		SourceURL: handlers.bundleSourceLink(string(point.SourceType), point.SourceID, point.TimeStart),
+		Start:     point.TimeStart, End: point.TimeEnd,
+	}, nil
+}
+
+type questionBundleEntry struct {
+	Relation    store.LearningQuestionRelation `json:"relation"`
+	SourceURL   string                         `json:"source_url,omitempty"`
+	Title       string                         `json:"title,omitempty"`
+	KeyPoint    *bundleKeyPoint                `json:"keypoint,omitempty"`
+	Note        *models.OwnerNote              `json:"note,omitempty"`
+	Evidence    *models.SourceSnapshot         `json:"evidence,omitempty"`
+	EvidenceURL string                         `json:"evidence_url,omitempty"`
+	Missing     bool                           `json:"missing,omitempty"`
+}
+
+type questionBundle struct {
+	Question       *store.LearningQuestion          `json:"question"`
+	SourceClaims   []questionBundleEntry            `json:"source_claims"`
+	OwnerNotes     []questionBundleEntry            `json:"owner_notes"`
+	Sources        []questionBundleEntry            `json:"sources"`
+	OtherRelations []store.LearningQuestionRelation `json:"other_relations,omitempty"`
+}
+
+func (handlers libraryToolHandlers) getQuestionBundle(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args struct {
+		ID string `json:"question_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return "", errors.New("需要参数 question_id")
+	}
+	question, err := handlers.store.GetLearningQuestion(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	relations, err := handlers.store.ListLearningQuestionRelations(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	bundle := questionBundle{Question: question, SourceClaims: []questionBundleEntry{}, OwnerNotes: []questionBundleEntry{}, Sources: []questionBundleEntry{}}
+	for _, relation := range relations {
+		if err := handlers.addQuestionBundleRelation(ctx, &bundle, relation); err != nil {
+			return "", fmt.Errorf("读取关联 %s %s：%w", relation.Kind, relation.ObjectID, err)
+		}
+	}
+	return bundleJSON(bundle)
+}
+
+func (handlers libraryToolHandlers) addQuestionBundleRelation(ctx context.Context, bundle *questionBundle, relation store.LearningQuestionRelation) error {
+	entry := questionBundleEntry{Relation: relation}
+	if relation.SourceID != "" {
+		entry.SourceURL = handlers.bundleSourceLink(relation.SourceType, relation.SourceID, 0)
+	}
+	var target *[]questionBundleEntry
+	var err error
+	switch relation.Kind {
+	case "source":
+		entry.Title = handlers.store.SourceTitle(ctx, models.SourceType(relation.SourceType), relation.SourceID)
+		target = &bundle.Sources
+	case "note":
+		entry.Note, err = handlers.store.GetOwnerNote(ctx, relation.ObjectID)
+		target = &bundle.OwnerNotes
+	case "keypoint":
+		entry.KeyPoint, err = handlers.keyPointBundleEntry(ctx, relation.ObjectID)
+		if entry.KeyPoint != nil {
+			entry.SourceURL = entry.KeyPoint.SourceURL
+		}
+		target = &bundle.SourceClaims
+	case "evidence":
+		entry.Evidence, err = handlers.store.GetSourceSnapshot(ctx, relation.ObjectID)
+		if entry.Evidence != nil {
+			entry.EvidenceURL = handlers.baseURL + "/evidence/" + entry.Evidence.ID
+			entry.Missing = entry.Evidence.Status == models.SnapshotPurged
+		}
+		target = &bundle.SourceClaims
+	default:
+		bundle.OtherRelations = append(bundle.OtherRelations, relation)
+		return nil
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	entry.Missing = entry.Missing || err != nil
+	*target = append(*target, entry)
+	return nil
+}
+
+type themeBundleKeyPoint struct {
+	bundleKeyPoint
+	Relationship string `json:"relationship"`
+}
+
+func (handlers libraryToolHandlers) getThemeBundle(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args struct {
+		ID string `json:"theme_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return handlers.listThemeBundles(ctx)
+	}
+	theme, err := handlers.store.GetTheme(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	relations, err := handlers.store.ListThemeKeyPoints(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	points := make([]themeBundleKeyPoint, 0, len(relations))
+	for _, relation := range relations {
+		point, err := handlers.keyPointBundleEntry(ctx, relation.KeyPointID)
+		if err != nil {
+			return "", err
+		}
+		points = append(points, themeBundleKeyPoint{bundleKeyPoint: *point, Relationship: relation.Relationship})
+	}
+	return bundleJSON(struct {
+		Theme     *models.Theme         `json:"theme"`
+		KeyPoints []themeBundleKeyPoint `json:"keypoints"`
+	}{Theme: theme, KeyPoints: points})
+}
+
+func (handlers libraryToolHandlers) listThemeBundles(ctx context.Context) (string, error) {
+	profiles, err := handlers.store.ListEditorialProfiles(ctx)
+	if err != nil {
+		return "", err
+	}
+	themes := []*models.Theme{}
+	for _, profile := range profiles {
+		items, err := handlers.store.ListThemes(ctx, profile.ID)
+		if err != nil {
+			return "", err
+		}
+		themes = append(themes, items...)
+	}
+	return bundleJSON(struct {
+		Themes []*models.Theme `json:"themes"`
+	}{Themes: themes})
+}
+
+func bundleJSON(value any) (string, error) {
+	data, err := json.Marshal(value)
+	return string(data), err
 }
 
 func clamp(n, def, max int) int {

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +35,12 @@ var ytdlpHosts = []string{"youtube.com", "youtu.be", "xiaoyuzhoufm.com", "bilibi
 
 var audioExts = map[string]string{".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav"}
 
+// SubtitleSegment 是一段字幕，起止时间以秒为单位。
+type SubtitleSegment struct {
+	Start, End float64
+	Text       string
+}
+
 // Result 是一次导入的产物。调用方负责删除 Path。
 // Author、Description、ThumbnailURL 来自原始来源（例如 yt-dlp 的 info.json），
 // 缺失时留空；调用方不得据此推断作者或封面。
@@ -45,6 +54,7 @@ type Result struct {
 	Filename     string // 含扩展名，用作上传记录的文件名
 	ContentType  string
 	Size         int64
+	Subtitles    []SubtitleSegment
 }
 
 // Importer 下载链接指向的音频。
@@ -148,6 +158,7 @@ func (im *Importer) ytdlp(ctx context.Context, rawURL string) (*Result, error) {
 	defer cancel()
 	// `--` 之后的参数一律当作 URL，避免以 - 开头的输入被解析成选项。
 	cmd := exec.CommandContext(ctx, bin, "--no-playlist", "--no-progress", "--write-info-json", "--max-filesize", "200M",
+		"--write-sub", "--write-auto-sub", "--sub-format", "vtt", "--no-simulate",
 		"-f", "bestaudio[ext=m4a]/bestaudio", "-o", filepath.Join(dir, "%(id)s.%(ext)s"),
 		"--print", "title", "--print", "after_move:filepath", "--", rawURL)
 	out, err := cmd.Output()
@@ -186,8 +197,83 @@ func (im *Importer) ytdlp(ctx context.Context, rawURL string) (*Result, error) {
 	return &Result{
 		Path: dst, Title: title, Description: meta.Description, Author: meta.Author,
 		ThumbnailURL: meta.ThumbnailURL, SourceURL: rawURL, Filename: title + ext,
-		ContentType: ct, Size: info.Size(),
+		ContentType: ct, Size: info.Size(), Subtitles: readYtDlpSubtitles(dir, file),
 	}, nil
+}
+
+var (
+	vttTimestamp = regexp.MustCompile(`^(?:([0-9]{2,}):)?([0-5][0-9]):([0-5][0-9]\.[0-9]{3})$`)
+	vttTags      = regexp.MustCompile(`<[^>]+>`)
+)
+
+// ParseVTT 从 WebVTT 内容中提取字幕及其起止秒数。
+func ParseVTT(content string) []SubtitleSegment {
+	content = strings.TrimPrefix(strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n"), "\ufeff")
+	var segments []SubtitleSegment
+	var block []string
+	for _, line := range strings.Split(content+"\n", "\n") {
+		if strings.TrimSpace(line) != "" {
+			block = append(block, line)
+			continue
+		}
+		if cue, ok := parseVTTCue(block); ok && (len(segments) == 0 || segments[len(segments)-1].Text != cue.Text) {
+			segments = append(segments, cue)
+		}
+		block = block[:0]
+	}
+	return segments
+}
+
+func parseVTTCue(lines []string) (SubtitleSegment, bool) {
+	if len(lines) < 2 {
+		return SubtitleSegment{}, false
+	}
+	keyword := strings.Fields(lines[0])[0]
+	switch keyword {
+	case "WEBVTT", "NOTE", "STYLE", "REGION":
+		return SubtitleSegment{}, false
+	}
+	if !strings.Contains(lines[0], "-->") {
+		lines = lines[1:]
+	}
+	timing := strings.Fields(lines[0])
+	if len(timing) < 3 || timing[1] != "-->" {
+		return SubtitleSegment{}, false
+	}
+	start, end := vttSeconds(timing[0]), vttSeconds(timing[2])
+	text := strings.TrimSpace(html.UnescapeString(vttTags.ReplaceAllString(strings.Join(lines[1:], "\n"), "")))
+	return SubtitleSegment{Start: start, End: end, Text: text}, start >= 0 && end > start && text != ""
+}
+
+func vttSeconds(timestamp string) float64 {
+	parts := vttTimestamp.FindStringSubmatch(timestamp)
+	if parts == nil {
+		return -1
+	}
+	hours, _ := strconv.ParseFloat("0"+parts[1], 64)
+	minutes, _ := strconv.ParseFloat(parts[2], 64)
+	seconds, _ := strconv.ParseFloat(parts[3], 64)
+	return hours*3600 + minutes*60 + seconds
+}
+
+func readYtDlpSubtitles(dir, audioFile string) []SubtitleSegment {
+	stem := strings.TrimSuffix(filepath.Base(audioFile), filepath.Ext(audioFile))
+	files, _ := os.ReadDir(dir)
+	for _, file := range files {
+		name := file.Name()
+		if !strings.HasPrefix(name, stem+".") || filepath.Ext(name) != ".vtt" {
+			continue
+		}
+		content, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		// 每条字幕轨道独立。按文件名选取第一条有效轨道。
+		if segments := ParseVTT(string(content)); len(segments) != 0 {
+			return segments
+		}
+	}
+	return nil
 }
 
 func lastLine(s string) string {

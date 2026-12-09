@@ -71,6 +71,100 @@ func fakeYtDlp(t *testing.T, body string) string {
 	return p
 }
 
+func TestParseVTT(t *testing.T) {
+	content := "\ufeff" + strings.ReplaceAll(`WEBVTT - subtitles
+Language: en
+
+NOTE should not appear
+00:00.000 --> 00:01.000
+hidden
+
+STYLE
+::cue { color: red }
+
+REGION
+id:region
+
+cue-1
+00:01.250 --> 00:02.500 align:start
+<v Speaker><c.green>One &amp; two</c></v>
+<b>second line</b>
+
+00:02.500 --> 00:03.000
+One & two
+second line
+
+00:61.000 --> 00:62.000
+bad range
+
+00:04.000 --> 00:03.000
+backwards
+
+00:04.000 --> 00:05.000
+<b></b>
+
+bad cue
+missing timing
+
+01:02:03.125 --> 01:02:04.250
+<01:02:03.500>Three &lt; four
+
+01:02:05.000 --> 01:02:06.000
+One & two
+second line`, "\n", "\r\n")
+	want := []SubtitleSegment{
+		{Start: 1.250, End: 2.500, Text: "One & two\nsecond line"},
+		{Start: 3723.125, End: 3724.250, Text: "Three < four"},
+		{Start: 3725, End: 3726, Text: "One & two\nsecond line"},
+	}
+	got := ParseVTT(content)
+	if len(got) != len(want) {
+		t.Fatalf("segments: %+v", got)
+	}
+	for i, segment := range got {
+		if segment != want[i] {
+			t.Errorf("segment %d: got %+v, want %+v", i, segment, want[i])
+		}
+	}
+	if got := ParseVTT("WEBVTT\r\rNOTE no captions\rEnd"); len(got) != 0 {
+		t.Fatalf("empty file: %+v", got)
+	}
+}
+
+func TestFetchYtDlpSubtitles(t *testing.T) {
+	bin := fakeYtDlp(t, `set -eu
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --write-sub) manual=yes;;
+    --write-auto-sub) auto=yes;;
+    --sub-format) format="$2"; shift;;
+    -o) out="$2"; shift;;
+  esac
+  shift
+done
+[ "$manual" = yes ] && [ "$auto" = yes ] && [ "$format" = vtt ] || exit 1
+d=$(dirname "$out")
+printf audio > "$d/abc.m4a"
+printf 'WEBVTT\n\n00:00.000 --> 00:01.000\nUnrelated\n' > "$d/aaa.en.vtt"
+mkdir "$d/abc.aa.vtt"
+printf 'WEBVTT\n' > "$d/abc.bb.vtt"
+printf 'WEBVTT\n\n00:00.125 --> 00:01.000\n<b>Hello</b>\n' > "$d/abc.en.vtt"
+printf 'WEBVTT\n\n00:00.125 --> 00:01.000\nBonjour\n' > "$d/abc.fr.vtt"
+printf 'Talk\n%s\n' "$d/abc.m4a"`)
+	im := &Importer{YtDlp: bin, TempDir: t.TempDir()}
+	res, err := im.Fetch(t.Context(), "https://youtu.be/abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (SubtitleSegment{Start: 0.125, End: 1, Text: "Hello"}); len(res.Subtitles) != 1 || res.Subtitles[0] != want {
+		t.Fatalf("subtitles: %+v", res.Subtitles)
+	}
+	files, err := os.ReadDir(im.TempDir)
+	if err != nil || len(files) != 1 || files[0].Name() != filepath.Base(res.Path) {
+		t.Fatalf("only the audio should remain: %v, %v", files, err)
+	}
+}
+
 func TestFetchYtDlp(t *testing.T) {
 	// 取 -o 模板所在目录，造一个文件，并按 --print 约定输出标题与路径。
 	ok := fakeYtDlp(t, `while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
@@ -79,6 +173,9 @@ d=$(dirname "$out"); printf audio > "$d/abc.m4a"; echo "My Talk"; echo "$d/abc.m
 	res, err := im.Fetch(context.Background(), "https://www.youtube.com/watch?v=abc")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(res.Subtitles) != 0 {
+		t.Fatalf("unexpected subtitles: %+v", res.Subtitles)
 	}
 	if res.Title != "My Talk" || res.Filename != "My Talk.m4a" || res.ContentType != "audio/mp4" || res.Size != 5 {
 		t.Errorf("result: %+v", res)

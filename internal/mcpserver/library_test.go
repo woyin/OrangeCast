@@ -508,6 +508,242 @@ func TestListLimitsTruncateResults(t *testing.T) {
 }
 
 // 库不可用时只读工具必须返回错误，而不是静默返回空结果。
+func TestGetQuestionBundle(t *testing.T) {
+	s, sourceID := seedLibrary(t)
+	ctx := t.Context()
+	point := seedBundleKeyPoint(t, s, sourceID)
+	q, err := s.CreateLearningQuestion(ctx, store.LearningQuestion{Body: "价格为什么上涨？", Goal: "厘清原因"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	note, err := s.CreateOwnerNote(ctx, models.OwnerNote{
+		SourceType: "episode", SourceID: sourceID, Kind: "owner_reflection", Content: "我的理解",
+		CitationsJSON: "[]", ReferencesJSON: `["seg-0001"]`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := s.FreezeSourceSnapshot(ctx, models.SourceEpisode, sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := toolByName(t, LibraryTools(s, "https://oc.example/"), "get_question_bundle")
+	args := `{"question_id":" ` + q.ID + ` "}`
+	var empty questionBundle
+	readBundle(t, tool, args, &empty)
+	if empty.Question.ID != q.ID || empty.SourceClaims == nil || empty.OwnerNotes == nil || empty.Sources == nil {
+		t.Fatalf("empty bundle: %+v", empty)
+	}
+	for _, link := range []provider.LearningQuestionLink{
+		{Kind: "source", SourceType: "episode", SourceID: sourceID},
+		{Kind: "keypoint", ObjectID: point.ID},
+		{Kind: "note", ObjectID: note.ID},
+		{Kind: "evidence", ObjectID: evidence.ID},
+	} {
+		q, err = s.ChangeLearningQuestion(ctx, q.ID, q.Revision, store.LearningQuestionChange{Action: "link", Link: link})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got questionBundle
+	readBundle(t, tool, args, &got)
+	sourceURL := "https://oc.example/sources/episode/" + sourceID
+	if got.Question.Body != q.Body || got.Question.Revision != q.Revision || len(got.SourceClaims) != 2 || len(got.OwnerNotes) != 1 || len(got.Sources) != 1 {
+		t.Fatalf("question bundle: %+v", got)
+	}
+	if entry := got.OwnerNotes[0]; entry.Note == nil || entry.Note.Content != note.Content || entry.SourceURL != sourceURL {
+		t.Fatalf("owner note: %+v", entry)
+	}
+	if entry := got.Sources[0]; entry.Title != "好莱坞沟通课" || entry.SourceURL != sourceURL || entry.Relation.State != "confirmed" {
+		t.Fatalf("source: %+v", entry)
+	}
+	for _, claim := range got.SourceClaims {
+		switch claim.Relation.Kind {
+		case "evidence":
+			if claim.Evidence == nil || claim.Evidence.ID != evidence.ID || claim.EvidenceURL != "https://oc.example/evidence/"+evidence.ID || claim.SourceURL != sourceURL {
+				t.Fatalf("evidence: %+v", claim)
+			}
+		case "keypoint":
+			if claim.KeyPoint == nil || claim.KeyPoint.Content != point.Content || claim.SourceURL != sourceURL+"?t=75.0" || string(claim.KeyPoint.Citations) != `["seg-0001"]` {
+				t.Fatalf("keypoint: %+v", claim)
+			}
+		default:
+			t.Fatalf("unexpected claim: %+v", claim)
+		}
+	}
+	for _, bad := range []string{`[]`, `{}`, `{"question_id":"missing"}`} {
+		if _, err := call(t, tool, bad); err == nil {
+			t.Errorf("call with %s should fail", bad)
+		}
+	}
+}
+
+func seedBundleKeyPoint(t *testing.T, s *store.Store, id string) *store.KeyPointRow {
+	t.Helper()
+	ctx := t.Context()
+	card := &provider.KnowledgeCard{KeyPoints: []provider.KeyPoint{{Content: "价格上涨", Citations: []string{"seg-0001"}}}}
+	if _, err := s.IndexKeyPoints(ctx, models.SourceEpisode, id, "好莱坞沟通课", 1, card, []provider.Segment{{ID: "seg-0001", Start: 75, End: 80}}); err != nil {
+		t.Fatal(err)
+	}
+	points, _, err := s.ListKeyPoints(ctx, 1, 10)
+	if err != nil || len(points) != 1 {
+		t.Fatalf("seed points: %v, %v", points, err)
+	}
+	return points[0]
+}
+
+func readBundle(t *testing.T, tool Tool, args string, target any) {
+	t.Helper()
+	out, err := call(t, tool, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(out), target); err != nil {
+		t.Fatalf("invalid bundle %s: %v", out, err)
+	}
+}
+
+func TestGetThemeBundle(t *testing.T) {
+	s, sourceID := seedLibrary(t)
+	ctx := t.Context()
+	tool := toolByName(t, LibraryTools(s, "https://oc.example"), "get_theme_bundle")
+	var list struct {
+		Themes []*models.Theme `json:"themes"`
+	}
+	readBundle(t, tool, `{"theme_id":" "}`, &list)
+	if list.Themes == nil || len(list.Themes) != 0 {
+		t.Fatalf("empty themes: %+v", list)
+	}
+	point := seedBundleKeyPoint(t, s, sourceID)
+	if err := s.SetKeyPointQualityStatus(ctx, point.ID, models.KeyPointReady); err != nil {
+		t.Fatal(err)
+	}
+	first := seedBundleTheme(t, s, "宏观经济")
+	second := seedBundleTheme(t, s, "政策")
+	readBundle(t, tool, "", &list)
+	if len(list.Themes) != 2 || list.Themes[0].ID == list.Themes[1].ID {
+		t.Fatalf("themes across profiles: %+v", list.Themes)
+	}
+	if err := s.AddKeyPointToTheme(ctx, first.ID, point.ID, "supports"); err != nil {
+		t.Fatal(err)
+	}
+	var detail struct {
+		Theme  models.Theme          `json:"theme"`
+		Points []themeBundleKeyPoint `json:"keypoints"`
+	}
+	readBundle(t, tool, `{"theme_id":"`+second.ID+`"}`, &detail)
+	if detail.Theme.ID != second.ID || detail.Points == nil || len(detail.Points) != 0 {
+		t.Fatalf("empty theme detail: %+v", detail)
+	}
+	readBundle(t, tool, `{"theme_id":"`+first.ID+`"}`, &detail)
+	if detail.Theme.Name != first.Name || detail.Theme.Description != first.Description || len(detail.Points) != 1 {
+		t.Fatalf("theme detail: %+v", detail)
+	}
+	got := detail.Points[0]
+	if got.ID != point.ID || got.Relationship != "supports" || got.SourceURL != "https://oc.example/sources/episode/"+sourceID+"?t=75.0" || string(got.Citations) != `["seg-0001"]` {
+		t.Fatalf("theme point: %+v", got)
+	}
+	for _, bad := range []string{`[]`, `{"theme_id":"missing"}`} {
+		if _, err := call(t, tool, bad); err == nil {
+			t.Errorf("call with %s should fail", bad)
+		}
+	}
+}
+
+func seedBundleTheme(t *testing.T, s *store.Store, name string) *models.Theme {
+	t.Helper()
+	ctx := t.Context()
+	profile, err := s.CreateEditorialProfile(ctx, models.EditorialProfile{Name: name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	theme, err := s.CreateTheme(ctx, models.Theme{EditorialProfileID: profile.ID, Name: name, Description: "背景"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return theme
+}
+
+func TestQuestionBundlePreservesUnavailableRelations(t *testing.T) {
+	s, sourceID := seedLibrary(t)
+	ctx := t.Context()
+	h := libraryToolHandlers{store: s, baseURL: "https://oc.example"}
+	evidence, err := s.FreezeSourceSnapshot(ctx, models.SourceEpisode, sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkSourceSnapshotsPurged(ctx, models.SourceEpisode, sourceID); err != nil {
+		t.Fatal(err)
+	}
+	var bundle questionBundle
+	for _, link := range []provider.LearningQuestionLink{
+		{Kind: "evidence", ObjectID: evidence.ID},
+		{Kind: "note", ObjectID: "deleted"},
+		{Kind: "understanding", ObjectID: "reflection"},
+	} {
+		if err := h.addQuestionBundleRelation(ctx, &bundle, store.LearningQuestionRelation{LearningQuestionLink: link}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(bundle.SourceClaims) != 1 || !bundle.SourceClaims[0].Missing || len(bundle.OwnerNotes) != 1 || !bundle.OwnerNotes[0].Missing || len(bundle.OtherRelations) != 1 {
+		t.Fatalf("unavailable relations: %+v", bundle)
+	}
+	if got := h.bundleSourceLink("document", "doc-id", 2); got != "https://oc.example/documents/doc-id#doc-id-p0002" {
+		t.Fatalf("document URL: %s", got)
+	}
+}
+
+func TestEvidenceBundleSurfacesStoreErrors(t *testing.T) {
+	s, sourceID := seedLibrary(t)
+	ctx := t.Context()
+	q, err := s.CreateLearningQuestion(ctx, store.LearningQuestion{Body: "问题", Goal: "目标"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	point := seedBundleKeyPoint(t, s, sourceID)
+	if err := s.SetKeyPointQualityStatus(ctx, point.ID, models.KeyPointReady); err != nil {
+		t.Fatal(err)
+	}
+	theme := seedBundleTheme(t, s, "主题")
+	if err := s.AddKeyPointToTheme(ctx, theme.ID, point.ID, "supports"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ChangeLearningQuestion(ctx, q.ID, q.Revision, store.LearningQuestionChange{Action: "link", Link: provider.LearningQuestionLink{Kind: "keypoint", ObjectID: point.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	tools := LibraryTools(s, "https://oc.example")
+	question := toolByName(t, tools, "get_question_bundle")
+	themes := toolByName(t, tools, "get_theme_bundle")
+	questionArgs := `{"question_id":"` + q.ID + `"}`
+	themeArgs := `{"theme_id":"` + theme.ID + `"}`
+	for _, fault := range []struct {
+		query string
+		tool  Tool
+		args  string
+	}{
+		{`ALTER TABLE keypoint_index RENAME TO unavailable_keypoints`, question, questionArgs},
+		{"", themes, themeArgs},
+		{`DROP TABLE learning_question_links`, question, questionArgs},
+		{`DROP TABLE theme_keypoints`, themes, themeArgs},
+		{`DROP TABLE themes`, themes, `{}`},
+	} {
+		if fault.query != "" {
+			if _, err := s.DB.ExecContext(ctx, fault.query); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := call(t, fault.tool, fault.args); err == nil {
+			t.Fatalf("%s %s should surface store fault %q", fault.tool.Name, fault.args, fault.query)
+		}
+	}
+	if err := s.DB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := call(t, themes, `{}`); err == nil {
+		t.Fatal("listing profiles on a closed store should fail")
+	}
+}
+
 func TestReadToolsSurfaceStoreErrors(t *testing.T) {
 	s, _ := seedLibrary(t)
 	tools := LibraryTools(s, "https://oc.example")
