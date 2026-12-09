@@ -82,25 +82,13 @@ func (w *Worker) doKnowledgeArticle(ctx context.Context, job *models.ProcessingJ
 }
 
 func (w *Worker) groundedTextStep(ctx context.Context, job *models.ProcessingJob, bundle *provider.ProviderBundle, req provider.KnowledgeArticleRequest, exec *models.ProcessingJobExecution, validate func() error) (*provider.KnowledgeArticleResult, error) {
-	if exec.ConfigVersion == provider.KnowledgeArticlePromptVersion || exec.ConfigVersion == provider.KnowledgeArticlePurposePromptVersion {
-		cfg, err := provider.KnowledgeConfigForStage(req, exec.ConfiguredModel)
-		if err != nil || req.PromptVersion != exec.ConfigVersion || cfg.Model != exec.ConfiguredModel {
-			return nil, fmt.Errorf("阶段配置与冻结模型不匹配")
-		}
-		estimate, err := provider.EstimateKnowledgeRequest(req, cfg.Model)
-		if err != nil || req.Estimate == nil || estimate.InputFingerprint != req.Estimate.InputFingerprint || estimate.OutputTokens != req.Estimate.OutputTokens || estimate.InputTokens != req.Estimate.InputTokens || estimate.Method != req.Estimate.Method {
-			return nil, fmt.Errorf("输入与冻结估算不匹配")
-		}
+	if err := validateGroundedTextInput(req, exec); err != nil {
+		return nil, err
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(exec.InputSnapshotJSON)))
-	cp := knowledgeCheckpoint{}
-	if exec.CheckpointJSON != "" {
-		if err := json.Unmarshal([]byte(exec.CheckpointJSON), &cp); err != nil {
-			return nil, fmt.Errorf("自动文章断点损坏")
-		}
-		if cp.InputHash != hash || cp.Provider != exec.ConfiguredProvider || cp.Model != exec.ConfiguredModel || cp.Version != exec.ConfigVersion || cp.Result == nil {
-			return nil, fmt.Errorf("自动文章断点与冻结配置不匹配")
-		}
+	cp, err := loadGroundedTextCheckpoint(exec, hash)
+	if err != nil {
+		return nil, err
 	}
 	if cp.Result != nil {
 		if err := w.recordKnowledgeUsage(ctx, job, req.Stage, cp); err != nil {
@@ -114,35 +102,8 @@ func (w *Worker) groundedTextStep(ctx context.Context, job *models.ProcessingJob
 		return nil, err
 	}
 	if cp.Result == nil {
-		if exec.RemoteCallStarted {
-			if err := w.store.SaveJobResult(ctx, job.ID, "", models.JobResultUnknown); err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("远端结果未知，已停止自动重放；可以显式重试此阶段")
-		}
-		if err := w.store.MarkJobRemoteCallStarted(ctx, job.ID); err != nil {
-			return nil, err
-		}
-		result, usage, err := bundle.KnowledgeArticle.KnowledgeArticleStep(ctx, req)
-		if err != nil || result == nil {
-			// A malformed response can still contain billable token usage.
-			// Record that known usage even though no draft can be persisted.
-			if usage.InputUnits > 0 || usage.OutputUnits > 0 {
-				if receiptErr := w.recordKnowledgeUsage(ctx, job, req.Stage, knowledgeCheckpoint{Provider: exec.ConfiguredProvider, Model: exec.ConfiguredModel, Usage: usage, Estimate: req.Estimate}); receiptErr != nil {
-					return nil, fmt.Errorf("模型响应失败且用量记录失败: %w", receiptErr)
-				}
-			}
-			if err != nil {
-				return nil, err
-			}
-			return nil, fmt.Errorf("模型返回空结果")
-		}
-		cp = knowledgeCheckpoint{OriginJobID: job.ID, InputHash: hash, Provider: exec.ConfiguredProvider, Model: exec.ConfiguredModel, Version: exec.ConfigVersion, Result: result, Usage: usage, Estimate: req.Estimate}
-		checkpoint, err := json.Marshal(cp)
+		cp, err = w.callGroundedTextStep(ctx, job, bundle, req, exec, hash)
 		if err != nil {
-			return nil, err
-		}
-		if err := w.store.SaveJobCheckpoint(ctx, job.ID, string(checkpoint)); err != nil {
 			return nil, err
 		}
 	}
@@ -156,6 +117,68 @@ func (w *Worker) groundedTextStep(ctx context.Context, job *models.ProcessingJob
 		return nil, err
 	}
 	return cp.Result, nil
+}
+
+func validateGroundedTextInput(req provider.KnowledgeArticleRequest, exec *models.ProcessingJobExecution) error {
+	if exec.ConfigVersion == provider.KnowledgeArticlePromptVersion || exec.ConfigVersion == provider.KnowledgeArticlePurposePromptVersion {
+		cfg, err := provider.KnowledgeConfigForStage(req, exec.ConfiguredModel)
+		if err != nil || req.PromptVersion != exec.ConfigVersion || cfg.Model != exec.ConfiguredModel {
+			return fmt.Errorf("阶段配置与冻结模型不匹配")
+		}
+		estimate, err := provider.EstimateKnowledgeRequest(req, cfg.Model)
+		if err != nil || req.Estimate == nil || estimate.InputFingerprint != req.Estimate.InputFingerprint || estimate.OutputTokens != req.Estimate.OutputTokens || estimate.InputTokens != req.Estimate.InputTokens || estimate.Method != req.Estimate.Method {
+			return fmt.Errorf("输入与冻结估算不匹配")
+		}
+	}
+	return nil
+}
+
+func loadGroundedTextCheckpoint(exec *models.ProcessingJobExecution, hash string) (knowledgeCheckpoint, error) {
+	cp := knowledgeCheckpoint{}
+	if exec.CheckpointJSON != "" {
+		if err := json.Unmarshal([]byte(exec.CheckpointJSON), &cp); err != nil {
+			return knowledgeCheckpoint{}, fmt.Errorf("自动文章断点损坏")
+		}
+		if cp.InputHash != hash || cp.Provider != exec.ConfiguredProvider || cp.Model != exec.ConfiguredModel || cp.Version != exec.ConfigVersion || cp.Result == nil {
+			return knowledgeCheckpoint{}, fmt.Errorf("自动文章断点与冻结配置不匹配")
+		}
+	}
+	return cp, nil
+}
+
+func (w *Worker) callGroundedTextStep(ctx context.Context, job *models.ProcessingJob, bundle *provider.ProviderBundle, req provider.KnowledgeArticleRequest, exec *models.ProcessingJobExecution, hash string) (knowledgeCheckpoint, error) {
+	if exec.RemoteCallStarted {
+		if err := w.store.SaveJobResult(ctx, job.ID, "", models.JobResultUnknown); err != nil {
+			return knowledgeCheckpoint{}, err
+		}
+		return knowledgeCheckpoint{}, fmt.Errorf("远端结果未知，已停止自动重放；可以显式重试此阶段")
+	}
+	if err := w.store.MarkJobRemoteCallStarted(ctx, job.ID); err != nil {
+		return knowledgeCheckpoint{}, err
+	}
+	result, usage, err := bundle.KnowledgeArticle.KnowledgeArticleStep(ctx, req)
+	if err != nil || result == nil {
+		// A malformed response can still contain billable token usage.
+		// Record that known usage even though no draft can be persisted.
+		if usage.InputUnits > 0 || usage.OutputUnits > 0 {
+			if receiptErr := w.recordKnowledgeUsage(ctx, job, req.Stage, knowledgeCheckpoint{Provider: exec.ConfiguredProvider, Model: exec.ConfiguredModel, Usage: usage, Estimate: req.Estimate}); receiptErr != nil {
+				return knowledgeCheckpoint{}, fmt.Errorf("模型响应失败且用量记录失败: %w", receiptErr)
+			}
+		}
+		if err != nil {
+			return knowledgeCheckpoint{}, err
+		}
+		return knowledgeCheckpoint{}, fmt.Errorf("模型返回空结果")
+	}
+	cp := knowledgeCheckpoint{OriginJobID: job.ID, InputHash: hash, Provider: exec.ConfiguredProvider, Model: exec.ConfiguredModel, Version: exec.ConfigVersion, Result: result, Usage: usage, Estimate: req.Estimate}
+	checkpoint, err := json.Marshal(cp)
+	if err != nil {
+		return knowledgeCheckpoint{}, err
+	}
+	if err := w.store.SaveJobCheckpoint(ctx, job.ID, string(checkpoint)); err != nil {
+		return knowledgeCheckpoint{}, err
+	}
+	return cp, nil
 }
 
 func (w *Worker) recordKnowledgeUsage(ctx context.Context, job *models.ProcessingJob, stage string, cp knowledgeCheckpoint) error {

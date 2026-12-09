@@ -50,11 +50,11 @@ type Worker struct {
 	narrationCallBudget int
 	// narrationMaxChars 是单次请求的字符预算：超出按句末截断，绝不拆成第二次请求。
 	narrationMaxChars int
-	clipDir             string
-	voiceDir            string
-	voiceSelector       *provider.Selector
-	client              *http.Client
-	poll                time.Duration
+	clipDir           string
+	voiceDir          string
+	voiceSelector     *provider.Selector
+	client            *http.Client
+	poll              time.Duration
 	// bundleFor 选择本次任务的 provider bundle（ADR-0009 默认 Groq；测试可注入 fake）。
 	bundleFor func(*models.ProcessingJob) (*provider.ProviderBundle, error)
 	// rawAudioFor optionally substitutes the external media fetch boundary. The
@@ -624,30 +624,8 @@ func (w *Worker) processJob(ctx context.Context, job *models.ProcessingJob) erro
 		}
 		return w.localExport(ctx, job)
 	}
-	// A paid response can be applied without an API key, a new budget hold or a
-	// reachable endpoint. Validate its identity in the transcription module.
-	if job.JobType == models.JobTranscribe {
-		ex, e := w.store.GetJobExecution(ctx, job.ID)
-		if e != nil {
-			return e
-		}
-		if ex.CheckpointJSON == "" && ex.RemoteCallStarted {
-			if e = w.store.SaveJobResult(ctx, job.ID, "", models.JobResultUnknown); e != nil {
-				return e
-			}
-			return fmt.Errorf("转录远端结果未知，请显式重试；没有自动重发")
-		}
-		if ex.CheckpointJSON != "" {
-			var cp transcriptionCheckpoint
-			if json.Unmarshal([]byte(ex.CheckpointJSON), &cp) != nil || cp.Result != nil || cp.Pending != nil {
-				if job.SourceType == "voice_note" {
-					return w.doVoiceASR(ctx, job, &provider.ProviderBundle{})
-				}
-				return w.doTranscribe(ctx, job, &provider.ProviderBundle{})
-			}
-			// A partial checkpoint without an unresolved request needs normal budget,
-			// source policy and provider setup before dispatching the remaining chunks.
-		}
+	if handled, err := w.resumeTranscriptionJob(ctx, job); handled {
+		return err
 	}
 
 	// B04：付费任务在构建 Provider 之前做全局预算检查并预占在途预估；
@@ -664,49 +642,66 @@ func (w *Worker) processJob(ctx context.Context, job *models.ProcessingJob) erro
 	if err != nil {
 		return err
 	}
-	switch job.JobType {
-	case models.JobKnowledgeArticle:
-		return w.doKnowledgeArticle(ctx, job, bundle)
-	case models.JobWeeklyReview:
-		return w.doWeeklyReview(ctx, job, bundle)
-	case models.JobTranscribe:
+	if job.JobType == models.JobTranscribe {
 		if job.SourceType == "voice_note" {
 			return w.doVoiceASR(ctx, job, bundle)
 		}
 		return w.doTranscribe(ctx, job, bundle)
-	case models.JobAnalyze:
-		return w.doAnalyze(ctx, job, bundle)
-	case models.JobDigest:
-		return w.doDigest(ctx, job, bundle)
-	case models.JobHighlight:
-		return w.doHighlightJob(ctx, job, bundle)
-	case models.JobNarration:
-		return w.doNarrationJob(ctx, job, bundle)
-	case models.JobKeypointQuality:
-		return w.doKeypointQualityJob(ctx, job, bundle)
-	case models.JobDigestRewrite:
-		return w.doDigestRewriteJob(ctx, job, bundle)
-	case models.JobDJPlan:
-		return w.doDJPlanJob(ctx, job, bundle)
-	case models.JobIdeationDiagnosis:
-		return w.doIdeationDiagnosisJob(ctx, job, bundle)
-	case models.JobClaimReview:
-		return w.doClaimReviewJob(ctx, job, bundle)
-	case models.JobStyleReview:
-		return w.doStyleReviewJob(ctx, job, bundle)
-	case models.JobCuratorBrief:
-		return w.doCuratorBriefJob(ctx, job, bundle)
-	case models.JobClaimWriting:
-		return w.doClaimWritingJob(ctx, job, bundle)
-	case models.JobClaimRevision:
-		return w.doClaimRevisionJob(ctx, job, bundle)
-	case models.JobPracticeReview:
-		return w.doPracticeReviewJob(ctx, job, bundle)
-	case models.JobTranslate:
-		return w.doTranslateJob(ctx, job, bundle)
-	default:
-		return fmt.Errorf("未知 job_type: %s", job.JobType)
 	}
+	if run := providerJobHandlers[job.JobType]; run != nil {
+		return run(w, ctx, job, bundle)
+	}
+	return fmt.Errorf("未知 job_type: %s", job.JobType)
+}
+
+var providerJobHandlers = map[models.JobType]func(*Worker, context.Context, *models.ProcessingJob, *provider.ProviderBundle) error{
+	models.JobKnowledgeArticle:  (*Worker).doKnowledgeArticle,
+	models.JobWeeklyReview:      (*Worker).doWeeklyReview,
+	models.JobAnalyze:           (*Worker).doAnalyze,
+	models.JobDigest:            (*Worker).doDigest,
+	models.JobHighlight:         (*Worker).doHighlightJob,
+	models.JobNarration:         (*Worker).doNarrationJob,
+	models.JobKeypointQuality:   (*Worker).doKeypointQualityJob,
+	models.JobDigestRewrite:     (*Worker).doDigestRewriteJob,
+	models.JobDJPlan:            (*Worker).doDJPlanJob,
+	models.JobIdeationDiagnosis: (*Worker).doIdeationDiagnosisJob,
+	models.JobClaimReview:       (*Worker).doClaimReviewJob,
+	models.JobStyleReview:       (*Worker).doStyleReviewJob,
+	models.JobCuratorBrief:      (*Worker).doCuratorBriefJob,
+	models.JobClaimWriting:      (*Worker).doClaimWritingJob,
+	models.JobClaimRevision:     (*Worker).doClaimRevisionJob,
+	models.JobPracticeReview:    (*Worker).doPracticeReviewJob,
+	models.JobTranslate:         (*Worker).doTranslateJob,
+}
+
+func (w *Worker) resumeTranscriptionJob(ctx context.Context, job *models.ProcessingJob) (bool, error) {
+	// A paid response can be applied without an API key, a new budget hold or a
+	// reachable endpoint. Validate its identity in the transcription module.
+	if job.JobType != models.JobTranscribe {
+		return false, nil
+	}
+	ex, e := w.store.GetJobExecution(ctx, job.ID)
+	if e != nil {
+		return true, e
+	}
+	if ex.CheckpointJSON == "" && ex.RemoteCallStarted {
+		if e = w.store.SaveJobResult(ctx, job.ID, "", models.JobResultUnknown); e != nil {
+			return true, e
+		}
+		return true, fmt.Errorf("转录远端结果未知，请显式重试；没有自动重发")
+	}
+	if ex.CheckpointJSON != "" {
+		var cp transcriptionCheckpoint
+		if json.Unmarshal([]byte(ex.CheckpointJSON), &cp) != nil || cp.Result != nil || cp.Pending != nil {
+			if job.SourceType == "voice_note" {
+				return true, w.doVoiceASR(ctx, job, &provider.ProviderBundle{})
+			}
+			return true, w.doTranscribe(ctx, job, &provider.ProviderBundle{})
+		}
+		// A partial checkpoint without an unresolved request needs normal budget,
+		// source policy and provider setup before dispatching the remaining chunks.
+	}
+	return false, nil
 }
 
 // doTranscribe：确保 EvidenceAudio 持久化 → 转录 → 存 transcript → 入队 analyze。
@@ -1033,102 +1028,134 @@ func (w *Worker) ResumePurges(ctx context.Context) error {
 		return err
 	}
 	for _, p := range purges {
-		// Keep the audio row until its actual file is gone. The DB deletion below
-		// is the last phase, so an interrupted purge can resolve this path again.
-		audio, audioErr := w.store.GetEvidenceAudio(ctx, p.SourceType, p.SourceID)
-		if audioErr != nil && !errors.Is(audioErr, store.ErrNotFound) {
-			return fmt.Errorf("purge 读取原音位置: %w", audioErr)
+		if err := w.resumePurge(ctx, p); err != nil {
+			return err
 		}
-		if audio != nil {
-			if !filepath.IsLocal(audio.RelPath) {
-				return fmt.Errorf("purge 原音路径不在证据目录内")
-			}
-			root, err := os.OpenRoot(w.evidenceDir)
+	}
+	return nil
+}
+
+func (w *Worker) resumePurge(ctx context.Context, p *models.Purge) error {
+	audio, err := w.purgeRecordedAudio(ctx, p)
+	if err != nil {
+		return err
+	}
+	// 1) 删除文件（EvidenceAudio + upload 原始文件；不存在视为已删，幂等）
+	for _, path := range []string{
+		filepath.Join(w.evidenceDir, fmt.Sprintf("%s_%s.mp3", p.SourceType, p.SourceID)),
+		filepath.Join(w.tempDir, "uploads", p.SourceID),
+	} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("purge 删除文件 %s: %w", path, err)
+		}
+	}
+	if audio != nil && audio.SHA256 != "" {
+		if err := w.purgeHighlightClips(ctx, audio.SHA256); err != nil {
+			return err
+		}
+	}
+	if err := w.purgeSourceRelations(ctx, p); err != nil {
+		return err
+	}
+	if err := w.purgeSourceDerivatives(ctx, p); err != nil {
+		return err
+	}
+	// 3) 事务性删除 DB 行
+	if err := w.store.DeleteSourceRows(ctx, p.SourceType, p.SourceID); err != nil {
+		return fmt.Errorf("purge 删除 DB 行（%s/%s）: %w", p.SourceType, p.SourceID, err)
+	}
+	if err := w.CleanupVoiceFiles(ctx); err != nil {
+		return err
+	}
+	return w.store.MarkPurgeDone(ctx, p.ID)
+}
+
+func (w *Worker) purgeRecordedAudio(ctx context.Context, p *models.Purge) (*models.EvidenceAudio, error) {
+	// Keep the audio row until its actual file is gone. The DB deletion below
+	// is the last phase, so an interrupted purge can resolve this path again.
+	audio, audioErr := w.store.GetEvidenceAudio(ctx, p.SourceType, p.SourceID)
+	if audioErr != nil && !errors.Is(audioErr, store.ErrNotFound) {
+		return nil, fmt.Errorf("purge 读取原音位置: %w", audioErr)
+	}
+	if audio != nil {
+		if !filepath.IsLocal(audio.RelPath) {
+			return nil, fmt.Errorf("purge 原音路径不在证据目录内")
+		}
+		root, err := os.OpenRoot(w.evidenceDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("purge 打开证据目录: %w", err)
+		}
+		if root != nil {
+			err = root.Remove(audio.RelPath)
+			root.Close()
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("purge 打开证据目录: %w", err)
-			}
-			if root != nil {
-				err = root.Remove(audio.RelPath)
-				root.Close()
-				if err != nil && !errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("purge 删除已记录原音: %w", err)
-				}
+				return nil, fmt.Errorf("purge 删除已记录原音: %w", err)
 			}
 		}
-		// 1) 删除文件（EvidenceAudio + upload 原始文件；不存在视为已删，幂等）
-		for _, path := range []string{
-			filepath.Join(w.evidenceDir, fmt.Sprintf("%s_%s.mp3", p.SourceType, p.SourceID)),
-			filepath.Join(w.tempDir, "uploads", p.SourceID),
-		} {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("purge 删除文件 %s: %w", path, err)
-			}
+	}
+	return audio, nil
+}
+
+func (w *Worker) purgeHighlightClips(ctx context.Context, audioSHA256 string) error {
+	// 1b) 删除该源音频派生的高光片段缓存（ADR-0032）：按音频 sha256 定位，
+	// 片段可由原音重建，因此先删文件再删缓存行；片段目录独立于 evidence。
+	paths, err := w.store.DeleteHighlightClipsForSource(ctx, audioSHA256)
+	if err != nil {
+		return fmt.Errorf("purge 读取片段缓存: %w", err)
+	}
+	for _, rel := range paths {
+		if !filepath.IsLocal(rel) {
+			return fmt.Errorf("purge 片段路径不在片段目录内")
 		}
-		// 1b) 删除该源音频派生的高光片段缓存（ADR-0032）：按音频 sha256 定位，
-		// 片段可由原音重建，因此先删文件再删缓存行；片段目录独立于 evidence。
-		if audio != nil && audio.SHA256 != "" {
-			paths, err := w.store.DeleteHighlightClipsForSource(ctx, audio.SHA256)
-			if err != nil {
-				return fmt.Errorf("purge 读取片段缓存: %w", err)
-			}
-			for _, rel := range paths {
-				if !filepath.IsLocal(rel) {
-					return fmt.Errorf("purge 片段路径不在片段目录内")
-				}
-				if err := os.Remove(filepath.Join(w.clipDir, rel)); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("purge 删除片段 %s: %w", rel, err)
-				}
-			}
+		if err := os.Remove(filepath.Join(w.clipDir, rel)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("purge 删除片段 %s: %w", rel, err)
 		}
-		// 2) 删除 KeyPoint 索引 + 标注/收藏/集合成员（ADR-0017）
-		if err := w.store.InvalidateAndDeleteKeyPointsForSource(ctx, p.SourceType, p.SourceID); err != nil {
-			return fmt.Errorf("purge 原子撤销文章证据并删除 KeyPoint（%s/%s）: %w", p.SourceType, p.SourceID, err)
+	}
+	return nil
+}
+
+func (w *Worker) purgeSourceRelations(ctx context.Context, p *models.Purge) error {
+	// 2) 删除 KeyPoint 索引 + 标注/收藏/集合成员（ADR-0017）
+	if err := w.store.InvalidateAndDeleteKeyPointsForSource(ctx, p.SourceType, p.SourceID); err != nil {
+		return fmt.Errorf("purge 原子撤销文章证据并删除 KeyPoint（%s/%s）: %w", p.SourceType, p.SourceID, err)
+	}
+	for _, statement := range []string{
+		`DELETE FROM annotations WHERE source_type=? AND source_id=?`,
+		`DELETE FROM pins WHERE source_type=? AND source_id=?`,
+		`DELETE FROM collection_items WHERE source_type=? AND source_id=?`,
+	} {
+		if _, err := w.store.DB.ExecContext(ctx, statement, string(p.SourceType), p.SourceID); err != nil {
+			return fmt.Errorf("purge 删除素材关系（%s/%s）: %w", p.SourceType, p.SourceID, err)
 		}
-		for _, statement := range []string{
-			`DELETE FROM annotations WHERE source_type=? AND source_id=?`,
-			`DELETE FROM pins WHERE source_type=? AND source_id=?`,
-			`DELETE FROM collection_items WHERE source_type=? AND source_id=?`,
-		} {
-			if _, err := w.store.DB.ExecContext(ctx, statement, string(p.SourceType), p.SourceID); err != nil {
-				return fmt.Errorf("purge 删除素材关系（%s/%s）: %w", p.SourceType, p.SourceID, err)
-			}
-		}
-		// R14：以该来源为依据的研究缺口重新阻断（resolved → open），
-		// 受影响提案的已确认 Brief 标待复核。
-		if err := w.store.InvalidateResearchResolutions(ctx, p.SourceType, p.SourceID); err != nil {
-			return fmt.Errorf("purge 失效研究缺口依据（%s/%s）: %w", p.SourceType, p.SourceID, err)
-		}
-		// ADR-0018：删除 GeneratedDerivative 产物（Paraphrase / StudySession），
-		// 使 PersonalKnowledgeBase 中指向该 Source 的 Citation 与 Reference 一并失效。
-		if err := w.store.DeleteParaphrasesForSource(ctx, p.SourceType, p.SourceID); err != nil {
-			return err
-		}
-		if err := w.store.DeleteReviewQuestionsForSource(ctx, p.SourceType, p.SourceID); err != nil {
-			return fmt.Errorf("删除练习问题: %w", err)
-		}
-		if err := w.store.DeleteSegmentTranslationsForSource(ctx, p.SourceType, p.SourceID); err != nil {
-			return fmt.Errorf("删除对齐译文: %w", err)
-		}
-		if err := w.store.DeleteStudySessionsForSource(ctx, p.SourceType, p.SourceID); err != nil {
-			return err
-		}
-		if err := w.store.DeleteNarrationsForSource(ctx, p.SourceType, p.SourceID); err != nil {
-			return err
-		}
-		if err := w.store.DeleteEpisodeDigestsForSource(ctx, p.SourceType, p.SourceID); err != nil {
-			return err
-		}
-		// 3) 事务性删除 DB 行
-		if err := w.store.DeleteSourceRows(ctx, p.SourceType, p.SourceID); err != nil {
-			return fmt.Errorf("purge 删除 DB 行（%s/%s）: %w", p.SourceType, p.SourceID, err)
-		}
-		// 3) 标记完成
-		if err := w.CleanupVoiceFiles(ctx); err != nil {
-			return err
-		}
-		if err := w.store.MarkPurgeDone(ctx, p.ID); err != nil {
-			return err
-		}
+	}
+	// R14：以该来源为依据的研究缺口重新阻断（resolved → open），
+	// 受影响提案的已确认 Brief 标待复核。
+	if err := w.store.InvalidateResearchResolutions(ctx, p.SourceType, p.SourceID); err != nil {
+		return fmt.Errorf("purge 失效研究缺口依据（%s/%s）: %w", p.SourceType, p.SourceID, err)
+	}
+	return nil
+}
+
+func (w *Worker) purgeSourceDerivatives(ctx context.Context, p *models.Purge) error {
+	// ADR-0018：删除 GeneratedDerivative 产物（Paraphrase / StudySession），
+	// 使 PersonalKnowledgeBase 中指向该 Source 的 Citation 与 Reference 一并失效。
+	if err := w.store.DeleteParaphrasesForSource(ctx, p.SourceType, p.SourceID); err != nil {
+		return err
+	}
+	if err := w.store.DeleteReviewQuestionsForSource(ctx, p.SourceType, p.SourceID); err != nil {
+		return fmt.Errorf("删除练习问题: %w", err)
+	}
+	if err := w.store.DeleteSegmentTranslationsForSource(ctx, p.SourceType, p.SourceID); err != nil {
+		return fmt.Errorf("删除对齐译文: %w", err)
+	}
+	if err := w.store.DeleteStudySessionsForSource(ctx, p.SourceType, p.SourceID); err != nil {
+		return err
+	}
+	if err := w.store.DeleteNarrationsForSource(ctx, p.SourceType, p.SourceID); err != nil {
+		return err
+	}
+	if err := w.store.DeleteEpisodeDigestsForSource(ctx, p.SourceType, p.SourceID); err != nil {
+		return err
 	}
 	return nil
 }

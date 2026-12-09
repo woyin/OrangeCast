@@ -80,24 +80,9 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 	if !bundle.Narration.Available() {
 		return fmt.Errorf("解说引擎不可用（未安装或探测失败），Narration 标记为不可用；原音不受影响")
 	}
-	exec, err := w.store.GetJobExecution(ctx, job.ID)
+	snapshot, hs, err := w.loadNarrationHighlights(ctx, job)
 	if err != nil {
-		return fmt.Errorf("读取任务契约: %w", err)
-	}
-	var snapshot narrationTaskSnapshot
-	if err := json.Unmarshal([]byte(exec.InputSnapshotJSON), &snapshot); err != nil || snapshot.HighlightVersion == 0 {
-		return fmt.Errorf("任务缺少冻结的高光版本快照（应经 EnqueueNarrationJob 入队）")
-	}
-	av, err := w.store.GetArtifactVersion(ctx, job.SourceType, job.SourceID, store.KindHighlight, snapshot.HighlightVersion)
-	if err != nil {
-		return fmt.Errorf("读取冻结高光版本 %d: %w", snapshot.HighlightVersion, err)
-	}
-	var hs provider.HighlightSet
-	if err := json.Unmarshal([]byte(av.Payload), &hs); err != nil {
-		return fmt.Errorf("解析高光载荷: %w", err)
-	}
-	if err := os.MkdirAll(w.narrationDir, 0o755); err != nil {
-		return fmt.Errorf("创建 narrations 目录: %w", err)
+		return err
 	}
 
 	providerName := bundle.Narration.Name()
@@ -111,7 +96,6 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 	if countErr != nil {
 		used = 0
 	}
-	budgetSkipped := 0
 	// 单次调用模式（默认 budget=1）：用当前知识卡片合成"本集唯一一段总结语音"，
 	// 而不是让第一条高光吃掉这次调用。卡片不存在时回落到逐段解说路径。
 	summaryDone := false
@@ -128,67 +112,8 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 			narrated++
 		}
 	}
-	for _, h := range hs.Highlights {
-		if summaryDone {
-			budgetSkipped++
-			continue
-		}
-		if h.ID == "" || h.Gist == "" {
-			continue
-		}
-		cacheKey := narrationCacheKey(h.Gist, h.ID, snapshot.HighlightVersion, providerName, "", snapshot.Voice, snapshot.Language)
-		// 缓存命中：相同输入直接复用，不重复合成。
-		if row, err := w.store.GetNarrationByCacheKey(ctx, job.SourceType, job.SourceID, h.ID, cacheKey); err == nil && row != nil {
-			narrated++
-			continue
-		}
-		nextVersion := w.nextNarrationVersion(ctx, job.SourceType, job.SourceID, h.ID)
-		relPath := fmt.Sprintf("%s_%s_%s_%d.wav", job.SourceType, job.SourceID, h.ID, nextVersion)
-		finalPath := filepath.Join(w.narrationDir, relPath)
-		tmpPath := finalPath + ".tmp"
-		if used >= budget {
-			budgetSkipped++
-			continue
-		}
-		result, err := bundle.Narration.Synthesize(h.Gist, snapshot.Voice, tmpPath)
-		if err != nil {
-			os.Remove(tmpPath) // 失败清理临时文件
-			if firstErr == nil {
-				firstErr = fmt.Errorf("Highlight %s 合成失败: %w", h.ID, err)
-			}
-			continue // 单段失败可重试，不阻塞其余段
-		}
-		// 发布前校验临时文件：半写文件不可发布、不可播放。
-		duration, durErr := audioDuration(tmpPath)
-		if durErr != nil || duration <= 0 {
-			os.Remove(tmpPath)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("Highlight %s 的音频校验失败（半写文件已清理）", h.ID)
-			}
-			continue
-		}
-		// 原子发布：先文件后数据库。
-		if err := os.Rename(tmpPath, finalPath); err != nil {
-			os.Remove(tmpPath)
-			if firstErr == nil {
-				firstErr = fmt.Errorf("Highlight %s 音频发布失败: %w", h.ID, err)
-			}
-			continue
-		}
-		voice := snapshot.Voice
-		if voice == "" {
-			voice = result.Voice
-		}
-		if _, _, err := w.store.CreateNarrationCached(ctx, job.SourceType, job.SourceID, h.ID, cacheKey, voice, result.Model, relPath, duration, result.CharCount, providerName); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("Highlight %s Narration 写库失败: %w", h.ID, err)
-			}
-			continue
-		}
-		w.recordCallUsage(ctx, job, "narration:"+h.ID, providerName, result.Model, provider.TaskUsage{InputUnits: result.CharCount, OutputUnits: int(duration)})
-		used++
-		narrated++
-	}
+	highlightsNarrated, used, budgetSkipped := w.synthesizeNarrationHighlights(ctx, job, bundle, snapshot, hs, providerName, budget, used, summaryDone, &firstErr)
+	narrated += highlightsNarrated
 	result, _ := json.Marshal(map[string]any{
 		"highlight_version": snapshot.HighlightVersion,
 		"narrated":          narrated,
@@ -215,6 +140,93 @@ func (w *Worker) doNarrationJob(ctx context.Context, job *models.ProcessingJob, 
 	if firstErr != nil {
 		_ = w.store.SaveJobCheckpoint(ctx, job.ID, fmt.Sprintf(`{"partial_failure":%q}`, firstErr.Error()))
 	}
+	return nil
+}
+
+func (w *Worker) loadNarrationHighlights(ctx context.Context, job *models.ProcessingJob) (narrationTaskSnapshot, provider.HighlightSet, error) {
+	var snapshot narrationTaskSnapshot
+	var hs provider.HighlightSet
+	exec, err := w.store.GetJobExecution(ctx, job.ID)
+	if err != nil {
+		return snapshot, hs, fmt.Errorf("读取任务契约: %w", err)
+	}
+	if err := json.Unmarshal([]byte(exec.InputSnapshotJSON), &snapshot); err != nil || snapshot.HighlightVersion == 0 {
+		return snapshot, hs, fmt.Errorf("任务缺少冻结的高光版本快照（应经 EnqueueNarrationJob 入队）")
+	}
+	av, err := w.store.GetArtifactVersion(ctx, job.SourceType, job.SourceID, store.KindHighlight, snapshot.HighlightVersion)
+	if err != nil {
+		return snapshot, hs, fmt.Errorf("读取冻结高光版本 %d: %w", snapshot.HighlightVersion, err)
+	}
+	if err := json.Unmarshal([]byte(av.Payload), &hs); err != nil {
+		return snapshot, hs, fmt.Errorf("解析高光载荷: %w", err)
+	}
+	if err := os.MkdirAll(w.narrationDir, 0o755); err != nil {
+		return snapshot, hs, fmt.Errorf("创建 narrations 目录: %w", err)
+	}
+
+	return snapshot, hs, nil
+}
+
+func (w *Worker) synthesizeNarrationHighlights(ctx context.Context, job *models.ProcessingJob, bundle *provider.ProviderBundle, snapshot narrationTaskSnapshot, hs provider.HighlightSet, providerName string, budget, used int, summaryDone bool, firstErr *error) (narrated, callsUsed, budgetSkipped int) {
+	for _, h := range hs.Highlights {
+		if summaryDone {
+			budgetSkipped++
+			continue
+		}
+		if h.ID == "" || h.Gist == "" {
+			continue
+		}
+		cacheKey := narrationCacheKey(h.Gist, h.ID, snapshot.HighlightVersion, providerName, "", snapshot.Voice, snapshot.Language)
+		// 缓存命中：相同输入直接复用，不重复合成。
+		if row, err := w.store.GetNarrationByCacheKey(ctx, job.SourceType, job.SourceID, h.ID, cacheKey); err == nil && row != nil {
+			narrated++
+			continue
+		}
+		nextVersion := w.nextNarrationVersion(ctx, job.SourceType, job.SourceID, h.ID)
+		relPath := fmt.Sprintf("%s_%s_%s_%d.wav", job.SourceType, job.SourceID, h.ID, nextVersion)
+		finalPath := filepath.Join(w.narrationDir, relPath)
+		tmpPath := finalPath + ".tmp"
+		if used >= budget {
+			budgetSkipped++
+			continue
+		}
+		if err := w.publishHighlightNarration(ctx, job, bundle, snapshot, h, cacheKey, providerName, relPath, finalPath, tmpPath); err != nil {
+			if *firstErr == nil {
+				*firstErr = err
+			}
+			continue // 单段失败可重试，不阻塞其余段
+		}
+		used++
+		narrated++
+	}
+	return narrated, used, budgetSkipped
+}
+
+func (w *Worker) publishHighlightNarration(ctx context.Context, job *models.ProcessingJob, bundle *provider.ProviderBundle, snapshot narrationTaskSnapshot, h provider.Highlight, cacheKey, providerName, relPath, finalPath, tmpPath string) error {
+	result, err := bundle.Narration.Synthesize(h.Gist, snapshot.Voice, tmpPath)
+	if err != nil {
+		os.Remove(tmpPath) // 失败清理临时文件
+		return fmt.Errorf("Highlight %s 合成失败: %w", h.ID, err)
+	}
+	// 发布前校验临时文件：半写文件不可发布、不可播放。
+	duration, durErr := audioDuration(tmpPath)
+	if durErr != nil || duration <= 0 {
+		os.Remove(tmpPath)
+		return fmt.Errorf("Highlight %s 的音频校验失败（半写文件已清理）", h.ID)
+	}
+	// 原子发布：先文件后数据库。
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("Highlight %s 音频发布失败: %w", h.ID, err)
+	}
+	voice := snapshot.Voice
+	if voice == "" {
+		voice = result.Voice
+	}
+	if _, _, err := w.store.CreateNarrationCached(ctx, job.SourceType, job.SourceID, h.ID, cacheKey, voice, result.Model, relPath, duration, result.CharCount, providerName); err != nil {
+		return fmt.Errorf("Highlight %s Narration 写库失败: %w", h.ID, err)
+	}
+	w.recordCallUsage(ctx, job, "narration:"+h.ID, providerName, result.Model, provider.TaskUsage{InputUnits: result.CharCount, OutputUnits: int(duration)})
 	return nil
 }
 
