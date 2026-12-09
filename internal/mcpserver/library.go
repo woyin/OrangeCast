@@ -15,343 +15,402 @@ import (
 // LibraryTools 返回只读的资料库工具：检索、读取来源摘要、列出片段。
 // 所有工具只读本地库，不调用任何外部模型，也不写数据。
 func LibraryTools(s *store.Store, publicURL string) []Tool {
-	base := strings.TrimSuffix(publicURL, "/")
-	link := func(sourceType, sourceID string, start float64) string {
-		u := fmt.Sprintf("%s/sources/%s/%s", base, sourceType, sourceID)
-		if start > 0 {
-			u += fmt.Sprintf("?t=%.1f", start)
-		}
-		return u
-	}
+	h := libraryToolHandlers{store: s, baseURL: strings.TrimSuffix(publicURL, "/")}
 	return []Tool{
-		{
-			Name:        "search_library",
-			Description: "在用户的播客与文档资料库里做全文检索，返回命中的原文片段、所属来源与可跳转的链接。",
-			Schema: map[string]any{"type": "object", "required": []string{"query"}, "properties": map[string]any{
-				"query": map[string]any{"type": "string", "description": "检索词或问题"},
-				"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 8，上限 20"},
-			}},
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var a struct {
-					Query string `json:"query"`
-					Limit int    `json:"limit"`
-				}
-				if err := decodeArgs(raw, &a); err != nil {
-					return "", err
-				}
-				if strings.TrimSpace(a.Query) == "" {
-					return "", errors.New("需要参数 query")
-				}
-				a.Limit = clamp(a.Limit, 8, 20)
-				res, err := s.Retrieve(ctx, store.KnowledgeRetrieveQuery{Search: store.KnowledgeSearchQuery{Text: a.Query, PerPage: a.Limit}})
-				if err != nil {
-					return "", fmt.Errorf("检索失败：%w", err)
-				}
-				if len(res.Hits) == 0 {
-					return "没有找到相关内容。", nil
-				}
-				var b strings.Builder
-				for i, h := range res.Hits {
-					fmt.Fprintf(&b, "%d. 《%s》（%s）%s\n   %s\n   %s\n", i+1, h.Title, h.Kind, timeLabel(h.Position, h.SegmentID != ""), h.Snippet, link(h.SourceType, h.SourceID, startOf(h)))
-				}
-				return b.String(), nil
-			},
-		},
-		{
-			Name:        "get_source",
-			Description: "读取一个来源（单集、上传或文档）的知识卡片：摘要、关键要点、金句与标签。",
-			Schema: map[string]any{"type": "object", "required": []string{"source_type", "source_id"}, "properties": map[string]any{
-				"source_type": map[string]any{"type": "string", "enum": []string{"episode", "upload", "document"}},
-				"source_id":   map[string]any{"type": "string"},
-			}},
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var a struct {
-					SourceType string `json:"source_type"`
-					SourceID   string `json:"source_id"`
-					Version    int    `json:"version"`
-				}
-				if err := decodeArgs(raw, &a); err != nil {
-					return "", err
-				}
-				sourceType, sourceID := strings.TrimSpace(a.SourceType), strings.TrimSpace(a.SourceID)
-				if !validSourceType(sourceType) {
-					return "", errors.New("source_type 必须是 episode、upload 或 document")
-				}
-				if sourceID == "" {
-					return "", errors.New("需要参数 source_id")
-				}
-				if a.Version < 0 {
-					return "", errors.New("version 必须是正整数（省略读取当前版本）")
-				}
-				current, err := s.GetCurrentVersion(ctx, models.SourceType(sourceType), sourceID, store.KindKnowledgeCard)
-				if err != nil {
-					return "", errors.New("该来源还没有知识卡片")
-				}
-				version := current
-				if a.Version > 0 {
-					version, err = s.GetArtifactVersion(ctx, models.SourceType(sourceType), sourceID, store.KindKnowledgeCard, a.Version)
-					if err != nil {
-						return "", fmt.Errorf("该来源没有知识卡片版本 v%d", a.Version)
-					}
-				}
-				var card provider.KnowledgeCard
-				if err := json.Unmarshal([]byte(version.Payload), &card); err != nil {
-					return "", errors.New("知识卡片数据损坏")
-				}
-				return renderCard(&card, link(sourceType, sourceID, 0), version.Version, current.Version), nil
-			},
-		},
-		{
-			Name:        "list_snips",
-			Description: "列出用户在收听时保存的片段（Snip），带转录原文、时间范围与来源。",
-			Schema: map[string]any{"type": "object", "properties": map[string]any{
-				"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 10，上限 50"},
-			}},
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var a struct {
-					Limit int `json:"limit"`
-				}
-				if err := decodeArgs(raw, &a); err != nil { // 参数可省略，但格式错误必须报错
-					return "", err
-				}
-				list, err := s.ListLearningExcerpts(ctx, clamp(a.Limit, 10, 50))
-				if err != nil {
-					return "", fmt.Errorf("读取片段失败：%w", err)
-				}
-				if len(list) == 0 {
-					return "还没有保存的片段。", nil
-				}
-				type snapContent struct {
-					version  int
-					segments map[string]string
-					invalid  string
-				}
-				texts := map[string]snapContent{}
-				var b strings.Builder
-				for i, e := range list {
-					sc, ok := texts[e.SnapshotID]
-					if !ok {
-						if snap, segs, _, err := s.SnapshotContent(ctx, e.SnapshotID); err != nil {
-							sc = snapContent{invalid: "快照已失效，无法读取原文（片段仍保留）"}
-						} else {
-							sc = snapContent{version: snap.ContentVersion, segments: map[string]string{}}
-							for _, sg := range segs {
-								sc.segments[sg.ID] = sg.Text
-							}
-						}
-						texts[e.SnapshotID] = sc
-					}
-					var parts []string
-					for _, id := range e.SegmentIDs {
-						if t := strings.TrimSpace(sc.segments[id]); t != "" {
-							parts = append(parts, t)
-						}
-					}
-					fmt.Fprintf(&b, "%d. 《%s》%s\n", i+1, e.SourceTitle, timeLabel(e.StartSeconds, true))
-					if sc.invalid != "" {
-						fmt.Fprintf(&b, "   证据：%s\n", sc.invalid)
-					} else {
-						fmt.Fprintf(&b, "   原文（转录快照 v%d）：%s\n", sc.version, strings.Join(parts, " "))
-					}
-					if strings.TrimSpace(e.Note) != "" {
-						fmt.Fprintf(&b, "   个人备注（非原文）：%s\n", strings.TrimSpace(e.Note))
-					}
-					fmt.Fprintf(&b, "   %s\n", link(string(e.SourceType), e.SourceID, e.StartSeconds))
-				}
-				return b.String(), nil
-			},
-		},
-		{
-			Name:        "get_transcript_segments",
-			Description: "读取指定音频来源在可选时间窗口内的逐字转录片段（带时间戳与说话人）。",
-			Schema: map[string]any{"type": "object", "required": []string{"source_type", "source_id"}, "properties": map[string]any{
-				"source_type":   map[string]any{"type": "string", "enum": []string{"episode", "upload"}},
-				"source_id":     map[string]any{"type": "string"},
-				"start_seconds": map[string]any{"type": "number", "description": "可选：起始秒数"},
-				"end_seconds":   map[string]any{"type": "number", "description": "可选：结束秒数"},
-				"limit":         map[string]any{"type": "integer", "description": "最多返回段数，默认 30，上限 100"},
-			}},
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var a struct {
-					SourceType   string  `json:"source_type"`
-					SourceID     string  `json:"source_id"`
-					StartSeconds float64 `json:"start_seconds"`
-					EndSeconds   float64 `json:"end_seconds"`
-					Limit        int     `json:"limit"`
-					Version      int     `json:"version"`
-				}
-				if err := decodeArgs(raw, &a); err != nil {
-					return "", err
-				}
-				sourceType, sourceID := strings.TrimSpace(a.SourceType), strings.TrimSpace(a.SourceID)
-				if sourceID == "" || (sourceType != "episode" && sourceType != "upload") {
-					return "", errors.New("需要有效参数 source_type（episode/upload）与 source_id")
-				}
-				if a.StartSeconds < 0 || a.EndSeconds < 0 {
-					return "", errors.New("时间范围不能为负数")
-				}
-				if a.StartSeconds > 0 && a.EndSeconds > 0 && a.EndSeconds <= a.StartSeconds {
-					return "", errors.New("end_seconds 必须大于 start_seconds")
-				}
-				if a.Version < 0 {
-					return "", errors.New("version 必须是正整数（省略读取当前版本）")
-				}
-				current, err := s.GetCurrentVersion(ctx, models.SourceType(sourceType), sourceID, store.KindTranscript)
-				if err != nil {
-					return "", errors.New("该来源尚无转录稿")
-				}
-				version := current
-				if a.Version > 0 {
-					version, err = s.GetArtifactVersion(ctx, models.SourceType(sourceType), sourceID, store.KindTranscript, a.Version)
-					if err != nil {
-						return "", fmt.Errorf("该来源没有转录版本 v%d", a.Version)
-					}
-				}
-				var tp provider.TranscriptPayload
-				if err := json.Unmarshal([]byte(version.Payload), &tp); err != nil {
-					return "", errors.New("转录数据损坏")
-				}
-				mappings, _ := s.ListSpeakerMappings(ctx, models.SourceType(sourceType), sourceID, version.Version)
-				lim := clamp(a.Limit, 30, 100)
-				var b strings.Builder
-				fmt.Fprintf(&b, "转录版本 v%d（%s）\n", version.Version, currentOrHistory(version.Version, current.Version))
-				if len(mappings) > 0 {
-					b.WriteString("说话人实名仅来自该转录版本已确认的映射；未确认标签保持原样。\n")
-				} else {
-					b.WriteString("说话人标签未确认，未应用实名。\n")
-				}
-				b.WriteString("\n")
-				count := 0
-				for _, seg := range tp.Segments {
-					if a.EndSeconds > 0 && seg.Start > a.EndSeconds {
-						continue
-					}
-					if a.StartSeconds > 0 && seg.End < a.StartSeconds {
-						continue
-					}
-					spk := ""
-					if seg.Speaker != "" {
-						name := seg.Speaker
-						if confirmed := mappings[seg.Speaker]; confirmed != "" {
-							name = confirmed
-						}
-						spk = "[" + name + "] "
-					}
-					fmt.Fprintf(&b, "[%s %s] %s%s\n", seg.ID, timeLabel(seg.Start, true), spk, seg.Text)
-					count++
-					if count >= lim {
-						break
-					}
-				}
-				if count == 0 {
-					return "指定时间范围内没有匹配的转录片段。", nil
-				}
-				return b.String(), nil
-			},
-		},
-		{
-			Name:        "list_notes",
-			Description: "列出用户的个人笔记（区分忠实于原文的来源笔记与个人理解笔记）。",
-			Schema: map[string]any{"type": "object", "properties": map[string]any{
-				"source_type": map[string]any{"type": "string", "enum": []string{"episode", "upload", "document"}},
-				"source_id":   map[string]any{"type": "string"},
-				"limit":       map[string]any{"type": "integer", "description": "最多返回条数，默认 15，上限 50"},
-			}},
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var a struct {
-					SourceType string `json:"source_type"`
-					SourceID   string `json:"source_id"`
-					Limit      int    `json:"limit"`
-				}
-				if err := decodeArgs(raw, &a); err != nil {
-					return "", err
-				}
-				a.SourceType, a.SourceID = strings.TrimSpace(a.SourceType), strings.TrimSpace(a.SourceID)
-				if (a.SourceType == "") != (a.SourceID == "") {
-					return "", errors.New("按来源列出笔记时，source_type 与 source_id 必须同时提供")
-				}
-				if a.SourceType != "" && !validSourceType(a.SourceType) {
-					return "", errors.New("source_type 必须是 episode、upload 或 document")
-				}
-				lim := clamp(a.Limit, 15, 50)
-				if a.SourceType != "" && a.SourceID != "" {
-					notes, err := s.ListOwnerNotes(ctx, models.SourceType(a.SourceType), a.SourceID)
-					if err != nil {
-						return "", err
-					}
-					if len(notes) == 0 {
-						return "该来源下还没有笔记。", nil
-					}
-					var b strings.Builder
-					for i, n := range notes {
-						if i >= lim {
-							break
-						}
-						label := "我的理解（个人文本，非原文）"
-						if n.Kind == "source_note" {
-							label = "来源笔记（带引用，可核验）"
-						}
-						fmt.Fprintf(&b, "%d. [%s] %s\n   %s\n", i+1, label, n.Content, link(string(n.SourceType), n.SourceID, 0))
-					}
-					return b.String(), nil
-				}
-				res, err := s.SearchKnowledge(ctx, store.KnowledgeSearchQuery{Kind: "notes", PerPage: lim})
-				if err != nil {
-					return "", err
-				}
-				if len(res.Hits) == 0 {
-					return "还没有保存的个人笔记。", nil
-				}
-				var b strings.Builder
-				for i, h := range res.Hits {
-					fmt.Fprintf(&b, "%d. 《%s》（%s）\n   %s\n   %s\n", i+1, h.Title, h.Kind, h.Snippet, link(h.SourceType, h.SourceID, startOf(h)))
-				}
-				return b.String(), nil
-			},
-		},
-		{
-			Name:        "list_questions",
-			Description: "列出用户正在探索的学习问题（LearningQuestion）及目标与状态。",
-			Schema: map[string]any{"type": "object", "properties": map[string]any{
-				"query":  map[string]any{"type": "string", "description": "可选关键词过滤"},
-				"status": map[string]any{"type": "string", "description": "可选状态过滤：active、paused、resolved、archived"},
-				"limit":  map[string]any{"type": "integer", "description": "最多返回条数，默认 15，上限 50"},
-			}},
-			Run: func(ctx context.Context, raw json.RawMessage) (string, error) {
-				var a struct {
-					Query  string `json:"query"`
-					Status string `json:"status"`
-					Limit  int    `json:"limit"`
-				}
-				if err := decodeArgs(raw, &a); err != nil {
-					return "", err
-				}
-				query, status := strings.TrimSpace(a.Query), strings.TrimSpace(a.Status)
-				if len([]rune(query)) > 200 {
-					return "", errors.New("query 最长 200 个字符")
-				}
-				if status != "" && !validQuestionStatus(status) {
-					return "", errors.New("status 必须是 active、paused、resolved 或 archived")
-				}
-				lim := clamp(a.Limit, 15, 50)
-				qs, err := s.ListLearningQuestions(ctx, query, status)
-				if err != nil {
-					return "", err
-				}
-				if len(qs) == 0 {
-					return "还没有记录的学习问题。", nil
-				}
-				var b strings.Builder
-				for i, q := range qs {
-					if i >= lim {
-						break
-					}
-					fmt.Fprintf(&b, "%d. [%s] %s\n   目标：%s\n", i+1, q.Status, q.Body, q.Goal)
-				}
-				return b.String(), nil
-			},
-		},
+		h.searchLibraryTool(),
+		h.getSourceTool(),
+		h.listSnipsTool(),
+		h.getTranscriptSegmentsTool(),
+		h.listNotesTool(),
+		h.listQuestionsTool(),
 	}
+}
+
+type libraryToolHandlers struct {
+	store   *store.Store
+	baseURL string
+}
+
+func (handlers libraryToolHandlers) sourceLink(sourceType, sourceID string, start float64) string {
+	u := fmt.Sprintf("%s/sources/%s/%s", handlers.baseURL, sourceType, sourceID)
+	if start > 0 {
+		u += fmt.Sprintf("?t=%.1f", start)
+	}
+	return u
+}
+
+func (handlers libraryToolHandlers) searchLibraryTool() Tool {
+	return Tool{
+		Name:        "search_library",
+		Description: "在用户的播客与文档资料库里做全文检索，返回命中的原文片段、所属来源与可跳转的链接。",
+		Schema: map[string]any{"type": "object", "required": []string{"query"}, "properties": map[string]any{
+			"query": map[string]any{"type": "string", "description": "检索词或问题"},
+			"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 8，上限 20"},
+		}},
+		Run: handlers.searchLibrary,
+	}
+}
+
+func (handlers libraryToolHandlers) getSourceTool() Tool {
+	return Tool{
+		Name:        "get_source",
+		Description: "读取一个来源（单集、上传或文档）的知识卡片：摘要、关键要点、金句与标签。",
+		Schema: map[string]any{"type": "object", "required": []string{"source_type", "source_id"}, "properties": map[string]any{
+			"source_type": map[string]any{"type": "string", "enum": []string{"episode", "upload", "document"}},
+			"source_id":   map[string]any{"type": "string"},
+		}},
+		Run: handlers.getSource,
+	}
+}
+
+func (handlers libraryToolHandlers) listSnipsTool() Tool {
+	return Tool{
+		Name:        "list_snips",
+		Description: "列出用户在收听时保存的片段（Snip），带转录原文、时间范围与来源。",
+		Schema: map[string]any{"type": "object", "properties": map[string]any{
+			"limit": map[string]any{"type": "integer", "description": "最多返回条数，默认 10，上限 50"},
+		}},
+		Run: handlers.listSnips,
+	}
+}
+
+func (handlers libraryToolHandlers) getTranscriptSegmentsTool() Tool {
+	return Tool{
+		Name:        "get_transcript_segments",
+		Description: "读取指定音频来源在可选时间窗口内的逐字转录片段（带时间戳与说话人）。",
+		Schema: map[string]any{"type": "object", "required": []string{"source_type", "source_id"}, "properties": map[string]any{
+			"source_type":   map[string]any{"type": "string", "enum": []string{"episode", "upload"}},
+			"source_id":     map[string]any{"type": "string"},
+			"start_seconds": map[string]any{"type": "number", "description": "可选：起始秒数"},
+			"end_seconds":   map[string]any{"type": "number", "description": "可选：结束秒数"},
+			"limit":         map[string]any{"type": "integer", "description": "最多返回段数，默认 30，上限 100"},
+		}},
+		Run: handlers.getTranscriptSegments,
+	}
+}
+
+func (handlers libraryToolHandlers) listNotesTool() Tool {
+	return Tool{
+		Name:        "list_notes",
+		Description: "列出用户的个人笔记（区分忠实于原文的来源笔记与个人理解笔记）。",
+		Schema: map[string]any{"type": "object", "properties": map[string]any{
+			"source_type": map[string]any{"type": "string", "enum": []string{"episode", "upload", "document"}},
+			"source_id":   map[string]any{"type": "string"},
+			"limit":       map[string]any{"type": "integer", "description": "最多返回条数，默认 15，上限 50"},
+		}},
+		Run: handlers.listNotes,
+	}
+}
+
+func (handlers libraryToolHandlers) listQuestionsTool() Tool {
+	return Tool{
+		Name:        "list_questions",
+		Description: "列出用户正在探索的学习问题（LearningQuestion）及目标与状态。",
+		Schema: map[string]any{"type": "object", "properties": map[string]any{
+			"query":  map[string]any{"type": "string", "description": "可选关键词过滤"},
+			"status": map[string]any{"type": "string", "description": "可选状态过滤：active、paused、resolved、archived"},
+			"limit":  map[string]any{"type": "integer", "description": "最多返回条数，默认 15，上限 50"},
+		}},
+		Run: handlers.listQuestions,
+	}
+}
+
+func (handlers libraryToolHandlers) searchLibrary(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(a.Query) == "" {
+		return "", errors.New("需要参数 query")
+	}
+	a.Limit = clamp(a.Limit, 8, 20)
+	res, err := handlers.store.Retrieve(ctx, store.KnowledgeRetrieveQuery{Search: store.KnowledgeSearchQuery{Text: a.Query, PerPage: a.Limit}})
+	if err != nil {
+		return "", fmt.Errorf("检索失败：%w", err)
+	}
+	if len(res.Hits) == 0 {
+		return "没有找到相关内容。", nil
+	}
+	var b strings.Builder
+	for i, h := range res.Hits {
+		fmt.Fprintf(&b, "%d. 《%s》（%s）%s\n   %s\n   %s\n", i+1, h.Title, h.Kind, timeLabel(h.Position, h.SegmentID != ""), h.Snippet, handlers.sourceLink(h.SourceType, h.SourceID, startOf(h)))
+	}
+	return b.String(), nil
+}
+
+func (handlers libraryToolHandlers) getSource(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		SourceType string `json:"source_type"`
+		SourceID   string `json:"source_id"`
+		Version    int    `json:"version"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	sourceType, sourceID := strings.TrimSpace(a.SourceType), strings.TrimSpace(a.SourceID)
+	if !validSourceType(sourceType) {
+		return "", errors.New("source_type 必须是 episode、upload 或 document")
+	}
+	if sourceID == "" {
+		return "", errors.New("需要参数 source_id")
+	}
+	if a.Version < 0 {
+		return "", errors.New("version 必须是正整数（省略读取当前版本）")
+	}
+	current, err := handlers.store.GetCurrentVersion(ctx, models.SourceType(sourceType), sourceID, store.KindKnowledgeCard)
+	if err != nil {
+		return "", errors.New("该来源还没有知识卡片")
+	}
+	version := current
+	if a.Version > 0 {
+		version, err = handlers.store.GetArtifactVersion(ctx, models.SourceType(sourceType), sourceID, store.KindKnowledgeCard, a.Version)
+		if err != nil {
+			return "", fmt.Errorf("该来源没有知识卡片版本 v%d", a.Version)
+		}
+	}
+	var card provider.KnowledgeCard
+	if err := json.Unmarshal([]byte(version.Payload), &card); err != nil {
+		return "", errors.New("知识卡片数据损坏")
+	}
+	return renderCard(&card, handlers.sourceLink(sourceType, sourceID, 0), version.Version, current.Version), nil
+}
+
+type snipSnapshot struct {
+	version  int
+	segments map[string]string
+	invalid  string
+}
+
+func (handlers libraryToolHandlers) loadSnipSnapshot(ctx context.Context, snapshotID string) snipSnapshot {
+	snap, segs, _, err := handlers.store.SnapshotContent(ctx, snapshotID)
+	if err != nil {
+		return snipSnapshot{invalid: "快照已失效，无法读取原文（片段仍保留）"}
+	}
+	sc := snipSnapshot{version: snap.ContentVersion, segments: map[string]string{}}
+	for _, sg := range segs {
+		sc.segments[sg.ID] = sg.Text
+	}
+	return sc
+}
+
+func (handlers libraryToolHandlers) listSnips(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Limit int `json:"limit"`
+	}
+	if err := decodeArgs(raw, &a); err != nil { // 参数可省略，但格式错误必须报错
+		return "", err
+	}
+	list, err := handlers.store.ListLearningExcerpts(ctx, clamp(a.Limit, 10, 50))
+	if err != nil {
+		return "", fmt.Errorf("读取片段失败：%w", err)
+	}
+	if len(list) == 0 {
+		return "还没有保存的片段。", nil
+	}
+	texts := map[string]snipSnapshot{}
+	var b strings.Builder
+	for i, e := range list {
+		sc, ok := texts[e.SnapshotID]
+		if !ok {
+			sc = handlers.loadSnipSnapshot(ctx, e.SnapshotID)
+			texts[e.SnapshotID] = sc
+		}
+		var parts []string
+		for _, id := range e.SegmentIDs {
+			if t := strings.TrimSpace(sc.segments[id]); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		fmt.Fprintf(&b, "%d. 《%s》%s\n", i+1, e.SourceTitle, timeLabel(e.StartSeconds, true))
+		if sc.invalid != "" {
+			fmt.Fprintf(&b, "   证据：%s\n", sc.invalid)
+		} else {
+			fmt.Fprintf(&b, "   原文（转录快照 v%d）：%s\n", sc.version, strings.Join(parts, " "))
+		}
+		if strings.TrimSpace(e.Note) != "" {
+			fmt.Fprintf(&b, "   个人备注（非原文）：%s\n", strings.TrimSpace(e.Note))
+		}
+		fmt.Fprintf(&b, "   %s\n", handlers.sourceLink(string(e.SourceType), e.SourceID, e.StartSeconds))
+	}
+	return b.String(), nil
+}
+
+func validateTranscriptArgs(sourceType, sourceID string, start, end float64, version int) error {
+	if sourceID == "" || (sourceType != "episode" && sourceType != "upload") {
+		return errors.New("需要有效参数 source_type（episode/upload）与 source_id")
+	}
+	if start < 0 || end < 0 {
+		return errors.New("时间范围不能为负数")
+	}
+	if start > 0 && end > 0 && end <= start {
+		return errors.New("end_seconds 必须大于 start_seconds")
+	}
+	if version < 0 {
+		return errors.New("version 必须是正整数（省略读取当前版本）")
+	}
+	return nil
+}
+
+func (handlers libraryToolHandlers) getTranscriptSegments(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		SourceType   string  `json:"source_type"`
+		SourceID     string  `json:"source_id"`
+		StartSeconds float64 `json:"start_seconds"`
+		EndSeconds   float64 `json:"end_seconds"`
+		Limit        int     `json:"limit"`
+		Version      int     `json:"version"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	sourceType, sourceID := strings.TrimSpace(a.SourceType), strings.TrimSpace(a.SourceID)
+	if err := validateTranscriptArgs(sourceType, sourceID, a.StartSeconds, a.EndSeconds, a.Version); err != nil {
+		return "", err
+	}
+	current, err := handlers.store.GetCurrentVersion(ctx, models.SourceType(sourceType), sourceID, store.KindTranscript)
+	if err != nil {
+		return "", errors.New("该来源尚无转录稿")
+	}
+	version := current
+	if a.Version > 0 {
+		version, err = handlers.store.GetArtifactVersion(ctx, models.SourceType(sourceType), sourceID, store.KindTranscript, a.Version)
+		if err != nil {
+			return "", fmt.Errorf("该来源没有转录版本 v%d", a.Version)
+		}
+	}
+	var tp provider.TranscriptPayload
+	if err := json.Unmarshal([]byte(version.Payload), &tp); err != nil {
+		return "", errors.New("转录数据损坏")
+	}
+	mappings, _ := handlers.store.ListSpeakerMappings(ctx, models.SourceType(sourceType), sourceID, version.Version)
+	lim := clamp(a.Limit, 30, 100)
+	var b strings.Builder
+	fmt.Fprintf(&b, "转录版本 v%d（%s）\n", version.Version, currentOrHistory(version.Version, current.Version))
+	if len(mappings) > 0 {
+		b.WriteString("说话人实名仅来自该转录版本已确认的映射；未确认标签保持原样。\n")
+	} else {
+		b.WriteString("说话人标签未确认，未应用实名。\n")
+	}
+	b.WriteString("\n")
+	count := 0
+	for _, seg := range tp.Segments {
+		if a.EndSeconds > 0 && seg.Start > a.EndSeconds {
+			continue
+		}
+		if a.StartSeconds > 0 && seg.End < a.StartSeconds {
+			continue
+		}
+		spk := ""
+		if seg.Speaker != "" {
+			name := seg.Speaker
+			if confirmed := mappings[seg.Speaker]; confirmed != "" {
+				name = confirmed
+			}
+			spk = "[" + name + "] "
+		}
+		fmt.Fprintf(&b, "[%s %s] %s%s\n", seg.ID, timeLabel(seg.Start, true), spk, seg.Text)
+		count++
+		if count >= lim {
+			break
+		}
+	}
+	if count == 0 {
+		return "指定时间范围内没有匹配的转录片段。", nil
+	}
+	return b.String(), nil
+}
+
+func (handlers libraryToolHandlers) listSourceNotes(ctx context.Context, sourceType, sourceID string, lim int) (string, error) {
+	notes, err := handlers.store.ListOwnerNotes(ctx, models.SourceType(sourceType), sourceID)
+	if err != nil {
+		return "", err
+	}
+	if len(notes) == 0 {
+		return "该来源下还没有笔记。", nil
+	}
+	var b strings.Builder
+	for i, n := range notes {
+		if i >= lim {
+			break
+		}
+		label := "我的理解（个人文本，非原文）"
+		if n.Kind == "source_note" {
+			label = "来源笔记（带引用，可核验）"
+		}
+		fmt.Fprintf(&b, "%d. [%s] %s\n   %s\n", i+1, label, n.Content, handlers.sourceLink(string(n.SourceType), n.SourceID, 0))
+	}
+	return b.String(), nil
+}
+
+func (handlers libraryToolHandlers) listNotes(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		SourceType string `json:"source_type"`
+		SourceID   string `json:"source_id"`
+		Limit      int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	a.SourceType, a.SourceID = strings.TrimSpace(a.SourceType), strings.TrimSpace(a.SourceID)
+	if (a.SourceType == "") != (a.SourceID == "") {
+		return "", errors.New("按来源列出笔记时，source_type 与 source_id 必须同时提供")
+	}
+	if a.SourceType != "" && !validSourceType(a.SourceType) {
+		return "", errors.New("source_type 必须是 episode、upload 或 document")
+	}
+	lim := clamp(a.Limit, 15, 50)
+	if a.SourceType != "" && a.SourceID != "" {
+		return handlers.listSourceNotes(ctx, a.SourceType, a.SourceID, lim)
+	}
+	res, err := handlers.store.SearchKnowledge(ctx, store.KnowledgeSearchQuery{Kind: "notes", PerPage: lim})
+	if err != nil {
+		return "", err
+	}
+	if len(res.Hits) == 0 {
+		return "还没有保存的个人笔记。", nil
+	}
+	var b strings.Builder
+	for i, h := range res.Hits {
+		fmt.Fprintf(&b, "%d. 《%s》（%s）\n   %s\n   %s\n", i+1, h.Title, h.Kind, h.Snippet, handlers.sourceLink(h.SourceType, h.SourceID, startOf(h)))
+	}
+	return b.String(), nil
+}
+
+func (handlers libraryToolHandlers) listQuestions(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Query  string `json:"query"`
+		Status string `json:"status"`
+		Limit  int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &a); err != nil {
+		return "", err
+	}
+	query, status := strings.TrimSpace(a.Query), strings.TrimSpace(a.Status)
+	if len([]rune(query)) > 200 {
+		return "", errors.New("query 最长 200 个字符")
+	}
+	if status != "" && !validQuestionStatus(status) {
+		return "", errors.New("status 必须是 active、paused、resolved 或 archived")
+	}
+	lim := clamp(a.Limit, 15, 50)
+	qs, err := handlers.store.ListLearningQuestions(ctx, query, status)
+	if err != nil {
+		return "", err
+	}
+	if len(qs) == 0 {
+		return "还没有记录的学习问题。", nil
+	}
+	var b strings.Builder
+	for i, q := range qs {
+		if i >= lim {
+			break
+		}
+		fmt.Fprintf(&b, "%d. [%s] %s\n   目标：%s\n", i+1, q.Status, q.Body, q.Goal)
+	}
+	return b.String(), nil
 }
 
 func clamp(n, def, max int) int {

@@ -114,43 +114,9 @@ func validText(s string) bool { return utf8.ValidString(s) && !strings.ContainsR
 func Render(s Snapshot) (map[string][]byte, Manifest, error) {
 	m := Manifest{Version: 1, ScopeKind: s.ScopeKind, ScopeID: s.ScopeID, Files: []File{}}
 	fail := func(err error) (map[string][]byte, Manifest, error) { return nil, Manifest{}, err }
-	if len(s.Objects) > MaxObjects {
-		return fail(fmt.Errorf("object limit exceeded: %d", len(s.Objects)))
-	}
-	if !validText(s.ScopeKind) || !validText(s.ScopeID) {
-		return fail(fmt.Errorf("invalid scope text"))
-	}
-	objects := make(map[string]Object, len(s.Objects))
-	inputBytes := int64(len(s.ScopeKind)) + int64(len(s.ScopeID))
-	if inputBytes > MaxBytes {
-		return fail(fmt.Errorf("byte limit exceeded"))
-	}
-	for _, o := range s.Objects {
-		p, err := ObjectPath(o)
-		if err != nil {
-			return fail(err)
-		}
-		if _, ok := objects[p]; ok {
-			return fail(fmt.Errorf("duplicate path %s", p))
-		}
-		for _, t := range []string{o.Kind, o.ID, o.Title, o.Body, o.Status} {
-			if !validText(t) {
-				return fail(fmt.Errorf("invalid UTF-8 or NUL in %s", p))
-			}
-			inputBytes += int64(len(t))
-		}
-		for _, l := range o.Links {
-			for _, t := range []string{l.Label, l.Path, l.URL} {
-				if !validText(t) {
-					return fail(fmt.Errorf("invalid link text in %s", p))
-				}
-				inputBytes += int64(len(t))
-			}
-		}
-		if inputBytes > MaxBytes {
-			return fail(fmt.Errorf("byte limit exceeded"))
-		}
-		objects[p] = o
+	objects, err := bundleObjects(s)
+	if err != nil {
+		return fail(err)
 	}
 	names := make([]string, 0, len(objects))
 	for p := range objects {
@@ -171,50 +137,11 @@ func Render(s Snapshot) (map[string][]byte, Manifest, error) {
 	fmt.Fprintf(&index, "# 学习成果包\n\n范围：%s / %s\n\n", inline(s.ScopeKind), inline(s.ScopeID))
 	for _, p := range names {
 		o := objects[p]
-		var b strings.Builder
-		fmt.Fprintf(&b, "# %s\n\n类别：%s  \n标识：%s  \n版本：%d  \n状态：%s\n\n", inline(o.Title), o.Kind, inline(o.ID), o.Revision, inline(o.Status))
-		if o.Kind == "articles" && o.Status != "approved" && o.Status != "published" && o.Status != "passed" && o.Status != "history_passed" {
-			b.WriteString("> 草稿：本文尚未通过审核，不应视为已批准的知识文章。\n\n")
-		}
-		if err := validateBodyLinks(p, o.Body, objects); err != nil {
+		b, err := renderBundleObject(p, o, objects)
+		if err != nil {
 			return fail(err)
 		}
-		if o.Kind == "articles" && o.Status == "history_passed" {
-			b.WriteString("> 历史通过版本：本文为此前已通过审核的版本。\n\n")
-		}
-		b.WriteString(o.Body)
-		b.WriteString("\n")
-		if len(o.Links) > 0 {
-			b.WriteString("\n## 关联与来源\n\n")
-		}
-		for _, l := range o.Links {
-			if (l.Path == "") == (l.URL == "") {
-				return fail(fmt.Errorf("link must have exactly one target in %s", p))
-			}
-			target := l.URL
-			if l.Path != "" {
-				if strings.Contains(l.Path, "\\") || strings.HasPrefix(l.Path, "/") || path.Clean(l.Path) != l.Path {
-					return fail(fmt.Errorf("unsafe link path %q", l.Path))
-				}
-				if _, ok := objects[l.Path]; !ok && l.Path != "index.md" {
-					return fail(fmt.Errorf("missing link target %q", l.Path))
-				}
-				relative, err := filepath.Rel(path.Dir(p), l.Path)
-				if err != nil {
-					return fail(err)
-				}
-				target = filepath.ToSlash(relative)
-			} else {
-				u, err := url.Parse(l.URL)
-				if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
-					return fail(fmt.Errorf("unsafe link URL"))
-				}
-			}
-			// Angle delimiters and percent encoding prevent Markdown syntax injection.
-			target = strings.NewReplacer(" ", "%20", "<", "%3C", ">", "%3E", "\n", "%0A", "\r", "%0D").Replace(target)
-			fmt.Fprintf(&b, "- [%s](<%s>)\n", inline(l.Label), target)
-		}
-		if err := add(p, []byte(b.String())); err != nil {
+		if err := add(p, b); err != nil {
 			return fail(err)
 		}
 		fmt.Fprintf(&index, "- [%s](<%s>) — %s，版本 %d\n", inline(o.Title), p, inline(o.Status), o.Revision)
@@ -222,6 +149,122 @@ func Render(s Snapshot) (map[string][]byte, Manifest, error) {
 	if err := add("index.md", []byte(index.String())); err != nil {
 		return fail(err)
 	}
+	manifest, err := renderBundleManifest(&m, files, names, total)
+	if err != nil {
+		return fail(err)
+	}
+	files["manifest.json"] = manifest
+	return files, m, nil
+}
+
+func bundleObjects(s Snapshot) (map[string]Object, error) {
+	if len(s.Objects) > MaxObjects {
+		return nil, fmt.Errorf("object limit exceeded: %d", len(s.Objects))
+	}
+	if !validText(s.ScopeKind) || !validText(s.ScopeID) {
+		return nil, fmt.Errorf("invalid scope text")
+	}
+	objects := make(map[string]Object, len(s.Objects))
+	inputBytes := int64(len(s.ScopeKind)) + int64(len(s.ScopeID))
+	if inputBytes > MaxBytes {
+		return nil, fmt.Errorf("byte limit exceeded")
+	}
+	for _, o := range s.Objects {
+		p, err := ObjectPath(o)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := objects[p]; ok {
+			return nil, fmt.Errorf("duplicate path %s", p)
+		}
+		size, err := bundleObjectTextBytes(p, o)
+		if err != nil {
+			return nil, err
+		}
+		inputBytes += size
+		if inputBytes > MaxBytes {
+			return nil, fmt.Errorf("byte limit exceeded")
+		}
+		objects[p] = o
+	}
+	return objects, nil
+}
+
+func bundleObjectTextBytes(p string, o Object) (int64, error) {
+	var inputBytes int64
+	for _, t := range []string{o.Kind, o.ID, o.Title, o.Body, o.Status} {
+		if !validText(t) {
+			return 0, fmt.Errorf("invalid UTF-8 or NUL in %s", p)
+		}
+		inputBytes += int64(len(t))
+	}
+	for _, l := range o.Links {
+		for _, t := range []string{l.Label, l.Path, l.URL} {
+			if !validText(t) {
+				return 0, fmt.Errorf("invalid link text in %s", p)
+			}
+			inputBytes += int64(len(t))
+		}
+	}
+	return inputBytes, nil
+}
+
+func renderBundleObject(p string, o Object, objects map[string]Object) ([]byte, error) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n类别：%s  \n标识：%s  \n版本：%d  \n状态：%s\n\n", inline(o.Title), o.Kind, inline(o.ID), o.Revision, inline(o.Status))
+	if o.Kind == "articles" && o.Status != "approved" && o.Status != "published" && o.Status != "passed" && o.Status != "history_passed" {
+		b.WriteString("> 草稿：本文尚未通过审核，不应视为已批准的知识文章。\n\n")
+	}
+	if err := validateBodyLinks(p, o.Body, objects); err != nil {
+		return nil, err
+	}
+	if o.Kind == "articles" && o.Status == "history_passed" {
+		b.WriteString("> 历史通过版本：本文为此前已通过审核的版本。\n\n")
+	}
+	b.WriteString(o.Body)
+	b.WriteString("\n")
+	if len(o.Links) > 0 {
+		b.WriteString("\n## 关联与来源\n\n")
+	}
+	for _, l := range o.Links {
+		target, err := bundleLinkTarget(p, l, objects)
+		if err != nil {
+			return nil, err
+		}
+		// Angle delimiters and percent encoding prevent Markdown syntax injection.
+		target = strings.NewReplacer(" ", "%20", "<", "%3C", ">", "%3E", "\n", "%0A", "\r", "%0D").Replace(target)
+		fmt.Fprintf(&b, "- [%s](<%s>)\n", inline(l.Label), target)
+	}
+	return []byte(b.String()), nil
+}
+
+func bundleLinkTarget(p string, l Link, objects map[string]Object) (string, error) {
+	if (l.Path == "") == (l.URL == "") {
+		return "", fmt.Errorf("link must have exactly one target in %s", p)
+	}
+	target := l.URL
+	if l.Path != "" {
+		if strings.Contains(l.Path, "\\") || strings.HasPrefix(l.Path, "/") || path.Clean(l.Path) != l.Path {
+			return "", fmt.Errorf("unsafe link path %q", l.Path)
+		}
+		if _, ok := objects[l.Path]; !ok && l.Path != "index.md" {
+			return "", fmt.Errorf("missing link target %q", l.Path)
+		}
+		relative, err := filepath.Rel(path.Dir(p), l.Path)
+		if err != nil {
+			return "", err
+		}
+		target = filepath.ToSlash(relative)
+	} else {
+		u, err := url.Parse(l.URL)
+		if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+			return "", fmt.Errorf("unsafe link URL")
+		}
+	}
+	return target, nil
+}
+
+func renderBundleManifest(m *Manifest, files map[string][]byte, names []string, total int64) ([]byte, error) {
 	all := append(append([]string{}, names...), "index.md")
 	sort.Strings(all)
 	for _, p := range all {
@@ -235,7 +278,7 @@ func Render(s Snapshot) (map[string][]byte, Manifest, error) {
 	for i := 0; i < 10; i++ {
 		b, err := json.MarshalIndent(m, "", "  ")
 		if err != nil {
-			return fail(err)
+			return nil, err
 		}
 		b = append(b, '\n')
 		manifest = b
@@ -246,10 +289,9 @@ func Render(s Snapshot) (map[string][]byte, Manifest, error) {
 		m.TotalBytes = n
 	}
 	if m.TotalBytes > MaxBytes {
-		return fail(fmt.Errorf("byte limit exceeded"))
+		return nil, fmt.Errorf("byte limit exceeded")
 	}
-	files["manifest.json"] = manifest
-	return files, m, nil
+	return manifest, nil
 }
 
 // WriteZIP validates the entire snapshot before writing a deterministic ZIP

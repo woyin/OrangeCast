@@ -106,33 +106,53 @@ func (c LearningEvaluationCorpus) Validate() error {
 	}
 	episodes := map[string]map[string]bool{}
 	for _, ep := range c.Episodes {
-		if ep.ModelDataPolicy != "" && ep.ModelDataPolicy != "local_only" && ep.ModelDataPolicy != "external_allowed" {
-			return fmt.Errorf("invalid evaluation source policy")
-		}
-		if ep.ID == "" || ep.Title == "" || ep.Source == "" || episodes[ep.ID] != nil || len(ep.Segments) == 0 {
-			return fmt.Errorf("invalid or duplicate episode")
-		}
-		segments := map[string]bool{}
-		for _, seg := range ep.Segments {
-			if seg.ID == "" || strings.TrimSpace(seg.Text) == "" || seg.Start < 0 || seg.End <= seg.Start || segments[seg.ID] {
-				return fmt.Errorf("invalid segment in %s", ep.ID)
-			}
-			segments[seg.ID] = true
+		segments, err := validateLearningEvaluationEpisode(ep, episodes)
+		if err != nil {
+			return err
 		}
 		episodes[ep.ID] = segments
 	}
+	notes, err := c.validateNotes(episodes)
+	if err != nil {
+		return err
+	}
+	return c.validateCases(notes)
+}
+
+func validateLearningEvaluationEpisode(ep LearningEvaluationEpisode, episodes map[string]map[string]bool) (map[string]bool, error) {
+	if ep.ModelDataPolicy != "" && ep.ModelDataPolicy != "local_only" && ep.ModelDataPolicy != "external_allowed" {
+		return nil, fmt.Errorf("invalid evaluation source policy")
+	}
+	if ep.ID == "" || ep.Title == "" || ep.Source == "" || episodes[ep.ID] != nil || len(ep.Segments) == 0 {
+		return nil, fmt.Errorf("invalid or duplicate episode")
+	}
+	segments := map[string]bool{}
+	for _, seg := range ep.Segments {
+		if seg.ID == "" || strings.TrimSpace(seg.Text) == "" || seg.Start < 0 || seg.End <= seg.Start || segments[seg.ID] {
+			return nil, fmt.Errorf("invalid segment in %s", ep.ID)
+		}
+		segments[seg.ID] = true
+	}
+	return segments, nil
+}
+
+func (c LearningEvaluationCorpus) validateNotes(episodes map[string]map[string]bool) (map[string]bool, error) {
 	notes := map[string]bool{}
 	for _, n := range c.Notes {
 		if n.ID == "" || notes[n.ID] || episodes[n.EpisodeID] == nil || strings.TrimSpace(n.Content) == "" || (n.Kind != "source_note" && n.Kind != "owner_reflection") || (n.Kind == "source_note" && len(n.Segments) == 0) {
-			return fmt.Errorf("invalid or duplicate note")
+			return nil, fmt.Errorf("invalid or duplicate note")
 		}
 		for _, id := range n.Segments {
 			if !episodes[n.EpisodeID][id] {
-				return fmt.Errorf("note %s refers outside its episode", n.ID)
+				return nil, fmt.Errorf("note %s refers outside its episode", n.ID)
 			}
 		}
 		notes[n.ID] = true
 	}
+	return notes, nil
+}
+
+func (c LearningEvaluationCorpus) validateCases(notes map[string]bool) error {
 	cases := map[string]bool{}
 	for _, v := range c.Cases {
 		if v.ID == "" || cases[v.ID] || strings.TrimSpace(v.Question) == "" || len(v.NoteIDs) < 2 || len(v.Expected) == 0 || len(v.Forbidden) == 0 {

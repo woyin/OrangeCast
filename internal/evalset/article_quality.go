@@ -42,6 +42,24 @@ type ArticleQualityRegression struct {
 // and accepts quality only from valid explicit Owner scores without severe errors.
 func SummarizeArticleQuality(runs []ArticleQualityRun) (ArticleQualityRegression, error) {
 	report := ArticleQualityRegression{Runs: runs, QualityStatus: "pending_human"}
+	if err := validateArticleQualityRuns(runs); err != nil {
+		return report, err
+	}
+	for _, r := range runs {
+		summarizeArticleQualityRun(&report, r)
+		if err := summarizeArticleQualityHuman(&report, r); err != nil {
+			return report, err
+		}
+	}
+	if report.UnknownUsage == 0 && len(runs) > 0 && report.UnknownCosts == 0 && report.UnknownEstimates == 0 {
+		v := report.KnownActualCost - report.EstimatedCost
+		report.EstimationError = &v
+	}
+	setArticleQualityStatus(&report)
+	return report, nil
+}
+
+func validateArticleQualityRuns(runs []ArticleQualityRun) error {
 	var corpus string
 	var purpose string
 	for i, r := range runs {
@@ -50,76 +68,74 @@ func SummarizeArticleQuality(runs []ArticleQualityRun) (ArticleQualityRegression
 			corpus = r.CaseFingerprint
 			purpose = string(raw)
 		} else if r.CaseFingerprint != corpus || (r.Status == "succeeded" && string(raw) != purpose) {
-			return report, fmt.Errorf("different frozen case or writing purpose cannot share quality criteria")
+			return fmt.Errorf("different frozen case or writing purpose cannot share quality criteria")
 		}
 	}
-	for _, r := range runs {
-		if r.Status != "succeeded" {
-			report.TechnicalFailures++
-		}
-		if r.Input.Stage == "review" && (r.Output == nil || r.Output.Passed == nil || !*r.Output.Passed) {
-			report.ReviewFailures++
-		}
-		if r.UsageKnown {
-			report.KnownUsage++
-		} else {
-			report.UnknownUsage++
-		}
-		if r.EstimatedCost == nil {
-			report.UnknownEstimates++
-		}
-		if r.ActualCost == nil {
-			report.UnknownCosts++
-		} else {
-			report.KnownCosts++
-		}
-		if r.EstimatedCost != nil {
-			report.EstimatedCost += *r.EstimatedCost
-		}
-		if r.ActualCost != nil {
-			report.KnownActualCost += *r.ActualCost
-		}
-		if r.Human == nil {
-			if r.Input.Stage != "review" {
-				report.HumanMissing++
-			}
-		} else {
-			report.HumanAssessed++
-			h := r.Human
-			if h.Evaluator == "" || h.AnswersQuestion < 1 || h.AnswersQuestion > 5 || h.SourceFidelity < 1 || h.SourceFidelity > 5 || h.Specificity < 1 || h.Specificity > 5 || h.Readability < 1 || h.Readability > 5 || h.Usefulness < 1 || h.Usefulness > 5 {
-				return report, fmt.Errorf("invalid explicit human assessment")
-			}
-			if h.AnswersQuestion+h.SourceFidelity+h.Specificity+h.Readability+h.Usefulness < 20 {
-				report.HumanBelowThreshold++
-			}
-			if h.SevereError {
-				report.SevereFailures++
-			}
-		}
+	return nil
+}
+
+func summarizeArticleQualityRun(report *ArticleQualityRegression, r ArticleQualityRun) {
+	if r.Status != "succeeded" {
+		report.TechnicalFailures++
 	}
-	if report.UnknownUsage == 0 && len(runs) > 0 {
-		allCosts := true
-		for _, r := range runs {
-			if r.ActualCost == nil || r.EstimatedCost == nil {
-				allCosts = false
-			}
-		}
-		if allCosts {
-			v := report.KnownActualCost - report.EstimatedCost
-			report.EstimationError = &v
-		}
+	if r.Input.Stage == "review" && (r.Output == nil || r.Output.Passed == nil || !*r.Output.Passed) {
+		report.ReviewFailures++
 	}
+	if r.UsageKnown {
+		report.KnownUsage++
+	} else {
+		report.UnknownUsage++
+	}
+	if r.EstimatedCost == nil {
+		report.UnknownEstimates++
+	} else {
+		report.EstimatedCost += *r.EstimatedCost
+	}
+	if r.ActualCost == nil {
+		report.UnknownCosts++
+	} else {
+		report.KnownCosts++
+		report.KnownActualCost += *r.ActualCost
+	}
+}
+
+func summarizeArticleQualityHuman(report *ArticleQualityRegression, r ArticleQualityRun) error {
+	if r.Human == nil {
+		if r.Input.Stage != "review" {
+			report.HumanMissing++
+		}
+		return nil
+	}
+	report.HumanAssessed++
+	h := r.Human
+	if h.Evaluator == "" || !validArticleQualityScore(h.AnswersQuestion) || !validArticleQualityScore(h.SourceFidelity) || !validArticleQualityScore(h.Specificity) || !validArticleQualityScore(h.Readability) || !validArticleQualityScore(h.Usefulness) {
+		return fmt.Errorf("invalid explicit human assessment")
+	}
+	if h.AnswersQuestion+h.SourceFidelity+h.Specificity+h.Readability+h.Usefulness < 20 {
+		report.HumanBelowThreshold++
+	}
+	if h.SevereError {
+		report.SevereFailures++
+	}
+	return nil
+}
+
+func validArticleQualityScore(score int) bool {
+	return score >= 1 && score <= 5
+}
+
+func setArticleQualityStatus(report *ArticleQualityRegression) {
 	if report.SevereFailures > 0 {
 		report.QualityStatus = "failed_severe_error"
 	} else if report.HumanBelowThreshold > 0 {
 		report.QualityStatus = "failed_human_threshold"
 	} else if report.TechnicalFailures > 0 || report.ReviewFailures > 0 {
 		report.QualityStatus = "failed_stage"
-	} else if report.HumanMissing == 0 && report.HumanAssessed > 0 && len(runs) > 0 {
+	} else if report.HumanMissing == 0 && report.HumanAssessed > 0 {
 		report.QualityStatus = "accepted_human"
 	}
-	return report, nil
 }
+
 func writeQualityCheckpoint(path string, r ArticleQualityRun) error {
 	raw, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -149,8 +165,61 @@ func writeQualityCheckpoint(path string, r ArticleQualityRun) error {
 // completed receipts resume without calling the provider. Re-authorize reads current permissions before dispatch.
 func RunArticleQuality(ctx context.Context, m *QualityManifest, id, model, prompt, price, path string, p provider.KnowledgeArticleProvider, authorize func(context.Context, string, string) error) (ArticleQualityRun, error) {
 	var run ArticleQualityRun
+	selected, err := selectArticleQualityCase(m, id, model, prompt, price, p, authorize)
+	if err != nil {
+		return run, err
+	}
+	if err := authorize(ctx, id, p.Name()); err != nil {
+		return run, err
+	}
+	if checkpoint, exists, err := readArticleQualityCheckpoint(path, m.Fingerprint, id, model, prompt, price); exists {
+		return checkpoint, err
+	}
+	if err := prepareArticleQualityInput(&run, selected, model, prompt); err != nil {
+		return run, err
+	}
+	run.ManifestHash = m.Fingerprint
+	run.CaseID = id
+	run.CaseFingerprint = selected.Fingerprint
+	run.Provider = p.Name()
+	run.Model = model
+	run.PromptVersion = prompt
+	run.PriceVersion = price
+	estimate := estimateArticleQuality(&run, model)
+	run.Status = "dispatched"
+	if err := writeQualityCheckpoint(path, run); err != nil {
+		return run, err
+	}
+	start := time.Now()
+	output, usage, err := p.KnowledgeArticleStep(ctx, run.Input)
+	run.DurationMillis = time.Since(start).Milliseconds()
+	if err == nil {
+		err = provider.ValidateKnowledgeResult(run.Input, output)
+	}
+	run.Output = output
+	priceModelMatches := recordArticleQualityUsage(&run, p, usage)
+	if permissionErr := authorize(ctx, id, p.Name()); permissionErr != nil {
+		run.Output = nil
+		run.OriginalOutputJSON = ""
+		run.Input = provider.KnowledgeArticleRequest{}
+		err = fmt.Errorf("case permissions revoked; source body suppressed")
+	}
+	recordArticleQualityCost(&run, estimate, priceModelMatches)
+	if err != nil {
+		run.Status = "failed"
+		run.Error = "provider operation failed; private output and numerical usage retained"
+	} else {
+		run.Status = "succeeded"
+	}
+	if writeErr := writeQualityCheckpoint(path, run); writeErr != nil {
+		return run, writeErr
+	}
+	return run, err
+}
+
+func selectArticleQualityCase(m *QualityManifest, id, model, prompt, price string, p provider.KnowledgeArticleProvider, authorize func(context.Context, string, string) error) (*QualityCase, error) {
 	if m == nil || len(m.Cases) == 0 || len(m.Cases) > 100 || m.Provider != p.Name() || model == "" || prompt == "" || price == "" || authorize == nil {
-		return run, fmt.Errorf("invalid bounded quality run")
+		return nil, fmt.Errorf("invalid bounded quality run")
 	}
 	var selected *QualityCase
 	for _, c := range m.Cases {
@@ -159,27 +228,33 @@ func RunArticleQuality(ctx context.Context, m *QualityManifest, id, model, promp
 		}
 	}
 	if selected == nil || selected.State != "accepted" {
-		return run, fmt.Errorf("case not accepted")
+		return nil, fmt.Errorf("case not accepted")
 	}
-	if err := authorize(ctx, id, p.Name()); err != nil {
-		return run, err
+	return selected, nil
+}
+
+func readArticleQualityCheckpoint(path, manifestHash, id, model, prompt, price string) (ArticleQualityRun, bool, error) {
+	var run ArticleQualityRun
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return run, !os.IsNotExist(err), err
 	}
-	if raw, err := os.ReadFile(path); err == nil {
-		if json.Unmarshal(raw, &run) != nil || run.ManifestHash != m.Fingerprint || run.CaseID != id || run.Model != model || run.PromptVersion != prompt || run.PriceVersion != price {
-			return run, fmt.Errorf("checkpoint identity conflict")
-		}
-		if run.Status == "succeeded" {
-			return run, nil
-		}
-		if run.Status == "failed" {
-			return run, fmt.Errorf("previous attempt failed; no automatic paid retry")
-		}
-		return run, fmt.Errorf("previous dispatch outcome unknown; no automatic paid retry")
-	} else if !os.IsNotExist(err) {
-		return run, err
+
+	if json.Unmarshal(raw, &run) != nil || run.ManifestHash != manifestHash || run.CaseID != id || run.Model != model || run.PromptVersion != prompt || run.PriceVersion != price {
+		return run, true, fmt.Errorf("checkpoint identity conflict")
 	}
+	if run.Status == "succeeded" {
+		return run, true, nil
+	}
+	if run.Status == "failed" {
+		return run, true, fmt.Errorf("previous attempt failed; no automatic paid retry")
+	}
+	return run, true, fmt.Errorf("previous dispatch outcome unknown; no automatic paid retry")
+}
+
+func prepareArticleQualityInput(run *ArticleQualityRun, selected *QualityCase, model, prompt string) error {
 	if err := json.Unmarshal([]byte(selected.InputJSON), &run.Input); err != nil {
-		return run, err
+		return err
 	}
 	if run.Input.Stage != "review" {
 		run.Input.Stage = "write"
@@ -199,16 +274,16 @@ func RunArticleQuality(ctx context.Context, m *QualityManifest, id, model, promp
 	if run.Input.Stage == "review" {
 		run.Input.ReviewModel = model
 	}
-	run.ManifestHash = m.Fingerprint
-	run.CaseID = id
-	run.CaseFingerprint = selected.Fingerprint
-	run.Provider = p.Name()
-	run.Model = model
-	run.PromptVersion = prompt
-	run.PriceVersion = price
+	return nil
+}
+
+func estimateArticleQuality(run *ArticleQualityRun, model string) *provider.KnowledgeEstimate {
 	frozenPrice := run.Input.Estimate
-	estimate, estimateErr := provider.EstimateKnowledgeRequest(run.Input, model)
-	if estimateErr == nil && estimate != nil && frozenPrice != nil && frozenPrice.InputFingerprint == estimate.InputFingerprint {
+	estimate, err := provider.EstimateKnowledgeRequest(run.Input, model)
+	if err != nil {
+		return nil
+	}
+	if estimate != nil && frozenPrice != nil && frozenPrice.InputFingerprint == estimate.InputFingerprint {
 		estimate.PriceKnown = frozenPrice.PriceKnown
 		estimate.PriceUpdatedAt = frozenPrice.PriceUpdatedAt
 		estimate.InputCentsPerMillion = frozenPrice.InputCentsPerMillion
@@ -217,63 +292,42 @@ func RunArticleQuality(ctx context.Context, m *QualityManifest, id, model, promp
 			estimate.CostCents = &cents
 		}
 	}
-	if estimateErr == nil {
-		run.Input.Estimate = estimate
-		if estimate != nil && estimate.CostCents != nil {
-			v := float64(*estimate.CostCents)
-			run.EstimatedCost = &v
-		}
+	run.Input.Estimate = estimate
+	if estimate != nil && estimate.CostCents != nil {
+		v := float64(*estimate.CostCents)
+		run.EstimatedCost = &v
 	}
-	run.Status = "dispatched"
-	if err := writeQualityCheckpoint(path, run); err != nil {
-		return run, err
-	}
-	start := time.Now()
-	output, usage, err := p.KnowledgeArticleStep(ctx, run.Input)
-	run.DurationMillis = time.Since(start).Milliseconds()
-	if err == nil {
-		err = provider.ValidateKnowledgeResult(run.Input, output)
-	}
+	return estimate
+}
+
+func recordArticleQualityUsage(run *ArticleQualityRun, p provider.KnowledgeArticleProvider, usage provider.TaskUsage) bool {
 	run.Usage = usage
 	run.UsageKnown = usage.InputUnits > 0 || usage.OutputUnits > 0
-	run.Output = output
 	priceModelMatches := true // Legacy local test providers have no response model metadata.
 	if metered, ok := p.(interface {
 		QualityReceiptModel() string
 		QualityReceiptUsageKnown() bool
 	}); ok {
 		run.ActualModel = metered.QualityReceiptModel()
-		priceModelMatches = run.ActualModel != "" && run.ActualModel == model
+		priceModelMatches = run.ActualModel != "" && run.ActualModel == run.Model
 		run.UsageKnown = metered.QualityReceiptUsageKnown()
 	}
-	if permissionErr := authorize(ctx, id, p.Name()); permissionErr != nil {
-		run.Output = nil
-		run.OriginalOutputJSON = ""
-		run.Input = provider.KnowledgeArticleRequest{}
-		err = fmt.Errorf("case permissions revoked; source body suppressed")
-	}
-	if estimateErr == nil && estimate != nil {
+	return priceModelMatches
+}
+
+func recordArticleQualityCost(run *ArticleQualityRun, estimate *provider.KnowledgeEstimate, priceModelMatches bool) {
+	if estimate != nil {
 		if estimate.CostCents != nil {
 			v := float64(*estimate.CostCents)
 			run.EstimatedCost = &v
 		}
 		if run.UsageKnown && priceModelMatches {
-			if cents, known := estimate.CostForUnits(usage.InputUnits, usage.OutputUnits); known {
+			if cents, known := estimate.CostForUnits(run.Usage.InputUnits, run.Usage.OutputUnits); known {
 				v := float64(cents)
 				run.ActualCost = &v
 			}
 		}
 	}
-	if err != nil {
-		run.Status = "failed"
-		run.Error = "provider operation failed; private output and numerical usage retained"
-	} else {
-		run.Status = "succeeded"
-	}
-	if writeErr := writeQualityCheckpoint(path, run); writeErr != nil {
-		return run, writeErr
-	}
-	return run, err
 }
 
 // QualityManifest is the portable private frozen manifest accepted by the isolated runner.
