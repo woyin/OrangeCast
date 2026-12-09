@@ -1,0 +1,41 @@
+{{define "title"}}问题观点对照 · OrangeCast{{end}}
+{{define "question-comparison-materials"}}
+<ul>
+  {{range .}}
+  <li><a href="{{.Href}}">{{.Title}}</a>{{with .StartSeconds}} · {{formatTime .}}{{end}}{{with .Content}}<p>{{.}}</p>{{end}}</li>
+  {{else}}<li>暂无材料。</li>{{end}}
+</ul>
+{{end}}
+{{define "content"}}
+{{with .Comparison}}
+<p><a href="/questions/{{.Question.ID}}">返回学习问题</a></p>
+<h1>问题观点对照</h1>
+<p>{{.Question.Body}}</p>
+{{with .Question.Goal}}<p>{{.}}</p>{{end}}
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:1rem">
+  <section class="panel">
+    <h2>共识</h2>
+    <h3>支持</h3>{{template "question-comparison-materials" .Support}}
+    <h3>补充</h3>{{template "question-comparison-materials" .Complement}}
+  </section>
+  <section class="panel">
+    <h2>分歧</h2>
+    <h3>反方 / 冲突</h3>{{template "question-comparison-materials" .Opposition}}
+  </section>
+  <section class="panel">
+    <h2>未分类</h2>
+    {{template "question-comparison-materials" .Unclassified}}
+  </section>
+</div>
+<section class="panel">
+  <h2>我的判断变化</h2>
+  {{if .OwnerNotes}}
+  <ol>
+    {{range .OwnerNotes}}
+    <li><time>{{.CreatedAt}}</time> · <a href="{{.Href}}">{{.Title}}</a><p>{{.Content}}</p></li>
+    {{end}}
+  </ol>
+  {{else}}<p>暂无与此问题关联的个人反思。</p>{{end}}
+</section>
+{{end}}
+{{end}}

@@ -1,0 +1,29 @@
+{{define "title"}}每周学习摘要{{end}}
+{{define "content"}}
+<h1>每周学习摘要</h1>
+<p><a href="/review">返回每周学习回顾</a></p>
+{{with .Message}}<p role="status">{{.}}</p>{{end}}
+<form action="/review/weekly-export" method="get">
+  <label>最近天数 <input name="days" type="number" min="1" max="90" value="{{.Days}}" required></label>
+  <button type="submit">更新预览</button>
+</form>
+<p><a href="/review/weekly-export?days={{.Days}}&amp;format=markdown" download>下载 Markdown</a></p>
+<label for="weekly-markdown">Markdown 预览（可选中复制）</label>
+<textarea id="weekly-markdown" rows="20" cols="80" readonly>{{.Markdown}}</textarea>
+<form action="/review/weekly-export/sync" method="post">
+  <input type="hidden" name="_csrf" value="{{.CSRF}}">
+  <input type="hidden" name="days" value="{{.Days}}">
+  <input type="hidden" name="generated_at" value="{{.GeneratedAt}}">
+  <input type="hidden" name="preview_hash" value="{{.PreviewHash}}">
+  <p>Obsidian 写入完整 Markdown。Readwise 接收有原文的片段及个人笔记，片段备注随对应原文发送。Notion 将完整摘要写入新页面。</p>
+  <label>同步目标
+    <select name="target" required>
+      <option value="">请选择</option>
+      <option value="obsidian">Obsidian</option>
+      <option value="readwise">Readwise</option>
+      <option value="notion">Notion</option>
+    </select>
+  </label>
+  <button type="submit">确认同步</button>
+</form>
+{{end}}

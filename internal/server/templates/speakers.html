@@ -1,0 +1,26 @@
+{{define "title"}}{{if .Name}}{{.Name}}的发言时间线{{else}}已确认的说话人{{end}} · OrangeCast{{end}}
+{{define "content"}}
+{{if .Name}}
+<p><a href="/speakers">返回说话人列表</a></p>
+<h1>{{.Name}}的发言时间线</h1>
+<ol>
+  {{range .Segments}}
+  <li class="panel">
+    <p><time>{{.SourceDate}}</time> · <a href="{{sourceHref .SourceType .SourceID .StartSeconds}}">{{.SourceTitle}} · {{formatTime .StartSeconds}}</a> · 转录 v{{.TranscriptVersion}}</p>
+    <p>{{.Text}}</p>
+  </li>
+  {{end}}
+</ol>
+{{else}}
+<h1>已确认的说话人</h1>
+{{if .Speakers}}
+<ul>
+  {{range .Speakers}}
+  <li><a href="{{.Href}}">{{.Name}}</a> · {{.SourceCount}} 个来源 · 最近更新 <time>{{.UpdatedAt}}</time></li>
+  {{end}}
+</ul>
+{{else}}
+<p>还没有经过确认的说话人。</p>
+{{end}}
+{{end}}
+{{end}}
