@@ -95,6 +95,31 @@ func ValidateQuestionStudyAnswer(scope QuestionStudyScope, answer QuestionStudyA
 	if _, err := QuestionStudyMessages(scope); err != nil {
 		return err
 	}
+	if err := validateQuestionStudyAnswerState(answer); err != nil {
+		return err
+	}
+	materials := map[string]QuestionStudyMaterial{}
+	for _, m := range scope.Materials {
+		materials[m.Key] = m
+	}
+	if err := validateQuestionStudyOwnerUnderstanding(answer, materials); err != nil {
+		return err
+	}
+	for kind, claims := range map[string][]QuestionStudyClaim{"source": answer.SourceClaims, "ai": answer.AIExplanations, "consensus": answer.Consensus, "disagreement": answer.Disagreements} {
+		for _, claim := range claims {
+			if err := validateQuestionStudyClaim(kind, claim, materials); err != nil {
+				return err
+			}
+		}
+	}
+	raw, _ := json.Marshal(answer)
+	if len(raw) > 32*1024 {
+		return errors.New("question study answer exceeds capacity")
+	}
+	return nil
+}
+
+func validateQuestionStudyAnswerState(answer QuestionStudyAnswer) error {
 	if answer.Version != QuestionStudyPromptVersion || (answer.State != "answered" && answer.State != "insufficient") || len(answer.Reason) > 2000 {
 		return errors.New("invalid question study answer identity")
 	}
@@ -102,10 +127,10 @@ func ValidateQuestionStudyAnswer(scope QuestionStudyScope, answer QuestionStudyA
 	if count > 24 || (answer.State == "answered" && count == 0) || (answer.State == "insufficient" && (count != 0 || strings.TrimSpace(answer.Reason) == "")) {
 		return errors.New("invalid question study answer state")
 	}
-	materials := map[string]QuestionStudyMaterial{}
-	for _, m := range scope.Materials {
-		materials[m.Key] = m
-	}
+	return nil
+}
+
+func validateQuestionStudyOwnerUnderstanding(answer QuestionStudyAnswer, materials map[string]QuestionStudyMaterial) error {
 	seenOwners := map[string]bool{}
 	for _, ref := range answer.OwnerUnderstanding {
 		material, ok := materials[ref.MaterialKey]
@@ -114,49 +139,60 @@ func ValidateQuestionStudyAnswer(scope QuestionStudyScope, answer QuestionStudyA
 		}
 		seenOwners[ref.MaterialKey] = true
 	}
-	for kind, claims := range map[string][]QuestionStudyClaim{"source": answer.SourceClaims, "ai": answer.AIExplanations, "consensus": answer.Consensus, "disagreement": answer.Disagreements} {
-		for _, claim := range claims {
-			if strings.TrimSpace(claim.Text) == "" || len(claim.Text) > 4000 || len(claim.Conditions) > 2000 || !utf8.ValidString(claim.Text+claim.Conditions) || len(claim.References) > 20 {
-				return errors.New("invalid question study claim")
-			}
-			if kind != "ai" && len(claim.References) == 0 {
-				return errors.New("missing question study references")
-			}
-			sources := map[string]bool{}
-			keys := map[string]bool{}
-			for _, ref := range claim.References {
-				material, ok := materials[ref.MaterialKey]
-				if !ok || keys[ref.MaterialKey] || material.Revision != ref.Revision {
-					return errors.New("invented question study material version")
-				}
-				keys[ref.MaterialKey] = true
-				if kind != "ai" && (material.Kind == "owner_reflection" || material.Kind == "understanding") {
-					return errors.New("Owner understanding cannot establish source claims")
-				}
-				if material.Kind != "owner_reflection" && material.Kind != "understanding" && len(ref.SegmentIDs) == 0 {
-					return errors.New("missing actual question study segment")
-				}
-				segments := map[string]bool{}
-				for _, segment := range material.Segments {
-					segments[segment.SegmentID] = true
-				}
-				seen := map[string]bool{}
-				for _, id := range ref.SegmentIDs {
-					if !segments[id] || seen[id] {
-						return errors.New("invented question study segment")
-					}
-					seen[id] = true
-				}
-				sources[material.SourceType+":"+material.SourceID] = true
-			}
-			if (kind == "consensus" || kind == "disagreement") && (len(sources) < 2 || strings.TrimSpace(claim.Conditions) == "") {
-				return errors.New("consensus or disagreement lacks distinct sources and conditions")
-			}
-		}
+	return nil
+}
+
+func validateQuestionStudyClaim(kind string, claim QuestionStudyClaim, materials map[string]QuestionStudyMaterial) error {
+	if strings.TrimSpace(claim.Text) == "" || len(claim.Text) > 4000 || len(claim.Conditions) > 2000 || !utf8.ValidString(claim.Text+claim.Conditions) || len(claim.References) > 20 {
+		return errors.New("invalid question study claim")
 	}
-	raw, _ := json.Marshal(answer)
-	if len(raw) > 32*1024 {
-		return errors.New("question study answer exceeds capacity")
+	if kind != "ai" && len(claim.References) == 0 {
+		return errors.New("missing question study references")
+	}
+	sources, err := questionStudyClaimSources(kind, claim.References, materials)
+	if err != nil {
+		return err
+	}
+	if (kind == "consensus" || kind == "disagreement") && (len(sources) < 2 || strings.TrimSpace(claim.Conditions) == "") {
+		return errors.New("consensus or disagreement lacks distinct sources and conditions")
+	}
+	return nil
+}
+
+func questionStudyClaimSources(kind string, references []QuestionStudyReference, materials map[string]QuestionStudyMaterial) (map[string]bool, error) {
+	sources := map[string]bool{}
+	keys := map[string]bool{}
+	for _, ref := range references {
+		material, ok := materials[ref.MaterialKey]
+		if !ok || keys[ref.MaterialKey] || material.Revision != ref.Revision {
+			return nil, errors.New("invented question study material version")
+		}
+		keys[ref.MaterialKey] = true
+		if kind != "ai" && (material.Kind == "owner_reflection" || material.Kind == "understanding") {
+			return nil, errors.New("Owner understanding cannot establish source claims")
+		}
+		if material.Kind != "owner_reflection" && material.Kind != "understanding" && len(ref.SegmentIDs) == 0 {
+			return nil, errors.New("missing actual question study segment")
+		}
+		if err := validateQuestionStudySegments(material, ref.SegmentIDs); err != nil {
+			return nil, err
+		}
+		sources[material.SourceType+":"+material.SourceID] = true
+	}
+	return sources, nil
+}
+
+func validateQuestionStudySegments(material QuestionStudyMaterial, segmentIDs []string) error {
+	segments := map[string]bool{}
+	for _, segment := range material.Segments {
+		segments[segment.SegmentID] = true
+	}
+	seen := map[string]bool{}
+	for _, id := range segmentIDs {
+		if !segments[id] || seen[id] {
+			return errors.New("invented question study segment")
+		}
+		seen[id] = true
 	}
 	return nil
 }

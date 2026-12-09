@@ -432,51 +432,9 @@ func mergeKnowledgeCards(cards []*KnowledgeCard) *KnowledgeCard {
 		merged.KeyPoints = append(merged.KeyPoints, card.KeyPoints...)
 		// 章节与金句保留但去重：同一章节/同一句原文在多个窗口重复出现时只留一条，
 		// 并把引用合并，避免整集卡片出现重复条目。
-		for _, ch := range card.Chapters {
-			key := normalize(ch.Title)
-			if key == "" {
-				continue
-			}
-			// 只有同名且引用重叠的章节才视为同一条（同一窗口内容重复）；
-			// 同名但引用不重叠说明是节目不同位置的同名小节，必须分别保留。
-			duplicate := -1
-			for _, idx := range chapterIndex[key] {
-				if citationsOverlap(merged.Chapters[idx].Citations, ch.Citations) {
-					duplicate = idx
-					break
-				}
-			}
-			if duplicate >= 0 {
-				merged.Chapters[duplicate].Citations = appendUnique(merged.Chapters[duplicate].Citations, ch.Citations...)
-				continue
-			}
-			chapterIndex[key] = append(chapterIndex[key], len(merged.Chapters))
-			merged.Chapters = append(merged.Chapters, ch)
-		}
-		for _, q := range card.Quotes {
-			key := normalize(q.Text)
-			if key == "" {
-				continue
-			}
-			if idx, ok := quoteIndex[key]; ok {
-				merged.Quotes[idx].Citations = appendUnique(merged.Quotes[idx].Citations, q.Citations...)
-				continue
-			}
-			quoteIndex[key] = len(merged.Quotes)
-			merged.Quotes = append(merged.Quotes, q)
-		}
-		for _, m := range card.Mentions {
-			key := strings.ToLower(strings.TrimSpace(m.Name))
-			if key == "" {
-				continue
-			}
-			if idx, ok := mentionIndex[key]; ok {
-				merged.Mentions[idx].Citations = appendUnique(merged.Mentions[idx].Citations, m.Citations...)
-			} else {
-				mentionIndex[key] = len(merged.Mentions)
-				merged.Mentions = append(merged.Mentions, m)
-			}
-		}
+		mergeKnowledgeChapters(merged, card, chapterIndex)
+		mergeKnowledgeQuotes(merged, card, quoteIndex)
+		mergeKnowledgeMentions(merged, card, mentionIndex)
 		for _, q := range card.SuggestedQuestions {
 			q = strings.TrimSpace(q)
 			if q != "" && !seenQuestions[q] {
@@ -494,6 +452,60 @@ func mergeKnowledgeCards(cards []*KnowledgeCard) *KnowledgeCard {
 	}
 	merged.Summary = CitedText{Text: strings.Join(summaries, "\n\n"), Citations: citations}
 	return merged
+}
+
+func mergeKnowledgeChapters(merged, card *KnowledgeCard, chapterIndex map[string][]int) {
+	for _, ch := range card.Chapters {
+		key := normalize(ch.Title)
+		if key == "" {
+			continue
+		}
+		// 只有同名且引用重叠的章节才视为同一条（同一窗口内容重复）；
+		// 同名但引用不重叠说明是节目不同位置的同名小节，必须分别保留。
+		duplicate := -1
+		for _, idx := range chapterIndex[key] {
+			if citationsOverlap(merged.Chapters[idx].Citations, ch.Citations) {
+				duplicate = idx
+				break
+			}
+		}
+		if duplicate >= 0 {
+			merged.Chapters[duplicate].Citations = appendUnique(merged.Chapters[duplicate].Citations, ch.Citations...)
+			continue
+		}
+		chapterIndex[key] = append(chapterIndex[key], len(merged.Chapters))
+		merged.Chapters = append(merged.Chapters, ch)
+	}
+}
+
+func mergeKnowledgeQuotes(merged, card *KnowledgeCard, quoteIndex map[string]int) {
+	for _, q := range card.Quotes {
+		key := normalize(q.Text)
+		if key == "" {
+			continue
+		}
+		if idx, ok := quoteIndex[key]; ok {
+			merged.Quotes[idx].Citations = appendUnique(merged.Quotes[idx].Citations, q.Citations...)
+			continue
+		}
+		quoteIndex[key] = len(merged.Quotes)
+		merged.Quotes = append(merged.Quotes, q)
+	}
+}
+
+func mergeKnowledgeMentions(merged, card *KnowledgeCard, mentionIndex map[string]int) {
+	for _, m := range card.Mentions {
+		key := strings.ToLower(strings.TrimSpace(m.Name))
+		if key == "" {
+			continue
+		}
+		if idx, ok := mentionIndex[key]; ok {
+			merged.Mentions[idx].Citations = appendUnique(merged.Mentions[idx].Citations, m.Citations...)
+		} else {
+			mentionIndex[key] = len(merged.Mentions)
+			merged.Mentions = append(merged.Mentions, m)
+		}
+	}
 }
 
 // spreadPick 从有序候选中均匀抽取至多 max 项，保持原有顺序。

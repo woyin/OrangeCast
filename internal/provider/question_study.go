@@ -62,59 +62,18 @@ type QuestionStudyMessage struct {
 // QuestionStudyMessages Messages is the same serialization used for estimation and eventual transport.
 // Audit-only organization links never escape with an otherwise qualified scope.
 func QuestionStudyMessages(scope QuestionStudyScope) ([]QuestionStudyMessage, error) {
-	if scope.Version != QuestionStudyPromptVersion || scope.Question == nil || scope.Question.ID == "" || scope.Question.Revision < 1 || strings.TrimSpace(scope.OwnerInput) == "" || len(scope.OwnerInput) > 8192 || !utf8.ValidString(scope.OwnerInput) || len(scope.Materials) < 1 || len(scope.Materials) > 20 || len(scope.History) > 6 {
-		return nil, errors.New("invalid question study scope")
+	if err := validateQuestionStudyScope(scope); err != nil {
+		return nil, err
 	}
-	sources := map[string]bool{}
-	keys := map[string]bool{}
-	materialBytes := 0
-	historyBytes := 0
-	for _, m := range scope.Materials {
-		if m.Key == "" || keys[m.Key] || (m.Revision < 0 || (m.Kind != "keypoint" && m.Revision < 1)) || (m.Kind != "understanding" && (m.SourceID == "" || m.SourceType == "")) || m.ContentHash != QuestionStudyMaterialHash(m) || strings.TrimSpace(m.Content) == "" || !utf8.ValidString(m.Content) {
-			return nil, errors.New("invalid question study material")
-		}
-		if m.Kind != "understanding" {
-			switch m.SourceType {
-			case "episode", "upload", "document":
-			default:
-				return nil, errors.New("invalid question study source")
-			}
-		}
-		switch m.Kind {
-		case "original", "document", "source_note", "owner_reflection", "keypoint", "understanding":
-		default:
-			return nil, errors.New("invalid question study material kind")
-		}
-		if m.Kind != "owner_reflection" && m.Kind != "understanding" && (m.SnapshotID == "" || len(m.Segments) == 0) {
-			return nil, errors.New("missing question study evidence")
-		}
-		if m.Kind == "understanding" && (m.Understanding == nil || m.Understanding.Kind != "understanding" || m.Understanding.Version != m.Revision || m.Understanding.Content != m.Content || len(m.Segments) > 0 || m.SourceID != "" || m.SourceType != "") {
-			return nil, errors.New("invalid Owner understanding")
-		}
-		segmentIDs := map[string]bool{}
-		for _, segment := range m.Segments {
-			if segment.SegmentID == "" || segmentIDs[segment.SegmentID] || !utf8.ValidString(segment.Text) || strings.TrimSpace(segment.Text) == "" || segment.Position < 0 {
-				return nil, errors.New("invalid question study evidence")
-			}
-			segmentIDs[segment.SegmentID] = true
-		}
-		keys[m.Key] = true
-		if m.Kind != "understanding" {
-			sources[m.SourceType+":"+m.SourceID] = true
-		}
-		raw, err := json.Marshal(m)
-		if err != nil || len(raw) > 10*1024 {
-			return nil, errors.New("question study material capacity exceeded")
-		}
-		materialBytes += len(raw)
+	sourceCount, materialBytes, err := questionStudyMaterialSize(scope.Materials)
+	if err != nil {
+		return nil, err
 	}
-	for _, item := range scope.History {
-		historyBytes += len(item.OwnerInput) + len(item.AcceptedJSON)
-		if item.Ordinal < 1 || !json.Valid([]byte(item.AcceptedJSON)) {
-			return nil, errors.New("invalid accepted question study history")
-		}
+	historyBytes, err := questionStudyHistorySize(scope)
+	if err != nil {
+		return nil, err
 	}
-	if len(sources) > 8 || materialBytes > 40*1024 || historyBytes > 16*1024 {
+	if sourceCount > 8 || materialBytes > 40*1024 || historyBytes > 16*1024 {
 		return nil, errors.New("question study context capacity exceeded; start a new session")
 	}
 	question := *scope.Question
@@ -125,6 +84,84 @@ func QuestionStudyMessages(scope QuestionStudyScope) ([]QuestionStudyMessage, er
 		return nil, err
 	}
 	return []QuestionStudyMessage{{Role: "system", Content: QuestionStudySystem + "\n" + questionStudyOutputContract}, {Role: "user", Content: string(raw)}}, nil
+}
+
+func validateQuestionStudyScope(scope QuestionStudyScope) error {
+	if scope.Version != QuestionStudyPromptVersion || scope.Question == nil || scope.Question.ID == "" || scope.Question.Revision < 1 || strings.TrimSpace(scope.OwnerInput) == "" || len(scope.OwnerInput) > 8192 || !utf8.ValidString(scope.OwnerInput) || len(scope.Materials) < 1 || len(scope.Materials) > 20 || len(scope.History) > 6 {
+		return errors.New("invalid question study scope")
+	}
+	return nil
+}
+
+func questionStudyMaterialSize(materials []QuestionStudyMaterial) (sourceCount, materialBytes int, err error) {
+	sources := map[string]bool{}
+	keys := map[string]bool{}
+	for _, m := range materials {
+		if err := validateQuestionStudyMaterial(m, keys); err != nil {
+			return 0, 0, err
+		}
+		keys[m.Key] = true
+		if m.Kind != "understanding" {
+			sources[m.SourceType+":"+m.SourceID] = true
+		}
+		raw, err := json.Marshal(m)
+		if err != nil || len(raw) > 10*1024 {
+			return 0, 0, errors.New("question study material capacity exceeded")
+		}
+		materialBytes += len(raw)
+	}
+	return len(sources), materialBytes, nil
+}
+
+func validateQuestionStudyMaterial(m QuestionStudyMaterial, keys map[string]bool) error {
+	if m.Key == "" || keys[m.Key] || (m.Revision < 0 || (m.Kind != "keypoint" && m.Revision < 1)) || (m.Kind != "understanding" && (m.SourceID == "" || m.SourceType == "")) || m.ContentHash != QuestionStudyMaterialHash(m) || strings.TrimSpace(m.Content) == "" || !utf8.ValidString(m.Content) {
+		return errors.New("invalid question study material")
+	}
+	if m.Kind != "understanding" {
+		switch m.SourceType {
+		case "episode", "upload", "document":
+		default:
+			return errors.New("invalid question study source")
+		}
+	}
+	switch m.Kind {
+	case "original", "document", "source_note", "owner_reflection", "keypoint", "understanding":
+	default:
+		return errors.New("invalid question study material kind")
+	}
+	if m.Kind != "owner_reflection" && m.Kind != "understanding" && (m.SnapshotID == "" || len(m.Segments) == 0) {
+		return errors.New("missing question study evidence")
+	}
+	if m.Kind == "understanding" && !validQuestionStudyUnderstanding(m) {
+		return errors.New("invalid Owner understanding")
+	}
+	return validateQuestionStudyEvidence(m)
+}
+
+func validQuestionStudyUnderstanding(m QuestionStudyMaterial) bool {
+	return m.Understanding != nil && m.Understanding.Kind == "understanding" && m.Understanding.Version == m.Revision && m.Understanding.Content == m.Content && len(m.Segments) == 0 && m.SourceID == "" && m.SourceType == ""
+}
+
+func validateQuestionStudyEvidence(m QuestionStudyMaterial) error {
+	segmentIDs := map[string]bool{}
+	for _, segment := range m.Segments {
+		if segment.SegmentID == "" || segmentIDs[segment.SegmentID] || !utf8.ValidString(segment.Text) || strings.TrimSpace(segment.Text) == "" || segment.Position < 0 {
+			return errors.New("invalid question study evidence")
+		}
+		segmentIDs[segment.SegmentID] = true
+	}
+	return nil
+}
+
+func questionStudyHistorySize(scope QuestionStudyScope) (int, error) {
+	historyBytes := 0
+	for _, item := range scope.History {
+		historyBytes += len(item.OwnerInput) + len(item.AcceptedJSON)
+		if item.Ordinal < 1 || !json.Valid([]byte(item.AcceptedJSON)) {
+			return 0, errors.New("invalid accepted question study history")
+		}
+	}
+	return historyBytes, nil
 }
 
 // EstimateQuestionStudy 按实际序列化生成消息计算有界估计。

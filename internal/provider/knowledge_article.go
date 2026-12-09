@@ -458,47 +458,65 @@ func ValidateKnowledgeBlocks(title string, blocks []KnowledgeBlock, materials []
 		ids[m.ID] = m
 	}
 	for _, b := range blocks {
-		if strings.TrimSpace(b.Text) == "" || len(b.MaterialIDs) == 0 || len([]rune(b.Text)) > 10000 {
-			return fmt.Errorf("段落为空、过长或没有材料依据")
+		if err := validateKnowledgeBlock(b, ids); err != nil {
+			return err
 		}
-		if strings.Contains(b.Text, "](") || strings.Contains(b.Text, "https://") || strings.Contains(b.Text, "http://") {
-			return fmt.Errorf("正文不得编造链接，来源链接由程序生成")
-		}
-		if b.Kind != "source" && b.Kind != "reflection" && b.Kind != "synthesis" {
-			return fmt.Errorf("未知段落身份")
-		}
-		for _, quote := range b.Quotes {
-			m, ok := ids[quote.MaterialID]
-			used := false
-			for _, id := range b.MaterialIDs {
-				if id == quote.MaterialID {
-					used = true
-				}
-			}
-			if !ok || !used || (m.Kind == "owner_reflection" || m.Kind == "understanding") || strings.TrimSpace(quote.Text) == "" || !strings.Contains(b.Text, quote.Text) {
-				return fmt.Errorf("直接引语缺少来源身份或正文不含引语")
-			}
-			exact := false
-			for _, line := range strings.Split(m.Evidence, "\n") {
-				if end := strings.Index(line, "] "); end >= 0 && strings.Contains(line[end+2:], quote.Text) {
-					exact = true
-				}
-			}
-			if !exact {
-				return fmt.Errorf("直接引语未逐字匹配冻结原文")
-			}
-		}
+	}
+	return nil
+}
+
+func validateKnowledgeBlock(b KnowledgeBlock, ids map[string]KnowledgeMaterial) error {
+	if strings.TrimSpace(b.Text) == "" || len(b.MaterialIDs) == 0 || len([]rune(b.Text)) > 10000 {
+		return fmt.Errorf("段落为空、过长或没有材料依据")
+	}
+	if strings.Contains(b.Text, "](") || strings.Contains(b.Text, "https://") || strings.Contains(b.Text, "http://") {
+		return fmt.Errorf("正文不得编造链接，来源链接由程序生成")
+	}
+	if b.Kind != "source" && b.Kind != "reflection" && b.Kind != "synthesis" {
+		return fmt.Errorf("未知段落身份")
+	}
+	if err := validateKnowledgeBlockQuotes(b, ids); err != nil {
+		return err
+	}
+	return validateKnowledgeBlockMaterials(b, ids)
+}
+
+func validateKnowledgeBlockQuotes(b KnowledgeBlock, ids map[string]KnowledgeMaterial) error {
+	for _, quote := range b.Quotes {
+		m, ok := ids[quote.MaterialID]
+		used := false
 		for _, id := range b.MaterialIDs {
-			m, ok := ids[id]
-			if !ok {
-				return fmt.Errorf("文章引用了未发送的材料")
+			if id == quote.MaterialID {
+				used = true
 			}
-			if b.Kind == "source" && (m.Kind == "owner_reflection" || m.Kind == "understanding" || len(m.Citations) == 0 || m.Evidence == "") {
-				return fmt.Errorf("来源段落缺少证据或使用了个人反思")
+		}
+		if !ok || !used || (m.Kind == "owner_reflection" || m.Kind == "understanding") || strings.TrimSpace(quote.Text) == "" || !strings.Contains(b.Text, quote.Text) {
+			return fmt.Errorf("直接引语缺少来源身份或正文不含引语")
+		}
+		exact := false
+		for _, line := range strings.Split(m.Evidence, "\n") {
+			if end := strings.Index(line, "] "); end >= 0 && strings.Contains(line[end+2:], quote.Text) {
+				exact = true
 			}
-			if b.Kind == "reflection" && m.Kind != "owner_reflection" && m.Kind != "understanding" {
-				return fmt.Errorf("个人理解段落使用了来源观点")
-			}
+		}
+		if !exact {
+			return fmt.Errorf("直接引语未逐字匹配冻结原文")
+		}
+	}
+	return nil
+}
+
+func validateKnowledgeBlockMaterials(b KnowledgeBlock, ids map[string]KnowledgeMaterial) error {
+	for _, id := range b.MaterialIDs {
+		m, ok := ids[id]
+		if !ok {
+			return fmt.Errorf("文章引用了未发送的材料")
+		}
+		if b.Kind == "source" && (m.Kind == "owner_reflection" || m.Kind == "understanding" || len(m.Citations) == 0 || m.Evidence == "") {
+			return fmt.Errorf("来源段落缺少证据或使用了个人反思")
+		}
+		if b.Kind == "reflection" && m.Kind != "owner_reflection" && m.Kind != "understanding" {
+			return fmt.Errorf("个人理解段落使用了来源观点")
 		}
 	}
 	return nil
@@ -521,115 +539,145 @@ func ValidateKnowledgeResult(req KnowledgeArticleRequest, result *KnowledgeArtic
 	if result == nil {
 		return fmt.Errorf("模型返回空结果")
 	}
-	for i := range result.Topics {
-		result.Topics[i].MaterialVersions = map[string]int{}
-		for _, id := range result.Topics[i].MaterialIDs {
-			for _, m := range req.Materials {
-				if m.ID == id {
-					result.Topics[i].MaterialVersions[id] = m.Version
-				}
-			}
-		}
-		t := result.Topics[i]
-		if t.FollowUpID != "" {
-			found := false
-			for _, h := range req.History {
-				if h.ArticleID == t.FollowUpID {
-					found = true
-				}
-			}
-			if !found {
-				return fmt.Errorf("续篇未关联真实历史文章")
-			}
-		}
+	if err := prepareKnowledgeResultTopics(req, result); err != nil {
+		return err
 	}
 	switch req.Stage {
 	case "weekly_review":
-		if len(result.Questions) > 5 {
-			return fmt.Errorf("回顾问题超过5个")
-		}
-		ids := map[string]bool{}
-		for _, m := range req.Materials {
-			ids[m.ID] = true
-		}
-		seen := map[string]bool{}
-		for _, q := range result.Questions {
-			if strings.TrimSpace(q.Question) == "" || strings.TrimSpace(q.AnswerBasis) == "" || len(q.MaterialIDs) == 0 || len([]rune(q.Question)) > 2000 || len([]rune(q.AnswerBasis)) > 4000 || seen[q.Question] {
-				return fmt.Errorf("解释问题缺少依据、重复或过长")
-			}
-			seen[q.Question] = true
-			refs := map[string]bool{}
-			for _, id := range q.MaterialIDs {
-				if !ids[id] || refs[id] {
-					return fmt.Errorf("解释问题引用未知或重复材料")
-				}
-				refs[id] = true
-			}
-		}
-		if len(result.Questions) == 0 && strings.TrimSpace(result.Reason) == "" {
-			return fmt.Errorf("无解释问题时须说明材料缺口")
-		}
-		return nil
+		return validateKnowledgeWeeklyReview(req, result)
 	case "select":
-		if req.DiscoveryBatchID != "" && len(result.Topics) == 1 {
-			t := result.Topics[0]
-			// Omitted unselected candidates are explicitly marked as unexplained,
-			// never attributed to a model judgment or counted as supporting evidence.
-			used := map[string]bool{}
-			for _, id := range t.MaterialIDs {
-				used[id] = true
-			}
-			reported := map[string]bool{}
-			for _, c := range t.Selection {
-				reported[c.MaterialID] = true
-			}
-			for _, m := range req.Materials {
-				if !used[m.ID] && !reported[m.ID] {
-					t.Selection = append(t.Selection, KnowledgeSelection{MaterialID: m.ID, Role: "complement", Selected: false, Reason: "模型未采用此候选，未提供进一步判断（程序记录）"})
-				}
-			}
-			result.Topics[0] = t
-			selected := map[string]bool{}
-			for _, id := range t.MaterialIDs {
-				selected[id] = true
-			}
-			seen := map[string]bool{}
-			for _, c := range t.Selection {
-				if seen[c.MaterialID] || c.Selected != selected[c.MaterialID] {
-					return fmt.Errorf("选材记录重复或与采用材料不一致")
-				}
-				seen[c.MaterialID] = true
-			}
-			if len(seen) != len(req.Materials) {
-				return fmt.Errorf("选材必须说明每项候选的采用或舍弃理由")
-			}
-		}
-		if len(result.Topics) > 1 {
-			return fmt.Errorf("选材阶段只处理一个方向")
-		}
-		return ValidateKnowledgeTopics(result.Topics, req.Materials)
+		return validateKnowledgeSelection(req, result)
 	case "discover":
 		return ValidateKnowledgeTopics(result.Topics, req.Materials)
 	case "write", "revise":
-		if err := ValidateKnowledgeBlocks(result.Title, result.Blocks, req.Materials); err != nil {
-			return err
-		}
-		if req.Topic == nil {
-			return fmt.Errorf("写作缺少冻结选题")
-		}
-		candidate := *req.Topic
-		candidate.Title = result.Title
-		for _, h := range req.History {
-			if KnowledgeTopicDuplicate(candidate, h) {
-				return fmt.Errorf("生成文章与已有文章标题或主旨重复")
-			}
-		}
+		return validateKnowledgeWriting(req, result)
 	case "review", "review_final":
-		if result.Passed == nil || (*result.Passed && len(result.Issues) > 0) || (!*result.Passed && len(result.Issues) == 0) {
-			return fmt.Errorf("审校结论缺失或与问题不一致")
-		}
+		return validateKnowledgeReview(result)
 	default:
 		return fmt.Errorf("未知自动文章阶段")
+	}
+}
+
+func validateKnowledgeReview(result *KnowledgeArticleResult) error {
+	if result.Passed == nil || (*result.Passed && len(result.Issues) > 0) || (!*result.Passed && len(result.Issues) == 0) {
+		return fmt.Errorf("审校结论缺失或与问题不一致")
+	}
+	return nil
+}
+
+func prepareKnowledgeResultTopics(req KnowledgeArticleRequest, result *KnowledgeArticleResult) error {
+	versions := make(map[string]int, len(req.Materials))
+	for _, material := range req.Materials {
+		versions[material.ID] = material.Version
+	}
+	history := make(map[string]bool, len(req.History))
+	for _, article := range req.History {
+		history[article.ArticleID] = true
+	}
+	for i := range result.Topics {
+		topic := &result.Topics[i]
+		topic.MaterialVersions = map[string]int{}
+		for _, id := range topic.MaterialIDs {
+			if version, ok := versions[id]; ok {
+				topic.MaterialVersions[id] = version
+			}
+		}
+		if topic.FollowUpID != "" && !history[topic.FollowUpID] {
+			return fmt.Errorf("续篇未关联真实历史文章")
+		}
+	}
+	return nil
+}
+
+func validateKnowledgeWeeklyReview(req KnowledgeArticleRequest, result *KnowledgeArticleResult) error {
+	if len(result.Questions) > 5 {
+		return fmt.Errorf("回顾问题超过5个")
+	}
+	ids := map[string]bool{}
+	for _, m := range req.Materials {
+		ids[m.ID] = true
+	}
+	seen := map[string]bool{}
+	for _, q := range result.Questions {
+		if strings.TrimSpace(q.Question) == "" || strings.TrimSpace(q.AnswerBasis) == "" || len(q.MaterialIDs) == 0 || len([]rune(q.Question)) > 2000 || len([]rune(q.AnswerBasis)) > 4000 || seen[q.Question] {
+			return fmt.Errorf("解释问题缺少依据、重复或过长")
+		}
+		seen[q.Question] = true
+		if err := validateKnowledgeReviewReferences(q.MaterialIDs, ids); err != nil {
+			return err
+		}
+	}
+	if len(result.Questions) == 0 && strings.TrimSpace(result.Reason) == "" {
+		return fmt.Errorf("无解释问题时须说明材料缺口")
+	}
+	return nil
+}
+
+func validateKnowledgeReviewReferences(materialIDs []string, ids map[string]bool) error {
+	refs := map[string]bool{}
+	for _, id := range materialIDs {
+		if !ids[id] || refs[id] {
+			return fmt.Errorf("解释问题引用未知或重复材料")
+		}
+		refs[id] = true
+	}
+	return nil
+}
+
+func validateKnowledgeSelection(req KnowledgeArticleRequest, result *KnowledgeArticleResult) error {
+	if req.DiscoveryBatchID != "" && len(result.Topics) == 1 {
+		if err := validateKnowledgeDiscoverySelection(req, &result.Topics[0]); err != nil {
+			return err
+		}
+	}
+	if len(result.Topics) > 1 {
+		return fmt.Errorf("选材阶段只处理一个方向")
+	}
+	return ValidateKnowledgeTopics(result.Topics, req.Materials)
+}
+
+func validateKnowledgeDiscoverySelection(req KnowledgeArticleRequest, t *KnowledgeTopic) error {
+	// Omitted unselected candidates are explicitly marked as unexplained,
+	// never attributed to a model judgment or counted as supporting evidence.
+	selected := map[string]bool{}
+	for _, id := range t.MaterialIDs {
+		selected[id] = true
+	}
+	reported := map[string]bool{}
+	for _, c := range t.Selection {
+		reported[c.MaterialID] = true
+	}
+	for _, m := range req.Materials {
+		if !selected[m.ID] && !reported[m.ID] {
+			t.Selection = append(t.Selection, KnowledgeSelection{MaterialID: m.ID, Role: "complement", Selected: false, Reason: "模型未采用此候选，未提供进一步判断（程序记录）"})
+		}
+	}
+	seen := map[string]bool{}
+	for _, c := range t.Selection {
+		if seen[c.MaterialID] || c.Selected != selected[c.MaterialID] {
+			return fmt.Errorf("选材记录重复或与采用材料不一致")
+		}
+		seen[c.MaterialID] = true
+	}
+	if len(seen) != len(req.Materials) {
+		return fmt.Errorf("选材必须说明每项候选的采用或舍弃理由")
+	}
+	return nil
+}
+
+func validateKnowledgeWriting(req KnowledgeArticleRequest, result *KnowledgeArticleResult) error {
+	if err := ValidateKnowledgeBlocks(result.Title, result.Blocks, req.Materials); err != nil {
+		return err
+	}
+	if req.Topic == nil {
+		return fmt.Errorf("写作缺少冻结选题")
+	}
+	candidate := *req.Topic
+	candidate.Title = result.Title
+	for _, h := range req.History {
+		if KnowledgeTopicDuplicate(candidate, h) {
+			return fmt.Errorf("生成文章与已有文章标题或主旨重复")
+		}
 	}
 	return nil
 }

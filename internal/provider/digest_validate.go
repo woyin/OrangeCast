@@ -69,15 +69,7 @@ func ValidateDigestBlocks(in DigestValidationInput) []DigestValidationIssue {
 	for i, b := range in.Blocks {
 		switch b.Type {
 		case DigestBlockParaphraseStr:
-			if len(b.Citations) == 0 {
-				issues = append(issues, DigestValidationIssue{i, "citation", "转述块必须挂 Citation"})
-				continue
-			}
-			for _, c := range b.Citations {
-				if _, ok := in.Segments[c]; !ok {
-					issues = append(issues, DigestValidationIssue{i, "citation", fmt.Sprintf("转述块引用了不存在的本集 Segment %q", c)})
-				}
-			}
+			issues = validateDigestParaphrase(issues, i, b, in)
 		case DigestBlockAIExpansionStr:
 			if !strings.Contains(b.Text, aiExpansionLabel) {
 				issues = append(issues, DigestValidationIssue{i, "label", "AI 展开块必须带标注文本"})
@@ -96,37 +88,59 @@ func ValidateDigestBlocks(in DigestValidationInput) []DigestValidationIssue {
 				issues = append(issues, DigestValidationIssue{i, "note-fidelity", "笔记块只许重排，不许改写 Owner 原文"})
 			}
 		case DigestBlockCitedFactStr:
-			if b.TargetSourceID == "" {
-				issues = append(issues, DigestValidationIssue{i, "citation", "引用事实块必须指向落源 Document"})
-				continue
-			}
-			segs, ok := in.DocumentSegments[b.TargetSourceID]
-			if !ok {
-				issues = append(issues, DigestValidationIssue{i, "citation", fmt.Sprintf("引用事实块指向未沉淀的目标 %q", b.TargetSourceID)})
-				continue
-			}
-			if len(b.Citations) == 0 {
-				issues = append(issues, DigestValidationIssue{i, "citation", "引用事实块必须挂 Citation"})
-				continue
-			}
-			segMap := make(map[string]Segment, len(segs))
-			for _, s := range segs {
-				segMap[s.ID] = s
-			}
-			for _, c := range b.Citations {
-				if _, ok := segMap[c]; !ok {
-					issues = append(issues, DigestValidationIssue{i, "citation", fmt.Sprintf("引用事实块引用了目标 Document 不存在的 Segment %q", c)})
-				}
-			}
+			issues = validateDigestCitedFact(issues, i, b, in)
 		default:
 			issues = append(issues, DigestValidationIssue{i, "identity", fmt.Sprintf("未知块类型 %q 不得进入正文", b.Type)})
 		}
-		// 规则 3：直接引语（转述/引用事实块内引号包裹的原文摘录）长度上限。
-		if in.QuoteMaxChars > 0 && (b.Type == DigestBlockParaphraseStr || b.Type == DigestBlockCitedFactStr) {
-			for _, q := range quotedSpans(b.Text) {
-				if len([]rune(q)) > in.QuoteMaxChars {
-					issues = append(issues, DigestValidationIssue{i, "quote-length", fmt.Sprintf("直接引语超过 %d 字上限（%d 字），应截断为转述", in.QuoteMaxChars, len([]rune(q)))})
-				}
+	}
+	return issues
+}
+
+func validateDigestParaphrase(issues []DigestValidationIssue, i int, b DigestBlockDraft, in DigestValidationInput) []DigestValidationIssue {
+	if len(b.Citations) == 0 {
+		issues = append(issues, DigestValidationIssue{i, "citation", "转述块必须挂 Citation"})
+		return issues
+	}
+	for _, c := range b.Citations {
+		if _, ok := in.Segments[c]; !ok {
+			issues = append(issues, DigestValidationIssue{i, "citation", fmt.Sprintf("转述块引用了不存在的本集 Segment %q", c)})
+		}
+	}
+	return validateDigestQuoteLength(issues, i, b.Text, in.QuoteMaxChars)
+}
+
+func validateDigestCitedFact(issues []DigestValidationIssue, i int, b DigestBlockDraft, in DigestValidationInput) []DigestValidationIssue {
+	if b.TargetSourceID == "" {
+		issues = append(issues, DigestValidationIssue{i, "citation", "引用事实块必须指向落源 Document"})
+		return issues
+	}
+	segs, ok := in.DocumentSegments[b.TargetSourceID]
+	if !ok {
+		issues = append(issues, DigestValidationIssue{i, "citation", fmt.Sprintf("引用事实块指向未沉淀的目标 %q", b.TargetSourceID)})
+		return issues
+	}
+	if len(b.Citations) == 0 {
+		issues = append(issues, DigestValidationIssue{i, "citation", "引用事实块必须挂 Citation"})
+		return issues
+	}
+	segMap := make(map[string]Segment, len(segs))
+	for _, s := range segs {
+		segMap[s.ID] = s
+	}
+	for _, c := range b.Citations {
+		if _, ok := segMap[c]; !ok {
+			issues = append(issues, DigestValidationIssue{i, "citation", fmt.Sprintf("引用事实块引用了目标 Document 不存在的 Segment %q", c)})
+		}
+	}
+	return validateDigestQuoteLength(issues, i, b.Text, in.QuoteMaxChars)
+}
+
+func validateDigestQuoteLength(issues []DigestValidationIssue, i int, text string, maxChars int) []DigestValidationIssue {
+	// 规则 3：直接引语（转述/引用事实块内引号包裹的原文摘录）长度上限。
+	if maxChars > 0 {
+		for _, q := range quotedSpans(text) {
+			if len([]rune(q)) > maxChars {
+				issues = append(issues, DigestValidationIssue{i, "quote-length", fmt.Sprintf("直接引语超过 %d 字上限（%d 字），应截断为转述", maxChars, len([]rune(q)))})
 			}
 		}
 	}
