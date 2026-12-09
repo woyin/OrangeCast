@@ -1,0 +1,23 @@
+# docker compose -f docker-compose.yml -f docker-compose.local-whisper.yml up -d
+# 设置 → Provider 配置 → OpenAI：Base URL 填 http://whisper:8000/v1，API Key 填 local-whisper。
+# 设置 → 任务模型 → 转录：Provider 选 OpenAI，Model 填 Whisper 服务返回的模型 ID。
+services:
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cpu
+    # NVIDIA GPU：可改用 fedirz/faster-whisper-server:latest-cuda 并配置 gpus: all。
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      HF_HOME: /whisper-cache
+    volumes:
+      - whisper-cache:/whisper-cache
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  whisper-cache:
