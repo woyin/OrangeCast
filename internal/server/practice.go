@@ -65,7 +65,7 @@ func (srv *Server) handlePracticeQuestions(w http.ResponseWriter, r *http.Reques
 		"Questions": views, "Sources": sources, "FilterID": filterID, "FilterType": string(filterType),
 		"Generated": r.URL.Query().Get("generated"), "Skipped": r.URL.Query().Get("skipped"),
 		"Enrolled": r.URL.Query().Get("enrolled"),
-		"CSRF": auth.CSRFValue(r),
+		"CSRF":     auth.CSRFValue(r),
 	})
 }
 

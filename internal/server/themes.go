@@ -62,100 +62,122 @@ func (srv *Server) handleThemes(w http.ResponseWriter, r *http.Request) {
 	if profileID == "" && len(profiles) > 0 {
 		profileID = profiles[0].ID
 	}
-	if profileID != "" {
-		profile, err := srv.store.GetEditorialProfile(r.Context(), profileID)
-		if err != nil {
-			if err == store.ErrNotFound {
-				http.NotFound(w, r)
-				return
-			}
-			http.Error(w, "加载编辑画像失败", http.StatusInternalServerError)
-			return
-		}
-		themes, err := srv.store.ListThemes(r.Context(), profile.ID)
-		if err != nil {
-			http.Error(w, "加载主题失败", http.StatusInternalServerError)
-			return
-		}
-		views := make([]themePageView, 0, len(themes))
-		for _, theme := range themes {
-			view := themePageView{ID: theme.ID, Name: theme.Name, Description: theme.Description, Status: theme.Status}
-			relations, err := srv.store.ListThemeKeyPoints(r.Context(), theme.ID)
-			if err != nil {
-				http.Error(w, "加载主题材料失败", http.StatusInternalServerError)
-				return
-			}
-			sources := map[string]bool{}
-			sourceOptions := map[string]*themeSourceOption{}
-			for _, relation := range relations {
-				material := themeMaterialView{KeyPointID: relation.KeyPointID, Relationship: relation.Relationship}
-				keyPoint, keyPointErr := srv.store.GetKeyPoint(r.Context(), relation.KeyPointID)
-				if keyPointErr != nil {
-					material.Missing = true
-					view.Materials = append(view.Materials, material)
-					continue
-				}
-				material.SourceTitle = keyPoint.SourceTitle
-				material.SourceID = keyPoint.SourceID
-				material.Content = keyPoint.Content
-				sourceKey := string(keyPoint.SourceType) + "|" + keyPoint.SourceID
-				sources[sourceKey] = true
-				if keyPoint.SourceType == models.SourceEpisode {
-					if option := sourceOptions[sourceKey]; option == nil {
-						sourceOptions[sourceKey] = &themeSourceOption{ID: keyPoint.SourceID, SourceType: keyPoint.SourceType, Title: keyPoint.SourceTitle, MaterialCount: 1}
-					} else {
-						option.MaterialCount++
-					}
-				}
-				view.Materials = append(view.Materials, material)
-			}
-			view.MaterialCount = len(view.Materials)
-			view.SourceCount = len(sources)
-			for _, option := range sourceOptions {
-				view.DeepReadSources = append(view.DeepReadSources, *option)
-			}
-			sort.Slice(view.DeepReadSources, func(i, j int) bool { return view.DeepReadSources[i].Title < view.DeepReadSources[j].Title })
-			view.Ready = theme.Status == "confirmed" && view.SourceCount >= 2
-			views = append(views, view)
-		}
-		var keyPoints []*store.KeyPointRow
-		if requestedPoint != "" {
-			point, err := srv.store.GetKeyPoint(r.Context(), requestedPoint)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				http.Error(w, "加载所选素材失败", http.StatusInternalServerError)
-				return
-			}
-			if point != nil {
-				keyPoints = []*store.KeyPointRow{point}
-			}
-		} else {
-			keyPoints, _, err = srv.store.ListKeyPointsFiltered(r.Context(), store.KeyPointFilter{}, 1, 500)
-			if err != nil {
-				http.Error(w, "加载 KeyPoint 选项失败", http.StatusInternalServerError)
-				return
-			}
-		}
-		// SourceScope is no longer a creative-use gate. Archived Sources are
-		// still rejected by AddKeyPointToTheme when the Owner chooses one.
-		options := make([]themeKeyPointOption, 0, len(keyPoints))
-		for _, keyPoint := range keyPoints {
-			if keyPoint.QualityStatus != models.KeyPointReady && keyPoint.QualityStatus != models.KeyPointOwnerConfirmed || keyPoint.StaleAt != "" {
-				continue
-			}
-			eligible, eligibilityErr := srv.store.IsKeyPointEligibleForProfile(r.Context(), profile.ID, keyPoint.ID)
-			if eligibilityErr != nil || !eligible {
-				continue
-			}
-			options = append(options, themeKeyPointOption{ID: keyPoint.ID, SourceTitle: keyPoint.SourceTitle, Content: keyPoint.Content})
-		}
-		data["Profile"] = profile
-		data["Themes"] = themes
-		data["ThemeViews"] = views
-		data["KeyPointOptions"] = options
+	if profileID != "" && !srv.loadThemeProfile(w, r, profileID, requestedPoint, data) {
+		return
 	}
 	if err := srv.tmpl.Render(w, "themes.html", data); err != nil {
 		http.Error(w, "渲染主题失败", http.StatusInternalServerError)
 	}
+}
+
+func (srv *Server) loadThemeProfile(w http.ResponseWriter, r *http.Request, profileID, requestedPoint string, data map[string]any) bool {
+	profile, err := srv.store.GetEditorialProfile(r.Context(), profileID)
+	if err != nil {
+		if err == store.ErrNotFound {
+			http.NotFound(w, r)
+			return false
+		}
+		http.Error(w, "加载编辑画像失败", http.StatusInternalServerError)
+		return false
+	}
+	themes, err := srv.store.ListThemes(r.Context(), profile.ID)
+	if err != nil {
+		http.Error(w, "加载主题失败", http.StatusInternalServerError)
+		return false
+	}
+	views := make([]themePageView, 0, len(themes))
+	for _, theme := range themes {
+		view, err := srv.themeView(r.Context(), theme)
+		if err != nil {
+			http.Error(w, "加载主题材料失败", http.StatusInternalServerError)
+			return false
+		}
+		views = append(views, view)
+	}
+	options, ok := srv.themeKeyPointOptions(w, r, profile.ID, requestedPoint)
+	if !ok {
+		return false
+	}
+	data["Profile"] = profile
+	data["Themes"] = themes
+	data["ThemeViews"] = views
+	data["KeyPointOptions"] = options
+	return true
+}
+
+func (srv *Server) themeView(ctx context.Context, theme *models.Theme) (themePageView, error) {
+	view := themePageView{ID: theme.ID, Name: theme.Name, Description: theme.Description, Status: theme.Status}
+	relations, err := srv.store.ListThemeKeyPoints(ctx, theme.ID)
+	if err != nil {
+		return themePageView{}, err
+	}
+	sources := map[string]bool{}
+	sourceOptions := map[string]*themeSourceOption{}
+	for _, relation := range relations {
+		material := themeMaterialView{KeyPointID: relation.KeyPointID, Relationship: relation.Relationship}
+		keyPoint, keyPointErr := srv.store.GetKeyPoint(ctx, relation.KeyPointID)
+		if keyPointErr != nil {
+			material.Missing = true
+			view.Materials = append(view.Materials, material)
+			continue
+		}
+		material.SourceTitle = keyPoint.SourceTitle
+		material.SourceID = keyPoint.SourceID
+		material.Content = keyPoint.Content
+		sourceKey := string(keyPoint.SourceType) + "|" + keyPoint.SourceID
+		sources[sourceKey] = true
+		if keyPoint.SourceType == models.SourceEpisode {
+			if option := sourceOptions[sourceKey]; option == nil {
+				sourceOptions[sourceKey] = &themeSourceOption{ID: keyPoint.SourceID, SourceType: keyPoint.SourceType, Title: keyPoint.SourceTitle, MaterialCount: 1}
+			} else {
+				option.MaterialCount++
+			}
+		}
+		view.Materials = append(view.Materials, material)
+	}
+	view.MaterialCount = len(view.Materials)
+	view.SourceCount = len(sources)
+	for _, option := range sourceOptions {
+		view.DeepReadSources = append(view.DeepReadSources, *option)
+	}
+	sort.Slice(view.DeepReadSources, func(i, j int) bool { return view.DeepReadSources[i].Title < view.DeepReadSources[j].Title })
+	view.Ready = theme.Status == "confirmed" && view.SourceCount >= 2
+	return view, nil
+}
+
+func (srv *Server) themeKeyPointOptions(w http.ResponseWriter, r *http.Request, profileID, requestedPoint string) ([]themeKeyPointOption, bool) {
+	var keyPoints []*store.KeyPointRow
+	if requestedPoint != "" {
+		point, err := srv.store.GetKeyPoint(r.Context(), requestedPoint)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			http.Error(w, "加载所选素材失败", http.StatusInternalServerError)
+			return nil, false
+		}
+		if point != nil {
+			keyPoints = []*store.KeyPointRow{point}
+		}
+	} else {
+		var err error
+		keyPoints, _, err = srv.store.ListKeyPointsFiltered(r.Context(), store.KeyPointFilter{}, 1, 500)
+		if err != nil {
+			http.Error(w, "加载 KeyPoint 选项失败", http.StatusInternalServerError)
+			return nil, false
+		}
+	}
+	// SourceScope is no longer a creative-use gate. Archived Sources are
+	// still rejected by AddKeyPointToTheme when the Owner chooses one.
+	options := make([]themeKeyPointOption, 0, len(keyPoints))
+	for _, keyPoint := range keyPoints {
+		if keyPoint.QualityStatus != models.KeyPointReady && keyPoint.QualityStatus != models.KeyPointOwnerConfirmed || keyPoint.StaleAt != "" {
+			continue
+		}
+		eligible, eligibilityErr := srv.store.IsKeyPointEligibleForProfile(r.Context(), profileID, keyPoint.ID)
+		if eligibilityErr != nil || !eligible {
+			continue
+		}
+		options = append(options, themeKeyPointOption{ID: keyPoint.ID, SourceTitle: keyPoint.SourceTitle, Content: keyPoint.Content})
+	}
+	return options, true
 }
 
 // handleScoutRun asks Scout for up to the target number of distinct candidates.
@@ -255,49 +277,11 @@ func (srv *Server) scoutRequestWithOptions(ctx context.Context, profile *models.
 		if theme.Status != "confirmed" || options.ThemeID != "" && theme.ID != options.ThemeID {
 			continue
 		}
-		relations, err := srv.store.ListThemeKeyPoints(ctx, theme.ID)
+		scoutTheme, sources, err := srv.scoutThemeMaterials(ctx, profile.ID, providerName, options.SourceID, theme)
 		if err != nil {
 			return provider.ScoutRequest{}, err
 		}
-		scoutTheme := provider.ScoutTheme{ID: theme.ID, Name: theme.Name, Description: theme.Description}
-		sources := map[string]bool{}
-		for _, relation := range relations {
-			keyPoint, err := srv.store.GetKeyPoint(ctx, relation.KeyPointID)
-			if err != nil {
-				return provider.ScoutRequest{}, err
-			}
-			if keyPoint.QualityStatus != models.KeyPointReady && keyPoint.QualityStatus != models.KeyPointOwnerConfirmed || keyPoint.StaleAt != "" {
-				return provider.ScoutRequest{}, fmt.Errorf("Theme %q 包含尚未通过学习质量闸门的 KeyPoint", theme.Name)
-			}
-			eligible, eligibilityErr := srv.store.IsKeyPointEligibleForProfile(ctx, profile.ID, keyPoint.ID)
-			if eligibilityErr != nil || !eligible {
-				return provider.ScoutRequest{}, fmt.Errorf("Theme %q 包含已被当前画像排除的 KeyPoint", theme.Name)
-			}
-			if mode == provider.ScoutModeCrossEpisode && keyPoint.SourceType != models.SourceEpisode {
-				continue
-			}
-			if mode == provider.ScoutModeDeepRead && keyPoint.SourceType != models.SourceEpisode {
-				continue
-			}
-			if options.SourceID != "" && keyPoint.SourceID != options.SourceID {
-				continue
-			}
-			usable, err := srv.store.CanUseSourceForPublication(ctx, profile.ID, keyPoint.SourceType, keyPoint.SourceID)
-			if err != nil || !usable {
-				return provider.ScoutRequest{}, fmt.Errorf("Theme %q 包含不可用素材", theme.Name)
-			}
-			external, err := srv.store.CanSendSourceToProvider(ctx, keyPoint.SourceType, keyPoint.SourceID, providerName)
-			if err != nil || !external {
-				return provider.ScoutRequest{}, fmt.Errorf("Theme %q 包含不可发送给 Scout 的素材", theme.Name)
-			}
-			var citations []string
-			if err := json.Unmarshal([]byte(keyPoint.CitationsJSON), &citations); err != nil || len(citations) == 0 {
-				return provider.ScoutRequest{}, fmt.Errorf("Theme %q 包含无 Citation KeyPoint", theme.Name)
-			}
-			scoutTheme.Materials = append(scoutTheme.Materials, provider.ArticleMaterial{KeyPointID: keyPoint.ID, SourceID: keyPoint.SourceID, SourceTitle: keyPoint.SourceTitle, Content: keyPoint.Content, Description: keyPoint.Description, Citations: citations})
-			sources[string(keyPoint.SourceType)+"|"+keyPoint.SourceID] = true
-		}
-		if mode == provider.ScoutModeDeepRead && len(sources) >= 1 || mode == provider.ScoutModeCrossEpisode && len(sources) >= 2 {
+		if scoutThemeHasEnoughSources(mode, sources) {
 			request.Themes = append(request.Themes, scoutTheme)
 		}
 	}
@@ -308,6 +292,63 @@ func (srv *Server) scoutRequestWithOptions(ctx context.Context, profile *models.
 		return provider.ScoutRequest{}, fmt.Errorf("需要至少一个含两个 Episode 的确认 Theme")
 	}
 	return request, nil
+}
+
+func scoutThemeHasEnoughSources(mode string, sources int) bool {
+	return mode == provider.ScoutModeDeepRead && sources >= 1 || mode == provider.ScoutModeCrossEpisode && sources >= 2
+}
+
+func (srv *Server) scoutThemeMaterials(ctx context.Context, profileID, providerName, sourceID string, theme *models.Theme) (provider.ScoutTheme, int, error) {
+	relations, err := srv.store.ListThemeKeyPoints(ctx, theme.ID)
+	if err != nil {
+		return provider.ScoutTheme{}, 0, err
+	}
+	scoutTheme := provider.ScoutTheme{ID: theme.ID, Name: theme.Name, Description: theme.Description}
+	sources := map[string]bool{}
+	for _, relation := range relations {
+		material, err := srv.scoutThemeMaterial(ctx, profileID, providerName, sourceID, theme.Name, relation.KeyPointID)
+		if err != nil {
+			return provider.ScoutTheme{}, 0, err
+		}
+		if material != nil {
+			scoutTheme.Materials = append(scoutTheme.Materials, *material)
+			sources[material.SourceID] = true
+		}
+	}
+	return scoutTheme, len(sources), nil
+}
+
+func (srv *Server) scoutThemeMaterial(ctx context.Context, profileID, providerName, sourceID, themeName, keyPointID string) (*provider.ArticleMaterial, error) {
+	keyPoint, err := srv.store.GetKeyPoint(ctx, keyPointID)
+	if err != nil {
+		return nil, err
+	}
+	if !isDiscoveryKeyPointReady(keyPoint) {
+		return nil, fmt.Errorf("Theme %q 包含尚未通过学习质量闸门的 KeyPoint", themeName)
+	}
+	eligible, eligibilityErr := srv.store.IsKeyPointEligibleForProfile(ctx, profileID, keyPoint.ID)
+	if eligibilityErr != nil || !eligible {
+		return nil, fmt.Errorf("Theme %q 包含已被当前画像排除的 KeyPoint", themeName)
+	}
+	if keyPoint.SourceType != models.SourceEpisode {
+		return nil, nil
+	}
+	if sourceID != "" && keyPoint.SourceID != sourceID {
+		return nil, nil
+	}
+	usable, err := srv.store.CanUseSourceForPublication(ctx, profileID, keyPoint.SourceType, keyPoint.SourceID)
+	if err != nil || !usable {
+		return nil, fmt.Errorf("Theme %q 包含不可用素材", themeName)
+	}
+	external, err := srv.store.CanSendSourceToProvider(ctx, keyPoint.SourceType, keyPoint.SourceID, providerName)
+	if err != nil || !external {
+		return nil, fmt.Errorf("Theme %q 包含不可发送给 Scout 的素材", themeName)
+	}
+	var citations []string
+	if err := json.Unmarshal([]byte(keyPoint.CitationsJSON), &citations); err != nil || len(citations) == 0 {
+		return nil, fmt.Errorf("Theme %q 包含无 Citation KeyPoint", themeName)
+	}
+	return &provider.ArticleMaterial{KeyPointID: keyPoint.ID, SourceID: keyPoint.SourceID, SourceTitle: keyPoint.SourceTitle, Content: keyPoint.Content, Description: keyPoint.Description, Citations: citations}, nil
 }
 
 // handleThemeCreate records a suggested theme before it is confirmed for Scout use.

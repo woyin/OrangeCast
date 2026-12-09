@@ -268,75 +268,87 @@ func parsePageInfo(page string) pageInfo {
 	if err != nil {
 		return info
 	}
-	var walk func(n *xhtml.Node)
-	walk = func(n *xhtml.Node) {
-		if n.Type == xhtml.ElementNode {
-			switch n.DataAtom {
-			case atom.Title:
-				if info.Title == "" && n.FirstChild != nil {
-					info.Title = strings.TrimSpace(n.FirstChild.Data)
-				}
-			case atom.Link:
-				var rel, typ, href string
-				for _, a := range n.Attr {
-					switch strings.ToLower(a.Key) {
-					case "rel":
-						rel = strings.ToLower(strings.TrimSpace(a.Val))
-					case "type":
-						typ = strings.ToLower(strings.TrimSpace(a.Val))
-					case "href":
-						href = strings.TrimSpace(a.Val)
-					}
-				}
-				if href == "" {
-					break
-				}
-				if strings.Contains(rel, "alternate") && (strings.Contains(typ, "rss") || strings.Contains(typ, "atom")) {
-					info.RSSHrefs = append(info.RSSHrefs, href)
-				}
-			case atom.Meta:
-				var prop, name, content string
-				for _, a := range n.Attr {
-					switch strings.ToLower(a.Key) {
-					case "property":
-						prop = strings.ToLower(strings.TrimSpace(a.Val))
-					case "name":
-						name = strings.ToLower(strings.TrimSpace(a.Val))
-					case "content":
-						content = strings.TrimSpace(a.Val)
-					}
-				}
-				switch {
-				case prop == "og:title" || name == "og:title":
-					if info.Title == "" {
-						info.Title = content
-					}
-				case prop == "og:image" || name == "og:image":
-					if info.ImageURL == "" {
-						info.ImageURL = content
-					}
-				case prop == "og:site_name":
-					info.Author = content
-				}
-			case atom.A:
-				if href, ok := attrValue(n, "href"); ok {
-					if id, matched := xiaoyuzhouPodcastID(href); matched {
-						info.XiaoyuzhouID = id
-					}
-				}
-			case atom.Script:
-				if id, ok := attrValue(n, "id"); ok && id == "__NEXT_DATA__" && n.FirstChild != nil {
-					applyXiaoyuzhouNextData(&info, n.FirstChild.Data)
-				}
-			}
-		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
-		}
-	}
-	walk(doc)
+	walkPageInfo(doc, &info)
 	info.Title = strings.TrimSpace(html.UnescapeString(info.Title))
 	return info
+}
+
+func walkPageInfo(n *xhtml.Node, info *pageInfo) {
+	if n.Type == xhtml.ElementNode {
+		applyPageElement(n, info)
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		walkPageInfo(c, info)
+	}
+}
+
+func applyPageElement(n *xhtml.Node, info *pageInfo) {
+	switch n.DataAtom {
+	case atom.Title:
+		if info.Title == "" && n.FirstChild != nil {
+			info.Title = strings.TrimSpace(n.FirstChild.Data)
+		}
+	case atom.Link:
+		applyPageRSSLink(n, info)
+	case atom.Meta:
+		applyPageMeta(n, info)
+	case atom.A:
+		if href, ok := attrValue(n, "href"); ok {
+			if id, matched := xiaoyuzhouPodcastID(href); matched {
+				info.XiaoyuzhouID = id
+			}
+		}
+	case atom.Script:
+		if id, ok := attrValue(n, "id"); ok && id == "__NEXT_DATA__" && n.FirstChild != nil {
+			applyXiaoyuzhouNextData(info, n.FirstChild.Data)
+		}
+	}
+}
+
+func applyPageRSSLink(n *xhtml.Node, info *pageInfo) {
+	var rel, typ, href string
+	for _, a := range n.Attr {
+		switch strings.ToLower(a.Key) {
+		case "rel":
+			rel = strings.ToLower(strings.TrimSpace(a.Val))
+		case "type":
+			typ = strings.ToLower(strings.TrimSpace(a.Val))
+		case "href":
+			href = strings.TrimSpace(a.Val)
+		}
+	}
+	if href == "" {
+		return
+	}
+	if strings.Contains(rel, "alternate") && (strings.Contains(typ, "rss") || strings.Contains(typ, "atom")) {
+		info.RSSHrefs = append(info.RSSHrefs, href)
+	}
+}
+
+func applyPageMeta(n *xhtml.Node, info *pageInfo) {
+	var prop, name, content string
+	for _, a := range n.Attr {
+		switch strings.ToLower(a.Key) {
+		case "property":
+			prop = strings.ToLower(strings.TrimSpace(a.Val))
+		case "name":
+			name = strings.ToLower(strings.TrimSpace(a.Val))
+		case "content":
+			content = strings.TrimSpace(a.Val)
+		}
+	}
+	switch {
+	case prop == "og:title" || name == "og:title":
+		if info.Title == "" {
+			info.Title = content
+		}
+	case prop == "og:image" || name == "og:image":
+		if info.ImageURL == "" {
+			info.ImageURL = content
+		}
+	case prop == "og:site_name":
+		info.Author = content
+	}
 }
 
 func attrValue(n *xhtml.Node, key string) (string, bool) {

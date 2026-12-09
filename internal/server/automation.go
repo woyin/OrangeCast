@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,19 +121,6 @@ func (srv *Server) handleAutomationDetail(w http.ResponseWriter, r *http.Request
 		return
 	}
 	ex.IntentID = runPublicError(ex.IntentID)
-	// Use a typed projection, never raw input/checkpoint/config URLs.
-	var in struct {
-		Stage           string                           `json:"stage"`
-		Request         provider.KnowledgeArticleRequest `json:"request"`
-		DraftID         string                           `json:"draft_id"`
-		PriceKnown      bool                             `json:"price_known"`
-		CentsPerMinute  float64                          `json:"cents_per_minute"`
-		DurationSeconds float64                          `json:"duration_seconds"`
-	}
-	recorded := json.Unmarshal([]byte(ex.InputSnapshotJSON), &in) == nil
-	if in.Stage == "" {
-		in.Stage = in.Request.Stage
-	}
 	c, err := srv.store.GetRunControl(r.Context(), "direction", string(job.SourceType)+":"+job.SourceID)
 	if err != nil {
 		http.NotFound(w, r)
@@ -145,77 +133,9 @@ func (srv *Server) handleAutomationDetail(w http.ResponseWriter, r *http.Request
 		http.Error(w, "读取控制失败", 500)
 		return
 	}
-	var embeddingIn store.KnowledgeEmbeddingJobInput
-	if job.JobType == "knowledge_embedding" && json.Unmarshal([]byte(ex.InputSnapshotJSON), &embeddingIn) == nil && embeddingIn.Version == store.KnowledgeEmbeddingJobVersion {
-		in.Stage = embeddingIn.Kind
-		in.Request.Estimate = embeddingIn.Estimate
-	}
 	recovery := runHref(store.RunRecord{ID: id, Lane: lane, SourceID: job.SourceID})
-	var rerankIn store.KnowledgeRerankInput
-	if job.JobType == models.JobKnowledgeRerank && json.Unmarshal([]byte(ex.InputSnapshotJSON), &rerankIn) == nil && rerankIn.Version == "knowledge-rerank-v1" {
-		in.Stage = "candidate_rerank"
-		in.Request.Estimate = rerankIn.Estimate
-		q := rerankIn.Request.Search
-		values := url.Values{"q": {q.Text}, "kind": {q.Kind}, "source_type": {q.SourceType}, "source_id": {q.SourceID}, "podcast_id": {q.PodcastID}, "theme": {q.Theme}, "from": {q.From}, "until": {q.Until}, "rerank": {"1"}, "embedding_config": {rerankIn.Request.EmbeddingConfigID}}
-		if rerankIn.Request.Semantic {
-			values.Set("semantic", "1")
-		}
-		recovery = "/search?" + values.Encode()
-	}
-	var studyIn store.QuestionStudyJobInput
-	if job.JobType == models.JobQuestionStudy && json.Unmarshal([]byte(ex.InputSnapshotJSON), &studyIn) == nil && studyIn.Version == store.QuestionStudyTaskVersion {
-		in.Stage = studyIn.Stage
-		in.Request.Estimate = studyIn.Estimate
-	}
-	var materials []automationMaterial
-	for _, m := range in.Request.Materials {
-		materials = append(materials, automationMaterial{ID: m.ID, Kind: m.Kind, Title: m.SourceTitle, Body: m.Content, SourceType: m.SourceType, SourceID: m.SourceID, Snapshot: m.SnapshotID, Version: m.Version})
-	}
-	for _, material := range studyIn.Scope.Materials {
-		materials = append(materials, automationMaterial{ID: material.Key, Kind: material.Kind, Title: material.Key, Body: material.Content, SourceType: material.SourceType, SourceID: material.SourceID, Snapshot: material.SnapshotID, Version: material.Revision})
-	}
-	for _, window := range embeddingIn.Windows {
-		material := automationMaterial{ID: window.DocKey + ":" + strconv.Itoa(window.WindowNo), Kind: "embedding完整窗口", Title: window.DocKey, Body: window.Input, Snapshot: window.ContentHash, Version: window.Revision}
-		var types, ids []string
-		for _, ref := range window.Sources {
-			types = append(types, ref.SourceType)
-			ids = append(ids, ref.SourceID)
-		}
-		material.SourceType = strings.Join(types, ", ")
-		material.SourceID = strings.Join(ids, ", ")
-		materials = append(materials, material)
-	}
-
-	blockReason := ""
-	if e := srv.store.CheckRunControl(r.Context(), id); e != nil {
-		blockReason = e.Error()
-	}
-	if blockReason == "" && len(in.Request.Materials) > 0 {
-		var profile string
-		if lane == "knowledge" || lane == "updates" {
-			a, e := srv.store.GetKnowledgeArticle(r.Context(), job.SourceID)
-			if e == nil {
-				profile = a.ProfileID
-			} else {
-				blockReason = e.Error()
-			}
-		} else if lane == "review" {
-			b, e := srv.store.GetLearningReviewBatch(r.Context(), job.SourceID)
-			if e == nil {
-				profile = b.ProfileID
-			} else {
-				blockReason = e.Error()
-			}
-		}
-		if profile != "" {
-			if e := srv.store.CheckKnowledgeMaterials(r.Context(), profile, ex.ConfiguredProvider, in.Request.Materials); e != nil {
-				blockReason = e.Error()
-			}
-		}
-		if e := srv.store.CheckLearningQuestionExecution(r.Context(), in.Request.Question, job.Automated); e != nil {
-			blockReason = e.Error()
-		}
-	}
+	in, recorded, recovery, materials, embeddingOrigin := projectAutomationDetail(ex.InputSnapshotJSON, job.JobType, recovery)
+	blockReason := srv.automationBlockReason(r.Context(), id, lane, job, ex.ConfiguredProvider, in.Request)
 	reservation, e := srv.store.GetJobBudgetReservation(r.Context(), id)
 	if e != nil && !errors.Is(e, store.ErrNotFound) {
 		http.Error(w, "读取预算事实失败", 500)
@@ -238,32 +158,138 @@ func (srv *Server) handleAutomationDetail(w http.ResponseWriter, r *http.Request
 		http.Error(w, "读取动作失败", 400)
 		return
 	}
-	usage, e := srv.store.ListRunUsage(r.Context(), id)
+	usage, paidOrigin, ok := srv.automationDetailUsage(w, r.Context(), id, embeddingOrigin, ex.CheckpointJSON)
+	if !ok {
+		return
+	}
+	srv.tmpl.Render(w, "automation_detail.html", map[string]any{"CSRF": auth.CSRFValue(r), "Job": job, "Execution": ex, "Error": runPublicError(automationError(job.LastError)), "Direction": c, "Revision": rev, "Priority": priority, "Stopped": stop, "Lane": lane, "Stage": in.Stage, "Recorded": recorded, "Request": in.Request, "Materials": materials, "Duration": in.DurationSeconds, "Recovery": recovery, "Actions": actions, "ActionsNext": actionsNext, "NextActionsOffset": actionsOffset + 50, "Usage": usage, "BlockReason": runPublicError(blockReason), "Reservation": reservation, "AudioPriceKnown": in.PriceKnown, "AudioEstimate": in.DurationSeconds / 60 * in.CentsPerMinute, "PaidOrigin": paidOrigin})
+}
+
+type automationDetailInput struct {
+	Stage           string                           `json:"stage"`
+	Request         provider.KnowledgeArticleRequest `json:"request"`
+	DraftID         string                           `json:"draft_id"`
+	PriceKnown      bool                             `json:"price_known"`
+	CentsPerMinute  float64                          `json:"cents_per_minute"`
+	DurationSeconds float64                          `json:"duration_seconds"`
+}
+
+func projectAutomationDetail(snapshot string, jobType models.JobType, recovery string) (automationDetailInput, bool, string, []automationMaterial, string) {
+	// Use a typed projection, never raw input/checkpoint/config URLs.
+	var in automationDetailInput
+	recorded := json.Unmarshal([]byte(snapshot), &in) == nil
+	if in.Stage == "" {
+		in.Stage = in.Request.Stage
+	}
+	var embeddingIn store.KnowledgeEmbeddingJobInput
+	if jobType == "knowledge_embedding" && json.Unmarshal([]byte(snapshot), &embeddingIn) == nil && embeddingIn.Version == store.KnowledgeEmbeddingJobVersion {
+		in.Stage = embeddingIn.Kind
+		in.Request.Estimate = embeddingIn.Estimate
+	}
+	var rerankIn store.KnowledgeRerankInput
+	if jobType == models.JobKnowledgeRerank && json.Unmarshal([]byte(snapshot), &rerankIn) == nil && rerankIn.Version == "knowledge-rerank-v1" {
+		in.Stage = "candidate_rerank"
+		in.Request.Estimate = rerankIn.Estimate
+		q := rerankIn.Request.Search
+		values := url.Values{"q": {q.Text}, "kind": {q.Kind}, "source_type": {q.SourceType}, "source_id": {q.SourceID}, "podcast_id": {q.PodcastID}, "theme": {q.Theme}, "from": {q.From}, "until": {q.Until}, "rerank": {"1"}, "embedding_config": {rerankIn.Request.EmbeddingConfigID}}
+		if rerankIn.Request.Semantic {
+			values.Set("semantic", "1")
+		}
+		recovery = "/search?" + values.Encode()
+	}
+	var studyIn store.QuestionStudyJobInput
+	if jobType == models.JobQuestionStudy && json.Unmarshal([]byte(snapshot), &studyIn) == nil && studyIn.Version == store.QuestionStudyTaskVersion {
+		in.Stage = studyIn.Stage
+		in.Request.Estimate = studyIn.Estimate
+	}
+	materials := automationDetailMaterials(in.Request, studyIn, embeddingIn)
+	return in, recorded, recovery, materials, embeddingIn.OriginJobID
+}
+
+func automationDetailMaterials(request provider.KnowledgeArticleRequest, studyIn store.QuestionStudyJobInput, embeddingIn store.KnowledgeEmbeddingJobInput) []automationMaterial {
+	var materials []automationMaterial
+	for _, m := range request.Materials {
+		materials = append(materials, automationMaterial{ID: m.ID, Kind: m.Kind, Title: m.SourceTitle, Body: m.Content, SourceType: m.SourceType, SourceID: m.SourceID, Snapshot: m.SnapshotID, Version: m.Version})
+	}
+	for _, material := range studyIn.Scope.Materials {
+		materials = append(materials, automationMaterial{ID: material.Key, Kind: material.Kind, Title: material.Key, Body: material.Content, SourceType: material.SourceType, SourceID: material.SourceID, Snapshot: material.SnapshotID, Version: material.Revision})
+	}
+	for _, window := range embeddingIn.Windows {
+		material := automationMaterial{ID: window.DocKey + ":" + strconv.Itoa(window.WindowNo), Kind: "embedding完整窗口", Title: window.DocKey, Body: window.Input, Snapshot: window.ContentHash, Version: window.Revision}
+		var types, ids []string
+		for _, ref := range window.Sources {
+			types = append(types, ref.SourceType)
+			ids = append(ids, ref.SourceID)
+		}
+		material.SourceType = strings.Join(types, ", ")
+		material.SourceID = strings.Join(ids, ", ")
+		materials = append(materials, material)
+	}
+	return materials
+}
+
+func (srv *Server) automationBlockReason(ctx context.Context, id, lane string, job *models.ProcessingJob, configuredProvider string, request provider.KnowledgeArticleRequest) string {
+	if e := srv.store.CheckRunControl(ctx, id); e != nil {
+		return e.Error()
+	}
+	if len(request.Materials) == 0 {
+		return ""
+	}
+	blockReason := ""
+	var profile string
+	if lane == "knowledge" || lane == "updates" {
+		a, e := srv.store.GetKnowledgeArticle(ctx, job.SourceID)
+		if e == nil {
+			profile = a.ProfileID
+		} else {
+			blockReason = e.Error()
+		}
+	} else if lane == "review" {
+		b, e := srv.store.GetLearningReviewBatch(ctx, job.SourceID)
+		if e == nil {
+			profile = b.ProfileID
+		} else {
+			blockReason = e.Error()
+		}
+	}
+	if profile != "" {
+		if e := srv.store.CheckKnowledgeMaterials(ctx, profile, configuredProvider, request.Materials); e != nil {
+			blockReason = e.Error()
+		}
+	}
+	if e := srv.store.CheckLearningQuestionExecution(ctx, request.Question, job.Automated); e != nil {
+		blockReason = e.Error()
+	}
+	return blockReason
+}
+
+func (srv *Server) automationDetailUsage(w http.ResponseWriter, ctx context.Context, id, embeddingOrigin, checkpoint string) ([]store.RunUsage, string, bool) {
+	usage, e := srv.store.ListRunUsage(ctx, id)
 	if e != nil {
 		http.Error(w, "读取用量失败", 500)
-		return
+		return nil, "", false
 	}
 	paidOrigin := ""
 	var paid struct {
 		OriginJobID string `json:"origin_job_id"`
 	}
-	if embeddingIn.OriginJobID != "" {
-		paid.OriginJobID = embeddingIn.OriginJobID
+	if embeddingOrigin != "" {
+		paid.OriginJobID = embeddingOrigin
 	} else {
-		_ = json.Unmarshal([]byte(ex.CheckpointJSON), &paid)
+		_ = json.Unmarshal([]byte(checkpoint), &paid)
 	}
 	if paid.OriginJobID != "" && paid.OriginJobID != id {
 		if _, e := uuid.Parse(paid.OriginJobID); e == nil {
 			paidOrigin = paid.OriginJobID
-			originalUsage, e := srv.store.ListRunUsage(r.Context(), paidOrigin)
+			originalUsage, e := srv.store.ListRunUsage(ctx, paidOrigin)
 			if e != nil {
 				http.Error(w, "读取原调用用量失败", 500)
-				return
+				return nil, "", false
 			}
 			usage = originalUsage
 		}
 	}
-	srv.tmpl.Render(w, "automation_detail.html", map[string]any{"CSRF": auth.CSRFValue(r), "Job": job, "Execution": ex, "Error": runPublicError(automationError(job.LastError)), "Direction": c, "Revision": rev, "Priority": priority, "Stopped": stop, "Lane": lane, "Stage": in.Stage, "Recorded": recorded, "Request": in.Request, "Materials": materials, "Duration": in.DurationSeconds, "Recovery": recovery, "Actions": actions, "ActionsNext": actionsNext, "NextActionsOffset": actionsOffset + 50, "Usage": usage, "BlockReason": runPublicError(blockReason), "Reservation": reservation, "AudioPriceKnown": in.PriceKnown, "AudioEstimate": in.DurationSeconds / 60 * in.CentsPerMinute, "PaidOrigin": paidOrigin})
+	return usage, paidOrigin, true
 }
 
 func (srv *Server) handleAutomationAction(w http.ResponseWriter, r *http.Request) {

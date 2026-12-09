@@ -246,15 +246,17 @@ func (srv *Server) handleOfflineLearning(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+type offlineManifestSource struct {
+	SourceType models.SourceType `json:"source_type"`
+	SourceID   string            `json:"source_id"`
+}
+
 func (srv *Server) handleOfflineManifest(w http.ResponseWriter, r *http.Request, session string) {
 	var in struct {
-		DeviceID string `json:"device_id"`
-		Sources  []struct {
-			SourceType models.SourceType `json:"source_type"`
-			SourceID   string            `json:"source_id"`
-		} `json:"sources"`
-		ArticleIDs []string `json:"article_ids"`
-		ExcerptIDs []string `json:"excerpt_ids"`
+		DeviceID   string                  `json:"device_id"`
+		Sources    []offlineManifestSource `json:"sources"`
+		ArticleIDs []string                `json:"article_ids"`
+		ExcerptIDs []string                `json:"excerpt_ids"`
 	}
 	if !decodeOffline(w, r, &in) {
 		return
@@ -274,8 +276,6 @@ func (srv *Server) handleOfflineManifest(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	m := OfflineManifest{OwnerSessionNamespace: session, SchemaVersion: 1, Namespace: d.Namespace, DeviceID: d.DeviceID, Epoch: d.Epoch, IssuedAt: d.IssuedAt, ExpiresAt: d.ExpiresAt, PackID: uuid.NewString(), Files: []OfflineFile{}}
-	sources := []store.OfflineSource{}
-	seen := map[string]bool{}
 	var total int64
 	add := func(f OfflineFile) error {
 		if len(m.Files) >= 100 {
@@ -295,100 +295,18 @@ func (srv *Server) handleOfflineManifest(w http.ResponseWriter, r *http.Request,
 		m.Files = append(m.Files, f)
 		return nil
 	}
-	for _, s := range in.Sources {
-		key := string(s.SourceType) + ":" + s.SourceID
-		if seen[key] {
-			offlineError(w, fmt.Errorf("duplicate source"))
-			return
-		}
-		seen[key] = true
-		if s.SourceType != models.SourceEpisode && s.SourceType != models.SourceUpload {
-			offlineError(w, fmt.Errorf("local audio sources only"))
-			return
-		}
-		snap, e := srv.store.FreezeSourceSnapshot(r.Context(), s.SourceType, s.SourceID)
-		if e != nil {
-			offlineError(w, e)
-			return
-		}
-		base := OfflineFile{SourceType: s.SourceType, SourceID: s.SourceID, SnapshotID: snap.ID, AudioSHA: snap.AudioSHA256, SnapshotVersion: snap.ContentVersion, Title: snap.Title}
-		if progress, e := srv.store.GetListeningProgressMode(r.Context(), s.SourceType, s.SourceID, "original"); e == nil {
-			base.ProgressRevision = progress.Revision
-		}
-		base.Kind, base.ContentType = "audio", "audio/mpeg"
-		if ev, e := srv.store.GetEvidenceAudio(r.Context(), s.SourceType, s.SourceID); e == nil && ev.Format == "wav" {
-			base.ContentType = "audio/wav"
-		}
-		if e = add(base); e != nil {
-			offlineError(w, e)
-			return
-		}
-		base.Kind, base.ContentType = "transcript", "application/json"
-		if e = add(base); e != nil {
-			offlineError(w, e)
-			return
-		}
-		notes, e := srv.store.ListOwnerNotes(r.Context(), s.SourceType, s.SourceID)
-		if e != nil {
-			offlineError(w, e)
-			return
-		}
-		for _, n := range notes {
-			nf := base
-			nf.Kind = "note"
-			nf.ObjectID = n.ID
-			nf.Revision = n.Revision
-			if e = add(nf); e != nil {
-				offlineError(w, e)
-				return
-			}
-		}
-		sources = append(sources, store.OfflineSource{SourceType: s.SourceType, SourceID: s.SourceID, SnapshotID: snap.ID, AudioSHA256: snap.AudioSHA256})
+	sources, seen, err := srv.addOfflineManifestSources(r.Context(), in.Sources, add)
+	if err != nil {
+		offlineError(w, err)
+		return
 	}
-	for _, id := range in.ExcerptIDs {
-		ex, e := srv.store.GetLearningExcerpt(r.Context(), id)
-		if e != nil {
-			offlineError(w, e)
-			return
-		}
-		if _, e = srv.store.CheckLearningExcerpt(r.Context(), ex); e != nil {
-			offlineError(w, e)
-			return
-		}
-		if !seen[string(ex.SourceType)+":"+ex.SourceID] {
-			offlineError(w, store.ErrConflict)
-			return
-		}
-		var member *OfflineFile
-		for i := range m.Files {
-			if m.Files[i].Kind == "audio" && m.Files[i].SourceType == ex.SourceType && m.Files[i].SourceID == ex.SourceID {
-				member = &m.Files[i]
-				break
-			}
-		}
-		if member == nil || member.SnapshotID != ex.SnapshotID || member.AudioSHA != ex.AudioSHA256 {
-			offlineError(w, store.ErrConflict)
-			return
-		}
-		var revision int64
-		if p, e := srv.store.GetLearningExcerptProgress(r.Context(), ex.SourceType, ex.SourceID, ex.ID); e == nil {
-			revision = p.Revision
-		}
-		m.Excerpts = append(m.Excerpts, map[string]any{"excerpt_id": ex.ID, "source_type": ex.SourceType, "source_id": ex.SourceID, "snapshot_id": ex.SnapshotID, "snapshot_version": member.SnapshotVersion, "audio_sha256": ex.AudioSHA256, "segment_ids": ex.SegmentIDs, "start_seconds": ex.StartSeconds, "end_seconds": ex.EndSeconds, "progress_revision": revision})
+	if err := srv.addOfflineManifestExcerpts(r.Context(), &m, in.ExcerptIDs, seen); err != nil {
+		offlineError(w, err)
+		return
 	}
-	for _, id := range in.ArticleIDs {
-		article, e := srv.store.GetKnowledgeArticle(r.Context(), id)
-		if e != nil || article.PassedRevision < 1 {
-			if e == nil {
-				e = store.ErrNotFound
-			}
-			offlineError(w, e)
-			return
-		}
-		if e = add(OfflineFile{Kind: "article", Title: article.Title, ObjectID: id, Revision: article.PassedRevision, ContentType: "application/json"}); e != nil {
-			offlineError(w, e)
-			return
-		}
+	if err := srv.addOfflineManifestArticles(r.Context(), in.ArticleIDs, add); err != nil {
+		offlineError(w, err)
+		return
 	}
 	body, err := json.Marshal(m)
 	if err == nil {
@@ -399,6 +317,110 @@ func (srv *Server) handleOfflineManifest(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	writeJSON(w, 200, m)
+}
+
+func (srv *Server) addOfflineManifestSources(ctx context.Context, input []offlineManifestSource, add func(OfflineFile) error) ([]store.OfflineSource, map[string]bool, error) {
+	sources := []store.OfflineSource{}
+	seen := map[string]bool{}
+	for _, s := range input {
+		key := string(s.SourceType) + ":" + s.SourceID
+		if seen[key] {
+			return nil, nil, fmt.Errorf("duplicate source")
+		}
+		seen[key] = true
+		source, err := srv.addOfflineManifestSource(ctx, s, add)
+		if err != nil {
+			return nil, nil, err
+		}
+		sources = append(sources, source)
+	}
+	return sources, seen, nil
+}
+
+func (srv *Server) addOfflineManifestSource(ctx context.Context, s offlineManifestSource, add func(OfflineFile) error) (store.OfflineSource, error) {
+	if s.SourceType != models.SourceEpisode && s.SourceType != models.SourceUpload {
+		return store.OfflineSource{}, fmt.Errorf("local audio sources only")
+	}
+	snap, e := srv.store.FreezeSourceSnapshot(ctx, s.SourceType, s.SourceID)
+	if e != nil {
+		return store.OfflineSource{}, e
+	}
+	base := OfflineFile{SourceType: s.SourceType, SourceID: s.SourceID, SnapshotID: snap.ID, AudioSHA: snap.AudioSHA256, SnapshotVersion: snap.ContentVersion, Title: snap.Title}
+	if progress, e := srv.store.GetListeningProgressMode(ctx, s.SourceType, s.SourceID, "original"); e == nil {
+		base.ProgressRevision = progress.Revision
+	}
+	base.Kind, base.ContentType = "audio", "audio/mpeg"
+	if ev, e := srv.store.GetEvidenceAudio(ctx, s.SourceType, s.SourceID); e == nil && ev.Format == "wav" {
+		base.ContentType = "audio/wav"
+	}
+	if e = add(base); e != nil {
+		return store.OfflineSource{}, e
+	}
+	base.Kind, base.ContentType = "transcript", "application/json"
+	if e = add(base); e != nil {
+		return store.OfflineSource{}, e
+	}
+	notes, e := srv.store.ListOwnerNotes(ctx, s.SourceType, s.SourceID)
+	if e != nil {
+		return store.OfflineSource{}, e
+	}
+	for _, n := range notes {
+		nf := base
+		nf.Kind = "note"
+		nf.ObjectID = n.ID
+		nf.Revision = n.Revision
+		if e = add(nf); e != nil {
+			return store.OfflineSource{}, e
+		}
+	}
+	return store.OfflineSource{SourceType: s.SourceType, SourceID: s.SourceID, SnapshotID: snap.ID, AudioSHA256: snap.AudioSHA256}, nil
+}
+
+func (srv *Server) addOfflineManifestExcerpts(ctx context.Context, m *OfflineManifest, ids []string, seen map[string]bool) error {
+	for _, id := range ids {
+		ex, e := srv.store.GetLearningExcerpt(ctx, id)
+		if e != nil {
+			return e
+		}
+		if _, e = srv.store.CheckLearningExcerpt(ctx, ex); e != nil {
+			return e
+		}
+		if !seen[string(ex.SourceType)+":"+ex.SourceID] {
+			return store.ErrConflict
+		}
+		var member *OfflineFile
+		for i := range m.Files {
+			if m.Files[i].Kind == "audio" && m.Files[i].SourceType == ex.SourceType && m.Files[i].SourceID == ex.SourceID {
+				member = &m.Files[i]
+				break
+			}
+		}
+		if member == nil || member.SnapshotID != ex.SnapshotID || member.AudioSHA != ex.AudioSHA256 {
+			return store.ErrConflict
+		}
+		var revision int64
+		if p, e := srv.store.GetLearningExcerptProgress(ctx, ex.SourceType, ex.SourceID, ex.ID); e == nil {
+			revision = p.Revision
+		}
+		m.Excerpts = append(m.Excerpts, map[string]any{"excerpt_id": ex.ID, "source_type": ex.SourceType, "source_id": ex.SourceID, "snapshot_id": ex.SnapshotID, "snapshot_version": member.SnapshotVersion, "audio_sha256": ex.AudioSHA256, "segment_ids": ex.SegmentIDs, "start_seconds": ex.StartSeconds, "end_seconds": ex.EndSeconds, "progress_revision": revision})
+	}
+	return nil
+}
+
+func (srv *Server) addOfflineManifestArticles(ctx context.Context, ids []string, add func(OfflineFile) error) error {
+	for _, id := range ids {
+		article, e := srv.store.GetKnowledgeArticle(ctx, id)
+		if e != nil || article.PassedRevision < 1 {
+			if e == nil {
+				e = store.ErrNotFound
+			}
+			return e
+		}
+		if e = add(OfflineFile{Kind: "article", Title: article.Title, ObjectID: id, Revision: article.PassedRevision, ContentType: "application/json"}); e != nil {
+			return e
+		}
+	}
+	return nil
 }
 
 func (srv *Server) offlineAudio(ctx context.Context, f OfflineFile) (*os.File, error) {

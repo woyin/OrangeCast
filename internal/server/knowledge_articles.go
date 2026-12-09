@@ -79,38 +79,10 @@ func (srv *Server) enqueueKnowledgeArticle(ctx context.Context, profileID string
 	return srv.enqueueKnowledgeArticleScope(ctx, profileID, automatic, store.KnowledgeScope{})
 }
 func (srv *Server) enqueueKnowledgeArticleScope(ctx context.Context, profileID string, automatic bool, scope store.KnowledgeScope) (*store.KnowledgeArticleRecord, bool, error) {
-	if scope.QuestionID != "" && !scope.ExploreHistory && scope.PodcastID == "" && scope.SourceID == "" && scope.Theme == "" && scope.From == "" && scope.Until == "" && len(scope.MaterialIDs) == 0 {
-		q, err := srv.store.GetLearningQuestion(ctx, scope.QuestionID)
-		if err != nil {
-			return nil, false, err
-		}
-		if scope.ExpectedQuestionRevision > 0 && q.Revision != scope.ExpectedQuestionRevision {
-			return nil, false, store.ErrConflict
-		}
-		a, err := srv.store.KnowledgeArticleForQuestion(ctx, profileID, scope.QuestionID)
-		if err != nil {
-			return nil, false, err
-		}
-		if a != nil {
-			if scope.WritingMode != "" {
-				var existing provider.KnowledgeArticleRequest
-				if json.Unmarshal([]byte(a.InputJSON), &existing) != nil {
-					return nil, false, fmt.Errorf("文章冻结输入损坏")
-				}
-				mode := "synthesis"
-				if existing.WritingPurpose != nil {
-					mode = existing.WritingPurpose.Mode
-				}
-				if scope.WritingMode != mode {
-					return nil, false, fmt.Errorf("该学习问题已有文章，请在文章页明确创建用途新修订")
-				}
-			}
-			if a.Status != "discover" && a.Status != "select" && a.Status != "write" && a.Status != "review" && a.Status != "revise" && a.Status != "review_final" && a.Status != "awaiting_plan" {
-				if _, _, err = srv.store.ReserveKnowledgeUpdateProposal(ctx, a.ID, a.WorkingRevision, srv.cfg.KnowledgeStageModels()); err != nil {
-					return nil, false, err
-				}
-			}
-			return a, false, nil
+	if isUnscopedKnowledgeQuestion(scope) {
+		a, err := srv.existingArticleForQuestion(ctx, profileID, scope)
+		if a != nil || err != nil {
+			return a, false, err
 		}
 	}
 	if automatic {
@@ -137,6 +109,10 @@ func (srv *Server) enqueueKnowledgeArticleScope(ctx context.Context, profileID s
 			return nil, false, nil
 		}
 	}
+	return srv.reserveScopedKnowledgeArticle(ctx, profileID, automatic, scope, req, last)
+}
+
+func (srv *Server) reserveScopedKnowledgeArticle(ctx context.Context, profileID string, automatic bool, scope store.KnowledgeScope, req provider.KnowledgeArticleRequest, last int64) (*store.KnowledgeArticleRecord, bool, error) {
 	if len(req.Materials) < 2 && automatic {
 		if scope.QuestionID != "" {
 			return nil, false, nil
@@ -154,6 +130,55 @@ func (srv *Server) enqueueKnowledgeArticleScope(ctx context.Context, profileID s
 	}
 	req.DiscoveryBatchID = batch.ID
 	return srv.store.ReserveKnowledgeArticle(ctx, profileID, "pod", srv.cfg.PodModel, req, automatic)
+}
+
+func isUnscopedKnowledgeQuestion(scope store.KnowledgeScope) bool {
+	return scope.QuestionID != "" && !scope.ExploreHistory && scope.PodcastID == "" && scope.SourceID == "" && scope.Theme == "" && scope.From == "" && scope.Until == "" && len(scope.MaterialIDs) == 0
+}
+
+func (srv *Server) existingArticleForQuestion(ctx context.Context, profileID string, scope store.KnowledgeScope) (*store.KnowledgeArticleRecord, error) {
+	q, err := srv.store.GetLearningQuestion(ctx, scope.QuestionID)
+	if err != nil {
+		return nil, err
+	}
+	if scope.ExpectedQuestionRevision > 0 && q.Revision != scope.ExpectedQuestionRevision {
+		return nil, store.ErrConflict
+	}
+	a, err := srv.store.KnowledgeArticleForQuestion(ctx, profileID, scope.QuestionID)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil {
+		return nil, nil
+	}
+	if scope.WritingMode != "" {
+		var existing provider.KnowledgeArticleRequest
+		if json.Unmarshal([]byte(a.InputJSON), &existing) != nil {
+			return nil, fmt.Errorf("文章冻结输入损坏")
+		}
+		mode := "synthesis"
+		if existing.WritingPurpose != nil {
+			mode = existing.WritingPurpose.Mode
+		}
+		if scope.WritingMode != mode {
+			return nil, fmt.Errorf("该学习问题已有文章，请在文章页明确创建用途新修订")
+		}
+	}
+	if !knowledgeArticleInProgress(a.Status) {
+		if _, _, err = srv.store.ReserveKnowledgeUpdateProposal(ctx, a.ID, a.WorkingRevision, srv.cfg.KnowledgeStageModels()); err != nil {
+			return nil, err
+		}
+	}
+	return a, nil
+}
+
+func knowledgeArticleInProgress(status string) bool {
+	switch status {
+	case "discover", "select", "write", "review", "revise", "review_final", "awaiting_plan":
+		return true
+	default:
+		return false
+	}
 }
 
 func (srv *Server) handleKnowledgeArticles(w http.ResponseWriter, r *http.Request) {
@@ -403,128 +428,158 @@ func (srv *Server) handleKnowledgeArticleDetail(w http.ResponseWriter, r *http.R
 		_ = json.NewEncoder(w).Encode(article)
 		return
 	}
-	selectedRevision := article.PassedRevision
-	if selectedRevision == 0 {
-		selectedRevision = article.WorkingRevision
+	view := srv.loadKnowledgeArticleView(w, r, article)
+	if view == nil {
+		return
+	}
+	views := knowledgeArticleViews(view.request, view.blocks)
+	if download {
+		srv.downloadKnowledgeArticle(w, r, article, view, views)
+		return
+	}
+	data := map[string]any{"WritingModes": provider.WritingModes(), "WritingPurpose": view.request.WritingPurpose, "Exclusions": view.request.Exclusions, "Article": article, "Selected": view.selected, "SelectedRevision": view.revision, "EvidenceState": view.evidenceState, "EvidenceReason": view.evidenceReason, "Blocks": views, "Issues": view.issues, "Topics": view.topics}
+	revisions, ok := srv.loadKnowledgeArticleHistory(w, r, article.ID, data)
+	if !ok || !srv.loadKnowledgeArticleEditor(w, r, article, view, data) {
+		return
+	}
+	data["Diffs"] = knowledgeDiffs(revisions)
+	data["CSRF"] = auth.CSRFValue(r)
+	srv.renderKnowledgeArticleDetail(w, r, article.ID, view.request, data)
+}
+
+type knowledgeArticleDetailView struct {
+	revision                      int
+	selected                      *store.KnowledgeRevision
+	evidenceState, evidenceReason string
+	request                       provider.KnowledgeArticleRequest
+	blocks                        []provider.KnowledgeBlock
+	issues                        []string
+	topics                        []provider.KnowledgeTopic
+}
+
+func (srv *Server) loadKnowledgeArticleView(w http.ResponseWriter, r *http.Request, article *store.KnowledgeArticleRecord) *knowledgeArticleDetailView {
+	view := &knowledgeArticleDetailView{}
+	var err error
+	view.revision = article.PassedRevision
+	if view.revision == 0 {
+		view.revision = article.WorkingRevision
 	}
 	if value := r.URL.Query().Get("revision"); value != "" {
 		number, e := strconv.Atoi(value)
 		if e != nil || number < 1 {
 			http.Error(w, "无效修订", 400)
-			return
+			return nil
 		}
-		selectedRevision = number
+		view.revision = number
 	}
-	var selected *store.KnowledgeRevision
-	var evidenceState, evidenceReason string
-	if selectedRevision > 0 {
-		selected, err = srv.store.GetKnowledgeRevision(r.Context(), article.ID, selectedRevision)
+	if view.revision > 0 {
+		view.selected, err = srv.store.GetKnowledgeRevision(r.Context(), article.ID, view.revision)
 		if err != nil {
 			http.NotFound(w, r)
-			return
+			return nil
 		}
-		evidenceState, evidenceReason, err = srv.store.KnowledgeEvidenceState(r.Context(), article, selected)
+		view.evidenceState, view.evidenceReason, err = srv.store.KnowledgeEvidenceState(r.Context(), article, view.selected)
 		if err != nil {
 			http.Error(w, "读取依据状态失败", 500)
-			return
+			return nil
 		}
 	}
-	var req provider.KnowledgeArticleRequest
-	var blocks []provider.KnowledgeBlock
-	var issues []string
-	var topics []provider.KnowledgeTopic
-	if json.Unmarshal([]byte(article.InputJSON), &req) != nil || json.Unmarshal([]byte(article.BlocksJSON), &blocks) != nil || json.Unmarshal([]byte(article.IssuesJSON), &issues) != nil || json.Unmarshal([]byte(article.TopicsJSON), &topics) != nil {
+	if json.Unmarshal([]byte(article.InputJSON), &view.request) != nil || json.Unmarshal([]byte(article.BlocksJSON), &view.blocks) != nil || json.Unmarshal([]byte(article.IssuesJSON), &view.issues) != nil || json.Unmarshal([]byte(article.TopicsJSON), &view.topics) != nil {
 		http.Error(w, "文章数据损坏", 500)
-		return
+		return nil
 	}
-	if selected != nil {
-		if json.Unmarshal([]byte(selected.InputJSON), &req) != nil || json.Unmarshal([]byte(selected.BlocksJSON), &blocks) != nil {
+	if view.selected != nil {
+		if json.Unmarshal([]byte(view.selected.InputJSON), &view.request) != nil || json.Unmarshal([]byte(view.selected.BlocksJSON), &view.blocks) != nil {
 			http.Error(w, "修订数据损坏", 500)
-			return
+			return nil
 		}
 	}
-	views := knowledgeArticleViews(req, blocks)
-	if download {
-		if (selected != nil && (!selected.Passed || evidenceState != "valid")) || (selected == nil && article.Status != "ready") {
-			http.Error(w, "文章尚未通过审校，暂不能下载", 409)
-			return
-		}
-		titleForValidation := article.Title
-		if selected != nil {
-			titleForValidation = selected.Title
-		}
-		if err := provider.ValidateKnowledgeBlocks(titleForValidation, blocks, req.Materials); err != nil {
-			http.Error(w, "正文依据契约失效："+err.Error(), 409)
-			return
-		}
-		// Archived/removed/changed sources invalidate deliverability; snapshots do
-		// not bypass a revoked source policy or changed personal note.
-		usedIDs := map[string]bool{}
-		for _, b := range blocks {
-			for _, id := range b.MaterialIDs {
-				usedIDs[id] = true
-			}
-		}
-		var used []provider.KnowledgeMaterial
-		for _, m := range req.Materials {
-			if usedIDs[m.ID] {
-				used = append(used, m)
-			}
-		}
-		if err := srv.store.CheckKnowledgeMaterials(r.Context(), article.ProfileID, article.Provider, used); err != nil {
-			http.Error(w, "来源或笔记已变化，需重新生成："+err.Error(), 409)
-			return
-		}
-		var text strings.Builder
-		title := article.Title
-		if selected != nil {
-			title = selected.Title
-		}
-		text.WriteString("# " + title + "\n\n")
-		for _, v := range views {
-			text.WriteString("**" + v.Kind + "**\n\n" + v.Text + "\n\n")
-			for _, link := range v.Links {
-				text.WriteString("[" + link.Label + "](" + strings.TrimRight(srv.cfg.PublicURL, "/") + link.Href + ") ")
-			}
-			text.WriteString("\n\n")
-		}
-		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="knowledge-article-`+article.ID+`.md"`)
-		_, _ = w.Write([]byte(text.String()))
+	return view
+}
+
+func (srv *Server) downloadKnowledgeArticle(w http.ResponseWriter, r *http.Request, article *store.KnowledgeArticleRecord, view *knowledgeArticleDetailView, views []knowledgeArticleView) {
+	if (view.selected != nil && (!view.selected.Passed || view.evidenceState != "valid")) || (view.selected == nil && article.Status != "ready") {
+		http.Error(w, "文章尚未通过审校，暂不能下载", 409)
 		return
 	}
-	revisions, err := srv.store.ListKnowledgeRevisions(r.Context(), article.ID)
+	title := article.Title
+	if view.selected != nil {
+		title = view.selected.Title
+	}
+	if err := provider.ValidateKnowledgeBlocks(title, view.blocks, view.request.Materials); err != nil {
+		http.Error(w, "正文依据契约失效："+err.Error(), 409)
+		return
+	}
+	// Archived/removed/changed sources invalidate deliverability; snapshots do
+	// not bypass a revoked source policy or changed personal note.
+	usedIDs := map[string]bool{}
+	for _, b := range view.blocks {
+		for _, id := range b.MaterialIDs {
+			usedIDs[id] = true
+		}
+	}
+	var used []provider.KnowledgeMaterial
+	for _, m := range view.request.Materials {
+		if usedIDs[m.ID] {
+			used = append(used, m)
+		}
+	}
+	if err := srv.store.CheckKnowledgeMaterials(r.Context(), article.ProfileID, article.Provider, used); err != nil {
+		http.Error(w, "来源或笔记已变化，需重新生成："+err.Error(), 409)
+		return
+	}
+	var text strings.Builder
+	text.WriteString("# " + title + "\n\n")
+	for _, v := range views {
+		text.WriteString("**" + v.Kind + "**\n\n" + v.Text + "\n\n")
+		for _, link := range v.Links {
+			text.WriteString("[" + link.Label + "](" + strings.TrimRight(srv.cfg.PublicURL, "/") + link.Href + ") ")
+		}
+		text.WriteString("\n\n")
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="knowledge-article-`+article.ID+`.md"`)
+	_, _ = w.Write([]byte(text.String()))
+}
+
+func (srv *Server) loadKnowledgeArticleHistory(w http.ResponseWriter, r *http.Request, id string, data map[string]any) ([]*store.KnowledgeRevision, bool) {
+	revisions, err := srv.store.ListKnowledgeRevisions(r.Context(), id)
 	if err != nil {
 		http.Error(w, "读取修订失败", 500)
-		return
+		return nil, false
 	}
-	reviews, err := srv.store.ListKnowledgeReviews(r.Context(), article.ID)
+	reviews, err := srv.store.ListKnowledgeReviews(r.Context(), id)
 	if err != nil {
 		http.Error(w, "读取审校失败", 500)
-		return
+		return nil, false
 	}
-	feedback, err := srv.store.ListKnowledgeFeedback(r.Context(), article.ID)
+	feedback, err := srv.store.ListKnowledgeFeedback(r.Context(), id)
 	if err != nil {
 		http.Error(w, "读取反馈失败", 500)
-		return
+		return nil, false
 	}
-	executions, err := srv.store.ListKnowledgeExecutions(r.Context(), article.ID)
+	executions, err := srv.store.ListKnowledgeExecutions(r.Context(), id)
 	if err != nil {
 		http.Error(w, "读取执行记录失败", 500)
-		return
+		return nil, false
 	}
-	workReq := req
-	workBlocks := blocks
+	data["Revisions"], data["Reviews"], data["Feedback"], data["Executions"] = revisions, reviews, feedback, executions
+	return revisions, true
+}
+
+func (srv *Server) loadKnowledgeArticleEditor(w http.ResponseWriter, r *http.Request, article *store.KnowledgeArticleRecord, view *knowledgeArticleDetailView, data map[string]any) bool {
+	workReq := view.request
+	workBlocks := view.blocks
 	workTitle := article.Title
 	workHash := ""
-	if selected != nil && selectedRevision == article.WorkingRevision {
-		workHash = selected.ContentHash
+	if view.selected != nil && view.revision == article.WorkingRevision {
+		workHash = view.selected.ContentHash
 	}
-	if article.WorkingRevision > 0 && article.WorkingRevision != selectedRevision {
+	if article.WorkingRevision > 0 && article.WorkingRevision != view.revision {
 		working, e := srv.store.GetKnowledgeRevision(r.Context(), article.ID, article.WorkingRevision)
 		if e != nil {
 			http.Error(w, "读取工作稿失败", 500)
-			return
+			return false
 		}
 		// Decode independently: shared purpose/question pointers and material
 		// slices must not rewrite the selected historical request in memory.
@@ -532,7 +587,7 @@ func (srv *Server) handleKnowledgeArticleDetail(w http.ResponseWriter, r *http.R
 		workBlocks = nil
 		if json.Unmarshal([]byte(working.InputJSON), &workReq) != nil || json.Unmarshal([]byte(working.BlocksJSON), &workBlocks) != nil {
 			http.Error(w, "工作稿损坏", 500)
-			return
+			return false
 		}
 		workTitle = working.Title
 		workHash = working.ContentHash
@@ -540,18 +595,30 @@ func (srv *Server) handleKnowledgeArticleDetail(w http.ResponseWriter, r *http.R
 	library, _, err := srv.store.BuildKnowledgeArticleRequest(r.Context(), article.ProfileID, article.Provider)
 	if err != nil {
 		http.Error(w, "读取补充材料失败", 500)
-		return
+		return false
 	}
-	materials := append([]provider.KnowledgeMaterial(nil), workReq.Materials...)
+	materials := knowledgeEditorMaterials(workReq.Materials, library.Materials)
+	data["EditBlocks"] = knowledgeEditorBlocks(workBlocks, materials, article.WorkingRevision)
+	data["EditTitle"], data["WorkHash"], data["Materials"] = workTitle, workHash, materials
+	data["WorkWritingPurpose"] = workReq.WritingPurpose
+	return true
+}
+
+func knowledgeEditorMaterials(working, supplemental []provider.KnowledgeMaterial) []provider.KnowledgeMaterial {
+	materials := append([]provider.KnowledgeMaterial(nil), working...)
 	seen := map[string]bool{}
 	for _, m := range materials {
 		seen[m.ID] = true
 	}
-	for _, m := range library.Materials {
+	for _, m := range supplemental {
 		if !seen[m.ID] {
 			materials = append(materials, m)
 		}
 	}
+	return materials
+}
+
+func knowledgeEditorBlocks(workBlocks []provider.KnowledgeBlock, materials []provider.KnowledgeMaterial, revision int) []knowledgeEditBlock {
 	editBlocks := make([]knowledgeEditBlock, 0, len(workBlocks))
 	for i, block := range workBlocks {
 		used := map[string]bool{}
@@ -562,18 +629,20 @@ func (srv *Server) handleKnowledgeArticleDetail(w http.ResponseWriter, r *http.R
 		for _, m := range materials {
 			choices = append(choices, knowledgeMaterialChoice{Material: m, Selected: used[m.ID]})
 		}
-		editBlocks = append(editBlocks, knowledgeEditBlock{Block: block, Materials: choices, Key: knowledgeBlockKey(block, article.WorkingRevision, i)})
+		editBlocks = append(editBlocks, knowledgeEditBlock{Block: block, Materials: choices, Key: knowledgeBlockKey(block, revision, i)})
 	}
-	diffs := knowledgeDiffs(revisions)
-	data := map[string]any{"WritingModes": provider.WritingModes(), "WritingPurpose": req.WritingPurpose, "WorkWritingPurpose": workReq.WritingPurpose, "Exclusions": req.Exclusions, "Article": article, "Selected": selected, "SelectedRevision": selectedRevision, "EvidenceState": evidenceState, "EvidenceReason": evidenceReason, "Blocks": views, "Issues": issues, "Topics": topics, "Revisions": revisions, "Reviews": reviews, "Feedback": feedback, "Executions": executions, "EditBlocks": editBlocks, "EditTitle": workTitle, "WorkHash": workHash, "Materials": materials, "Diffs": diffs, "CSRF": auth.CSRFValue(r)}
-	plan, planErr := srv.store.GetKnowledgeWritingPlan(r.Context(), article.ID)
+	return editBlocks
+}
+
+func (srv *Server) renderKnowledgeArticleDetail(w http.ResponseWriter, r *http.Request, id string, req provider.KnowledgeArticleRequest, data map[string]any) {
+	plan, planErr := srv.store.GetKnowledgeWritingPlan(r.Context(), id)
 	if planErr != nil && !errors.Is(planErr, store.ErrNotFound) {
 		http.Error(w, "读取写作计划失败", 500)
 		return
 	}
 	data["WritingPlan"] = plan
 	data["Coverage"], data["Candidates"] = req.Coverage, req.Candidates
-	updates, e := srv.store.ListKnowledgeUpdateProposals(r.Context(), article.ID, "")
+	updates, e := srv.store.ListKnowledgeUpdateProposals(r.Context(), id, "")
 	if e != nil {
 		http.Error(w, "读取更新提案失败", 500)
 		return
@@ -655,126 +724,8 @@ func (srv *Server) handleKnowledgeArticleAction(w http.ResponseWriter, r *http.R
 		return
 	}
 	action := r.FormValue("action")
-	switch action {
-	case "plan_save":
-		_, err = srv.store.EditKnowledgeWritingPlanPurpose(r.Context(), id, expected, r.FormValue("plan_hash"), r.FormValue("outline"), r.FormValue("writing_mode"))
-	case "plan_confirm":
-		plan, getErr := srv.store.GetKnowledgeWritingPlan(r.Context(), id)
-		if getErr != nil {
-			err = getErr
-			break
-		}
-		if outline := r.FormValue("outline"); outline != "" && outline != plan.Request.Topic.Outline {
-			err = fmt.Errorf("大纲已修改，请先保存计划，再确认")
-			break
-		}
-		if mode := r.FormValue("writing_mode"); mode != "" && (plan.Request.WritingPurpose == nil || mode != plan.Request.WritingPurpose.Mode) {
-			err = fmt.Errorf("用途已修改，请先保存计划，再确认")
-			break
-		}
-		_, err = srv.store.ConfirmKnowledgeWritingPlan(r.Context(), id, expected, r.FormValue("plan_hash"))
-	case "revise_purpose":
-		if !srv.cfg.PodAvailable() {
-			err = fmt.Errorf("POD_* 配置不完整")
-		} else {
-			err = srv.store.QueueKnowledgePurposeRevision(r.Context(), id, expected, r.FormValue("writing_mode"), r.FormValue("instructions"), srv.cfg.KnowledgeReviewModel())
-		}
-	case "feedback":
-		err = srv.store.RecordKnowledgeFeedback(r.Context(), id, expected, r.FormValue("category"), r.FormValue("comment"))
-	case "review", "revise":
-		if !srv.cfg.PodAvailable() {
-			err = fmt.Errorf("POD_* 配置不完整")
-		} else {
-			err = srv.store.QueueKnowledgeRevision(r.Context(), id, expected, r.FormValue("instructions"), srv.cfg.KnowledgeReviewModel(), action == "revise")
-		}
-	case "save":
-		working, getErr := srv.store.GetKnowledgeRevision(r.Context(), id, expected)
-		if getErr != nil {
-			err = getErr
-			break
-		}
-		var req provider.KnowledgeArticleRequest
-		if err = json.Unmarshal([]byte(working.InputJSON), &req); err != nil {
-			break
-		}
-		library, _, getErr := srv.store.BuildKnowledgeArticleRequest(r.Context(), article.ProfileID, article.Provider)
-		if getErr != nil {
-			err = getErr
-			break
-		}
-		available := map[string]provider.KnowledgeMaterial{}
-		for _, m := range req.Materials {
-			available[m.ID] = m
-		}
-		for _, m := range library.Materials {
-			available[m.ID] = m
-		}
-		if err = r.ParseForm(); err != nil {
-			break
-		}
-		texts := r.Form["block_text"]
-		if len(texts) < 2 || len(texts) > 60 {
-			err = store.ErrInvalidEditorialState
-			break
-		}
-		var previousBlocks []provider.KnowledgeBlock
-		if err = json.Unmarshal([]byte(working.BlocksJSON), &previousBlocks); err != nil {
-			break
-		}
-		purposeSections := map[string]string{}
-		for _, block := range previousBlocks {
-			purposeSections[block.ID] = block.PurposeSection
-		}
-		used := map[string]bool{}
-		var blocks []provider.KnowledgeBlock
-		for i, text := range texts {
-			ids := r.Form[fmt.Sprintf("block_material_%d", i)]
-			for _, mid := range ids {
-				used[mid] = true
-			}
-			var quotes []provider.KnowledgeQuote
-			if raw := r.FormValue(fmt.Sprintf("block_quotes_%d", i)); raw != "" {
-				if json.Unmarshal([]byte(raw), &quotes) != nil {
-					err = store.ErrInvalidEditorialState
-					break
-				}
-			}
-			blockID := r.FormValue(fmt.Sprintf("block_id_%d", i))
-			purposeSection := purposeSections[blockID]
-			if blockID == "" && i < len(previousBlocks) {
-				purposeSection = previousBlocks[i].PurposeSection
-			}
-			blocks = append(blocks, provider.KnowledgeBlock{ID: blockID, PurposeSection: purposeSection, Text: text, Kind: r.FormValue(fmt.Sprintf("block_kind_%d", i)), MaterialIDs: ids, Quotes: quotes})
-		}
-		for _, mid := range r.Form["extra_material"] {
-			used[mid] = true
-		}
-		req.Materials = nil
-		for mid := range used {
-			m, ok := available[mid]
-			if !ok {
-				err = store.ErrInvalidEditorialState
-				break
-			}
-			req.Materials = append(req.Materials, m)
-		}
-		if err == nil {
-			_, err = srv.store.SaveKnowledgeDraft(r.Context(), id, expected, r.FormValue("title"), blocks, req)
-		}
-	default:
-		err = store.ErrInvalidEditorialState
-	}
-	if err != nil {
-		code := 400
-		if errors.Is(err, store.ErrConflict) {
-			code = 409
-		}
-		if strings.Contains(r.Header.Get("Accept"), "application/json") {
-			http.Error(w, err.Error(), code)
-			return
-		}
-		w.WriteHeader(code)
-		_ = srv.tmpl.Render(w, "knowledge_action_error.html", map[string]any{"Error": err.Error(), "Article": article, "DraftTitle": r.FormValue("title"), "DraftBlocks": r.Form["block_text"], "DraftOutline": r.FormValue("outline"), "DraftInstructions": r.FormValue("instructions"), "DraftWritingMode": r.FormValue("writing_mode")})
+	if err := srv.applyKnowledgeArticleAction(r, article, id, expected, action); err != nil {
+		srv.writeKnowledgeArticleActionError(w, r, article, err)
 		return
 	}
 	target := fmt.Sprintf("/knowledge-articles/%s?revision=%d", id, article.WorkingRevision)
@@ -792,6 +743,141 @@ func (srv *Server) handleKnowledgeArticleAction(w http.ResponseWriter, r *http.R
 		return
 	}
 	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func (srv *Server) applyKnowledgeArticleAction(r *http.Request, article *store.KnowledgeArticleRecord, id string, expected int, action string) error {
+	var err error
+	switch action {
+	case "plan_save":
+		_, err = srv.store.EditKnowledgeWritingPlanPurpose(r.Context(), id, expected, r.FormValue("plan_hash"), r.FormValue("outline"), r.FormValue("writing_mode"))
+	case "plan_confirm":
+		return srv.confirmKnowledgeArticlePlan(r, id, expected)
+	case "revise_purpose":
+		if !srv.cfg.PodAvailable() {
+			err = fmt.Errorf("POD_* 配置不完整")
+		} else {
+			err = srv.store.QueueKnowledgePurposeRevision(r.Context(), id, expected, r.FormValue("writing_mode"), r.FormValue("instructions"), srv.cfg.KnowledgeReviewModel())
+		}
+	case "feedback":
+		err = srv.store.RecordKnowledgeFeedback(r.Context(), id, expected, r.FormValue("category"), r.FormValue("comment"))
+	case "review", "revise":
+		if !srv.cfg.PodAvailable() {
+			err = fmt.Errorf("POD_* 配置不完整")
+		} else {
+			err = srv.store.QueueKnowledgeRevision(r.Context(), id, expected, r.FormValue("instructions"), srv.cfg.KnowledgeReviewModel(), action == "revise")
+		}
+	case "save":
+		return srv.saveKnowledgeArticleDraft(r, article, id, expected)
+	default:
+		err = store.ErrInvalidEditorialState
+	}
+	return err
+}
+
+func (srv *Server) confirmKnowledgeArticlePlan(r *http.Request, id string, expected int) error {
+	plan, getErr := srv.store.GetKnowledgeWritingPlan(r.Context(), id)
+	if getErr != nil {
+		return getErr
+	}
+	if outline := r.FormValue("outline"); outline != "" && outline != plan.Request.Topic.Outline {
+		return fmt.Errorf("大纲已修改，请先保存计划，再确认")
+	}
+	if mode := r.FormValue("writing_mode"); mode != "" && (plan.Request.WritingPurpose == nil || mode != plan.Request.WritingPurpose.Mode) {
+		return fmt.Errorf("用途已修改，请先保存计划，再确认")
+	}
+	_, err := srv.store.ConfirmKnowledgeWritingPlan(r.Context(), id, expected, r.FormValue("plan_hash"))
+	return err
+}
+
+func (srv *Server) saveKnowledgeArticleDraft(r *http.Request, article *store.KnowledgeArticleRecord, id string, expected int) error {
+	working, getErr := srv.store.GetKnowledgeRevision(r.Context(), id, expected)
+	if getErr != nil {
+		return getErr
+	}
+	var req provider.KnowledgeArticleRequest
+	if err := json.Unmarshal([]byte(working.InputJSON), &req); err != nil {
+		return err
+	}
+	library, _, getErr := srv.store.BuildKnowledgeArticleRequest(r.Context(), article.ProfileID, article.Provider)
+	if getErr != nil {
+		return getErr
+	}
+	available := map[string]provider.KnowledgeMaterial{}
+	for _, m := range req.Materials {
+		available[m.ID] = m
+	}
+	for _, m := range library.Materials {
+		available[m.ID] = m
+	}
+	blocks, used, err := parseKnowledgeDraftBlocks(r, working.BlocksJSON)
+	if err != nil {
+		return err
+	}
+	for _, mid := range r.Form["extra_material"] {
+		used[mid] = true
+	}
+	req.Materials = nil
+	for mid := range used {
+		m, ok := available[mid]
+		if !ok {
+			return store.ErrInvalidEditorialState
+		}
+		req.Materials = append(req.Materials, m)
+	}
+	_, err = srv.store.SaveKnowledgeDraft(r.Context(), id, expected, r.FormValue("title"), blocks, req)
+	return err
+}
+
+func parseKnowledgeDraftBlocks(r *http.Request, previousJSON string) ([]provider.KnowledgeBlock, map[string]bool, error) {
+	if err := r.ParseForm(); err != nil {
+		return nil, nil, err
+	}
+	texts := r.Form["block_text"]
+	if len(texts) < 2 || len(texts) > 60 {
+		return nil, nil, store.ErrInvalidEditorialState
+	}
+	var previousBlocks []provider.KnowledgeBlock
+	if err := json.Unmarshal([]byte(previousJSON), &previousBlocks); err != nil {
+		return nil, nil, err
+	}
+	purposeSections := map[string]string{}
+	for _, block := range previousBlocks {
+		purposeSections[block.ID] = block.PurposeSection
+	}
+	used := map[string]bool{}
+	var blocks []provider.KnowledgeBlock
+	for i, text := range texts {
+		ids := r.Form[fmt.Sprintf("block_material_%d", i)]
+		for _, mid := range ids {
+			used[mid] = true
+		}
+		var quotes []provider.KnowledgeQuote
+		if raw := r.FormValue(fmt.Sprintf("block_quotes_%d", i)); raw != "" {
+			if json.Unmarshal([]byte(raw), &quotes) != nil {
+				return nil, nil, store.ErrInvalidEditorialState
+			}
+		}
+		blockID := r.FormValue(fmt.Sprintf("block_id_%d", i))
+		purposeSection := purposeSections[blockID]
+		if blockID == "" && i < len(previousBlocks) {
+			purposeSection = previousBlocks[i].PurposeSection
+		}
+		blocks = append(blocks, provider.KnowledgeBlock{ID: blockID, PurposeSection: purposeSection, Text: text, Kind: r.FormValue(fmt.Sprintf("block_kind_%d", i)), MaterialIDs: ids, Quotes: quotes})
+	}
+	return blocks, used, nil
+}
+
+func (srv *Server) writeKnowledgeArticleActionError(w http.ResponseWriter, r *http.Request, article *store.KnowledgeArticleRecord, err error) {
+	code := 400
+	if errors.Is(err, store.ErrConflict) {
+		code = 409
+	}
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		http.Error(w, err.Error(), code)
+		return
+	}
+	w.WriteHeader(code)
+	_ = srv.tmpl.Render(w, "knowledge_action_error.html", map[string]any{"Error": err.Error(), "Article": article, "DraftTitle": r.FormValue("title"), "DraftBlocks": r.Form["block_text"], "DraftOutline": r.FormValue("outline"), "DraftInstructions": r.FormValue("instructions"), "DraftWritingMode": r.FormValue("writing_mode")})
 }
 
 func (srv *Server) handleKnowledgeCandidate(w http.ResponseWriter, r *http.Request) {

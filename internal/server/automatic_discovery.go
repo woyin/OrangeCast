@@ -10,6 +10,7 @@ import (
 
 	"github.com/woyin/orangecast/internal/models"
 	"github.com/woyin/orangecast/internal/provider"
+	"github.com/woyin/orangecast/internal/store"
 )
 
 const automaticDiscoveryInterval = 5 * time.Minute
@@ -167,6 +168,32 @@ func (srv *Server) failAutomaticProposalBatch(ctx context.Context, batch *models
 // an approval gate under ADR-0022, while Scout's wire contract still groups
 // evidence materials for prompt presentation.
 func (srv *Server) automaticDiscoveryRequest(ctx context.Context, profile *models.EditorialProfile, providerName string, changes []*models.MaterialChange) (provider.ScoutRequest, error) {
+	materials, err := srv.discoveryWindowMaterials(ctx, profile.ID, providerName, changes)
+	if err != nil {
+		return provider.ScoutRequest{}, err
+	}
+	historical := srv.recallDiscoveryMaterials(ctx, profile.ID, providerName, materials)
+	// R15：有界作品历史（精确记录，供重复检查与 follow_up 论证）。
+	works, err := srv.store.ListCreationHistory(ctx, profile.ID)
+	if err != nil {
+		return provider.ScoutRequest{}, err
+	}
+	const maxHistoricalWorks = 10
+	historyView := make([]provider.ScoutHistoricalWork, 0, maxHistoricalWorks)
+	for i, work := range works {
+		if i >= maxHistoricalWorks {
+			break
+		}
+		historyView = append(historyView, provider.ScoutHistoricalWork{Title: work.Title, CoreClaim: work.CoreClaim, Status: work.Status})
+	}
+	themes := []provider.ScoutTheme{{ID: "automatic-discovery", Name: "近期学习变化", Description: "仅使用当前 DiscoveryWindow 中已审学习成果；每条候选必须覆盖至少两个不同 Episode，且必须引用至少一条当前窗口材料（新增价值）。", Materials: materials}}
+	if len(historical) > 0 {
+		themes = append(themes, provider.ScoutTheme{ID: "historical-context", Name: "历史相关素材（有限召回）", Description: "仅供对照与延续；候选不得只由本组材料构成。", Materials: historical})
+	}
+	return provider.ScoutRequest{Audience: profile.TargetAudience, Voice: profile.Voice, Mode: provider.ScoutModeCrossEpisode, ProposalCount: scoutProposalTarget, Themes: themes, HistoricalWorks: historyView}, nil
+}
+
+func (srv *Server) discoveryWindowMaterials(ctx context.Context, profileID, providerName string, changes []*models.MaterialChange) ([]provider.ArticleMaterial, error) {
 	materials := make([]provider.ArticleMaterial, 0, len(changes))
 	sources := map[string]bool{}
 	seen := map[string]bool{}
@@ -176,30 +203,38 @@ func (srv *Server) automaticDiscoveryRequest(ctx context.Context, profile *model
 		}
 		keyPoint, err := srv.store.GetKeyPoint(ctx, change.KeyPointID)
 		if err != nil {
-			return provider.ScoutRequest{}, err
+			return nil, err
 		}
-		if keyPoint.SourceType != models.SourceEpisode || keyPoint.QualityStatus != models.KeyPointReady && keyPoint.QualityStatus != models.KeyPointOwnerConfirmed || keyPoint.StaleAt != "" {
-			return provider.ScoutRequest{}, fmt.Errorf("DiscoveryWindow 包含不可用 KeyPoint")
+		if keyPoint.SourceType != models.SourceEpisode || !isDiscoveryKeyPointReady(keyPoint) {
+			return nil, fmt.Errorf("DiscoveryWindow 包含不可用 KeyPoint")
 		}
-		eligible, err := srv.store.IsKeyPointEligibleForProfile(ctx, profile.ID, keyPoint.ID)
+		eligible, err := srv.store.IsKeyPointEligibleForProfile(ctx, profileID, keyPoint.ID)
 		if err != nil || !eligible {
-			return provider.ScoutRequest{}, fmt.Errorf("DiscoveryWindow 包含与画像不相关的 KeyPoint")
+			return nil, fmt.Errorf("DiscoveryWindow 包含与画像不相关的 KeyPoint")
 		}
 		canSend, err := srv.store.CanSendSourceToProvider(ctx, keyPoint.SourceType, keyPoint.SourceID, providerName)
 		if err != nil || !canSend {
-			return provider.ScoutRequest{}, fmt.Errorf("DiscoveryWindow 包含不可发送给 Scout 的素材")
+			return nil, fmt.Errorf("DiscoveryWindow 包含不可发送给 Scout 的素材")
 		}
 		var citations []string
 		if err := json.Unmarshal([]byte(keyPoint.CitationsJSON), &citations); err != nil || len(citations) == 0 {
-			return provider.ScoutRequest{}, fmt.Errorf("DiscoveryWindow 包含无 Citation KeyPoint")
+			return nil, fmt.Errorf("DiscoveryWindow 包含无 Citation KeyPoint")
 		}
 		materials = append(materials, provider.ArticleMaterial{KeyPointID: keyPoint.ID, SourceID: keyPoint.SourceID, SourceTitle: keyPoint.SourceTitle, Content: keyPoint.Content, Description: keyPoint.Description, Citations: citations})
 		sources[keyPoint.SourceID] = true
 		seen[keyPoint.ID] = true
 	}
 	if len(materials) < 2 || len(sources) < 2 {
-		return provider.ScoutRequest{}, fmt.Errorf("自动发现需要至少两个不同 Episode 的已审学习成果")
+		return nil, fmt.Errorf("自动发现需要至少两个不同 Episode 的已审学习成果")
 	}
+	return materials, nil
+}
+
+func isDiscoveryKeyPointReady(keyPoint *store.KeyPointRow) bool {
+	return (keyPoint.QualityStatus == models.KeyPointReady || keyPoint.QualityStatus == models.KeyPointOwnerConfirmed) && keyPoint.StaleAt == ""
+}
+
+func (srv *Server) recallDiscoveryMaterials(ctx context.Context, profileID, providerName string, materials []provider.ArticleMaterial) []provider.ArticleMaterial {
 	// R15：有界历史召回——以当前窗口材料为种子，语义检索有限历史相关素材；
 	// 逐项遵守 Provider 策略与画像资格，不发送全库，不合格项静默跳过（召回尽力而为）。
 	const maxHistoricalMaterials = 6
@@ -224,43 +259,32 @@ func (srv *Server) automaticDiscoveryRequest(ctx context.Context, profile *model
 			if currentIDs[kp.ID] || historySeen[kp.ID] {
 				continue
 			}
-			if kp.QualityStatus != models.KeyPointReady && kp.QualityStatus != models.KeyPointOwnerConfirmed || kp.StaleAt != "" {
-				continue
+			if material := srv.recalledDiscoveryMaterial(ctx, profileID, providerName, kp); material != nil {
+				historySeen[kp.ID] = true
+				historical = append(historical, *material)
 			}
-			eligible, err := srv.store.IsKeyPointEligibleForProfile(ctx, profile.ID, kp.ID)
-			if err != nil || !eligible {
-				continue // R15 复核：画像资格逐条校验，错误或不相关均排除
-			}
-			canSend, err := srv.store.CanSendSourceToProvider(ctx, kp.SourceType, kp.SourceID, providerName)
-			if err != nil || !canSend {
-				continue // LocalOnly/撤销授权：历史材料同样逐项遵守策略
-			}
-			var citations []string
-			if err := json.Unmarshal([]byte(kp.CitationsJSON), &citations); err != nil || len(citations) == 0 {
-				continue
-			}
-			historySeen[kp.ID] = true
-			historical = append(historical, provider.ArticleMaterial{KeyPointID: kp.ID, SourceID: kp.SourceID, SourceTitle: kp.SourceTitle, Content: kp.Content, Description: kp.Description, Citations: citations})
 		}
 	}
-	// R15：有界作品历史（精确记录，供重复检查与 follow_up 论证）。
-	works, err := srv.store.ListCreationHistory(ctx, profile.ID)
-	if err != nil {
-		return provider.ScoutRequest{}, err
+	return historical
+}
+
+func (srv *Server) recalledDiscoveryMaterial(ctx context.Context, profileID, providerName string, kp *store.KeyPointRow) *provider.ArticleMaterial {
+	if kp.QualityStatus != models.KeyPointReady && kp.QualityStatus != models.KeyPointOwnerConfirmed || kp.StaleAt != "" {
+		return nil
 	}
-	const maxHistoricalWorks = 10
-	historyView := make([]provider.ScoutHistoricalWork, 0, maxHistoricalWorks)
-	for i, work := range works {
-		if i >= maxHistoricalWorks {
-			break
-		}
-		historyView = append(historyView, provider.ScoutHistoricalWork{Title: work.Title, CoreClaim: work.CoreClaim, Status: work.Status})
+	eligible, err := srv.store.IsKeyPointEligibleForProfile(ctx, profileID, kp.ID)
+	if err != nil || !eligible {
+		return nil
 	}
-	themes := []provider.ScoutTheme{{ID: "automatic-discovery", Name: "近期学习变化", Description: "仅使用当前 DiscoveryWindow 中已审学习成果；每条候选必须覆盖至少两个不同 Episode，且必须引用至少一条当前窗口材料（新增价值）。", Materials: materials}}
-	if len(historical) > 0 {
-		themes = append(themes, provider.ScoutTheme{ID: "historical-context", Name: "历史相关素材（有限召回）", Description: "仅供对照与延续；候选不得只由本组材料构成。", Materials: historical})
+	canSend, err := srv.store.CanSendSourceToProvider(ctx, kp.SourceType, kp.SourceID, providerName)
+	if err != nil || !canSend {
+		return nil
 	}
-	return provider.ScoutRequest{Audience: profile.TargetAudience, Voice: profile.Voice, Mode: provider.ScoutModeCrossEpisode, ProposalCount: scoutProposalTarget, Themes: themes, HistoricalWorks: historyView}, nil
+	var citations []string
+	if err := json.Unmarshal([]byte(kp.CitationsJSON), &citations); err != nil || len(citations) == 0 {
+		return nil
+	}
+	return &provider.ArticleMaterial{KeyPointID: kp.ID, SourceID: kp.SourceID, SourceTitle: kp.SourceTitle, Content: kp.Content, Description: kp.Description, Citations: citations}
 }
 
 // automaticCreationProposals 严格校验 Scout 输出（C05/R15）：
@@ -303,36 +327,7 @@ func (srv *Server) automaticCreationProposals(ctx context.Context, profileID, ba
 	}
 	out := make([]models.CreationProposal, 0, len(result.Proposals))
 	for _, candidate := range result.Proposals {
-		// C05：伪造素材 ID 的候选直接丢弃（不静默改为空材料集）。
-		fabricated := false
-		for _, id := range candidate.CandidateKeyPointIDs {
-			if !sentIDs[id] {
-				fabricated = true
-				break
-			}
-		}
-		if fabricated || len(candidate.CandidateKeyPointIDs) == 0 {
-			continue
-		}
-		// R15：新增价值——必须引用至少一条当前窗口材料，纯历史重组被挡。
-		citesCurrent := false
-		for _, id := range candidate.CandidateKeyPointIDs {
-			if currentIDs[id] {
-				citesCurrent = true
-				break
-			}
-		}
-		if !citesCurrent {
-			continue
-		}
-		// 跨集要求：候选引用的素材须来自至少两个不同 Episode。
-		srcSet := map[string]bool{}
-		for _, id := range candidate.CandidateKeyPointIDs {
-			if src := sourceOfMaterial[id]; src != "" {
-				srcSet[src] = true
-			}
-		}
-		if len(srcSet) < 2 {
+		if !validAutomaticProposalMaterials(candidate.CandidateKeyPointIDs, sentIDs, currentIDs, sourceOfMaterial) {
 			continue
 		}
 		if strings.TrimSpace(candidate.Title) == "" || strings.TrimSpace(candidate.Thesis) == "" {
@@ -345,32 +340,7 @@ func (srv *Server) automaticCreationProposals(ctx context.Context, profileID, ba
 		// 分别作用于规范化标题与主张：
 		//   HardDuplicate：已有提案/作品历史的标题与主张双 near-dup → 丢弃；
 		//   possible_duplicate：单项 near-dup → 保留并标记来历。
-		hardDuplicate := seenExact[titleKey+"\x00"+claimKey]
-		for _, pair := range seenPairs {
-			if editorialTitleNearDuplicate(titleKey, []string{pair.title}) &&
-				editorialTitleNearDuplicate(claimKey, []string{pair.claim}) {
-				hardDuplicate = true
-				break
-			}
-		}
-		historyMatchIDs := []string{}
-		for _, work := range history {
-			wTitle := normalizeEditorialTitle(work.Title)
-			wClaim := normalizeEditorialTitle(work.CoreClaim)
-			if wTitle == titleKey && wClaim == claimKey {
-				hardDuplicate = true
-				continue
-			}
-			titleNear := editorialTitleNearDuplicate(titleKey, []string{wTitle})
-			claimNear := editorialTitleNearDuplicate(claimKey, []string{wClaim})
-			if titleNear && claimNear {
-				hardDuplicate = true
-				continue
-			}
-			if titleNear || claimNear {
-				historyMatchIDs = append(historyMatchIDs, work.ID)
-			}
-		}
+		hardDuplicate, historyMatchIDs := automaticProposalHistoryMatches(titleKey, claimKey, seenExact[titleKey+"\x00"+claimKey], seenPairs, history)
 		if hardDuplicate {
 			continue
 		}
@@ -381,7 +351,7 @@ func (srv *Server) automaticCreationProposals(ctx context.Context, profileID, ba
 		// R15（复核）：两个事实可同时成立——组合格式保留完整信息：
 		// "follow_up_with_new_evidence;possible_duplicate:<ids>"。
 		var markers []string
-		if candidate.Kind == "follow_up" && citesCurrent {
+		if candidate.Kind == "follow_up" {
 			markers = append(markers, "follow_up_with_new_evidence")
 		}
 		if len(historyMatchIDs) > 0 {
@@ -393,4 +363,70 @@ func (srv *Server) automaticCreationProposals(ctx context.Context, profileID, ba
 		seenPairs = append(seenPairs, struct{ title, claim string }{titleKey, claimKey})
 	}
 	return out, nil
+}
+
+func validAutomaticProposalMaterials(ids []string, sentIDs, currentIDs map[string]bool, sourceOfMaterial map[string]string) bool {
+	// C05：伪造素材 ID 的候选直接丢弃（不静默改为空材料集）。
+	fabricated := false
+	for _, id := range ids {
+		if !sentIDs[id] {
+			fabricated = true
+			break
+		}
+	}
+	if fabricated || len(ids) == 0 {
+		return false
+	}
+	// R15：新增价值——必须引用至少一条当前窗口材料，纯历史重组被挡。
+	citesCurrent := false
+	for _, id := range ids {
+		if currentIDs[id] {
+			citesCurrent = true
+			break
+		}
+	}
+	if !citesCurrent {
+		return false
+	}
+	// 跨集要求：候选引用的素材须来自至少两个不同 Episode。
+	srcSet := map[string]bool{}
+	for _, id := range ids {
+		if src := sourceOfMaterial[id]; src != "" {
+			srcSet[src] = true
+		}
+	}
+	if len(srcSet) < 2 {
+		return false
+	}
+	return true
+}
+
+func automaticProposalHistoryMatches(titleKey, claimKey string, exact bool, seenPairs []struct{ title, claim string }, history []*models.CreationHistory) (bool, []string) {
+	hardDuplicate := exact
+	for _, pair := range seenPairs {
+		if editorialTitleNearDuplicate(titleKey, []string{pair.title}) &&
+			editorialTitleNearDuplicate(claimKey, []string{pair.claim}) {
+			hardDuplicate = true
+			break
+		}
+	}
+	historyMatchIDs := []string{}
+	for _, work := range history {
+		wTitle := normalizeEditorialTitle(work.Title)
+		wClaim := normalizeEditorialTitle(work.CoreClaim)
+		if wTitle == titleKey && wClaim == claimKey {
+			hardDuplicate = true
+			continue
+		}
+		titleNear := editorialTitleNearDuplicate(titleKey, []string{wTitle})
+		claimNear := editorialTitleNearDuplicate(claimKey, []string{wClaim})
+		if titleNear && claimNear {
+			hardDuplicate = true
+			continue
+		}
+		if titleNear || claimNear {
+			historyMatchIDs = append(historyMatchIDs, work.ID)
+		}
+	}
+	return hardDuplicate, historyMatchIDs
 }

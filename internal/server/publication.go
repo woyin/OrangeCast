@@ -235,38 +235,14 @@ func (srv *Server) claimMapSources(r *http.Request, revision *models.ArticleRevi
 		return nil, err
 	}
 	var reviewedNotes map[string]provider.ClaimOwnerNote
-	used := map[string]bool{}
-	for _, entry := range entries {
-		for _, id := range entry.MaterialIDs {
-			used[id] = true
-		}
-	}
 	seen := map[string]bool{}
 	var sources []string
-	// 排序保证来源输出确定性（map 迭代无序）。
-	ids := make([]string, 0, len(used))
-	for id := range used {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
+	for _, id := range claimMapMaterialIDs(entries) {
 		keyPoint, kpErr := srv.store.GetKeyPoint(r.Context(), id)
 		if kpErr == nil {
-			usable, err := srv.store.CanUseSourceForPublication(r.Context(), profileID, keyPoint.SourceType, keyPoint.SourceID)
-			if err != nil || !usable {
-				return nil, fmt.Errorf("Source %s/%s 已归档或不可用", keyPoint.SourceType, keyPoint.SourceID)
-			}
-			var citations []string
-			if err := json.Unmarshal([]byte(keyPoint.CitationsJSON), &citations); err != nil {
+			title, err := srv.claimKeyPointSourceTitle(r, profileID, keyPoint)
+			if err != nil {
 				return nil, err
-			}
-			valid, err := srv.store.ValidateSourceCitations(r.Context(), keyPoint.SourceType, keyPoint.SourceID, citations)
-			if err != nil || !valid {
-				return nil, fmt.Errorf("KeyPoint %s 的 Citation 已失效", keyPoint.ID)
-			}
-			title := strings.TrimSpace(keyPoint.SourceTitle)
-			if title == "" {
-				title = fmt.Sprintf("%s · %s", keyPoint.SourceType, keyPoint.SourceID)
 			}
 			sourceKey := string(keyPoint.SourceType) + "\x00" + keyPoint.SourceID
 			if !seen[sourceKey] {
@@ -278,61 +254,9 @@ func (srv *Server) claimMapSources(r *http.Request, revision *models.ArticleRevi
 		if !errors.Is(kpErr, store.ErrNotFound) {
 			return nil, kpErr
 		}
-		// R23：OwnerNote 材料——精确加载笔记并重验其来源归档/可发布策略与
-		// citations/references；来源按底层 source 去重，不把 note ID 当 KeyPoint。
-		// ErrNotFound（材料已不存在）→ 409 文案；真实 DB 错误 → 500（可被调用方区分）。
-		note, noteErr := srv.store.GetOwnerNote(r.Context(), id)
-		if noteErr != nil {
-			if errors.Is(noteErr, store.ErrNotFound) {
-				return nil, fmt.Errorf("材料 %s 已不存在", id)
-			}
-			return nil, publicationDBError{fmt.Errorf("读取笔记 %s 失败: %w", id, noteErr)}
-		}
-		if reviewedNotes == nil {
-			reviewInput, err := srv.store.GetPassedClaimReviewInput(r.Context(), revision.ID)
-			if err != nil {
-				return nil, publicationDBError{fmt.Errorf("读取已通过的主张审校快照失败: %w", err)}
-			}
-			reviewedNotes = make(map[string]provider.ClaimOwnerNote, len(reviewInput.OwnerNotes))
-			for _, reviewed := range reviewInput.OwnerNotes {
-				reviewedNotes[reviewed.ID] = reviewed
-			}
-		}
-		frozen, ok := reviewedNotes[note.ID]
-		if !ok {
-			return nil, fmt.Errorf("个人笔记 %s 不在该修订的主张审校快照中", note.ID)
-		}
-		if note.Revision != frozen.Revision || note.Kind != frozen.Kind || note.Content != frozen.Content ||
-			note.SourceType != frozen.SourceType || note.SourceID != frozen.SourceID {
-			return nil, fmt.Errorf("个人笔记 %s 在审校后已修改，请重新生成并审校文章", note.ID)
-		}
-		usable, err := srv.store.CanUseSourceForPublication(r.Context(), profileID, models.SourceType(note.SourceType), note.SourceID)
-		if err != nil || !usable {
-			return nil, fmt.Errorf("笔记来源 %s/%s 已归档或不可用", note.SourceType, note.SourceID)
-		}
-		if note.Kind == "source_note" {
-			var citations []string
-			if err := json.Unmarshal([]byte(note.CitationsJSON), &citations); err != nil {
-				return nil, fmt.Errorf("解析笔记引用失败: %w", err)
-			}
-			if len(citations) == 0 {
-				return nil, fmt.Errorf("来源笔记 %s 缺少 Citation", note.ID)
-			}
-			valid, err := srv.store.ValidateSourceCitations(r.Context(), models.SourceType(note.SourceType), note.SourceID, citations)
-			if err != nil || !valid {
-				return nil, fmt.Errorf("来源笔记 %s 的 Citation 已失效", note.ID)
-			}
-		} else if note.Kind == "owner_reflection" {
-			var references []string
-			if err := json.Unmarshal([]byte(note.ReferencesJSON), &references); err != nil {
-				return nil, publicationDBError{fmt.Errorf("解析个人笔记 %s 的 Reference 失败: %w", note.ID, err)}
-			}
-			if len(references) > 0 {
-				valid, err := srv.store.ValidateSourceCitations(r.Context(), models.SourceType(note.SourceType), note.SourceID, references)
-				if err != nil || !valid {
-					return nil, fmt.Errorf("个人笔记 %s 的 Reference 已失效", note.ID)
-				}
-			}
+		note, err := srv.loadClaimOwnerNote(r, revision.ID, profileID, id, &reviewedNotes)
+		if err != nil {
+			return nil, err
 		}
 		sourceKey := string(note.SourceType) + "\x00" + note.SourceID
 		if !seen[sourceKey] {
@@ -341,6 +265,122 @@ func (srv *Server) claimMapSources(r *http.Request, revision *models.ArticleRevi
 		}
 	}
 	return sources, nil
+}
+
+func claimMapMaterialIDs(entries []models.ClaimMapEntry) []string {
+	used := map[string]bool{}
+	for _, entry := range entries {
+		for _, id := range entry.MaterialIDs {
+			used[id] = true
+		}
+	}
+	// 排序保证来源输出确定性（map 迭代无序）。
+	ids := make([]string, 0, len(used))
+	for id := range used {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (srv *Server) claimKeyPointSourceTitle(r *http.Request, profileID string, keyPoint *store.KeyPointRow) (string, error) {
+	usable, err := srv.store.CanUseSourceForPublication(r.Context(), profileID, keyPoint.SourceType, keyPoint.SourceID)
+	if err != nil || !usable {
+		return "", fmt.Errorf("Source %s/%s 已归档或不可用", keyPoint.SourceType, keyPoint.SourceID)
+	}
+	var citations []string
+	if err := json.Unmarshal([]byte(keyPoint.CitationsJSON), &citations); err != nil {
+		return "", err
+	}
+	valid, err := srv.store.ValidateSourceCitations(r.Context(), keyPoint.SourceType, keyPoint.SourceID, citations)
+	if err != nil || !valid {
+		return "", fmt.Errorf("KeyPoint %s 的 Citation 已失效", keyPoint.ID)
+	}
+	title := strings.TrimSpace(keyPoint.SourceTitle)
+	if title == "" {
+		title = fmt.Sprintf("%s · %s", keyPoint.SourceType, keyPoint.SourceID)
+	}
+	return title, nil
+}
+
+func (srv *Server) loadClaimOwnerNote(r *http.Request, revisionID, profileID, id string, reviewedNotes *map[string]provider.ClaimOwnerNote) (*models.OwnerNote, error) {
+	// R23：OwnerNote 材料——精确加载笔记并重验其来源归档/可发布策略与
+	// citations/references；来源按底层 source 去重，不把 note ID 当 KeyPoint。
+	// ErrNotFound（材料已不存在）→ 409 文案；真实 DB 错误 → 500（可被调用方区分）。
+	note, noteErr := srv.store.GetOwnerNote(r.Context(), id)
+	if noteErr != nil {
+		if errors.Is(noteErr, store.ErrNotFound) {
+			return nil, fmt.Errorf("材料 %s 已不存在", id)
+		}
+		return nil, publicationDBError{fmt.Errorf("读取笔记 %s 失败: %w", id, noteErr)}
+	}
+	if *reviewedNotes == nil {
+		var err error
+		*reviewedNotes, err = srv.claimReviewedNotes(r, revisionID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := srv.validateClaimOwnerNote(r, profileID, note, *reviewedNotes); err != nil {
+		return nil, err
+	}
+	return note, nil
+}
+
+func (srv *Server) claimReviewedNotes(r *http.Request, revisionID string) (map[string]provider.ClaimOwnerNote, error) {
+	reviewInput, err := srv.store.GetPassedClaimReviewInput(r.Context(), revisionID)
+	if err != nil {
+		return nil, publicationDBError{fmt.Errorf("读取已通过的主张审校快照失败: %w", err)}
+	}
+	reviewedNotes := make(map[string]provider.ClaimOwnerNote, len(reviewInput.OwnerNotes))
+	for _, reviewed := range reviewInput.OwnerNotes {
+		reviewedNotes[reviewed.ID] = reviewed
+	}
+	return reviewedNotes, nil
+}
+
+func (srv *Server) validateClaimOwnerNote(r *http.Request, profileID string, note *models.OwnerNote, reviewedNotes map[string]provider.ClaimOwnerNote) error {
+	frozen, ok := reviewedNotes[note.ID]
+	if !ok {
+		return fmt.Errorf("个人笔记 %s 不在该修订的主张审校快照中", note.ID)
+	}
+	if note.Revision != frozen.Revision || note.Kind != frozen.Kind || note.Content != frozen.Content ||
+		note.SourceType != frozen.SourceType || note.SourceID != frozen.SourceID {
+		return fmt.Errorf("个人笔记 %s 在审校后已修改，请重新生成并审校文章", note.ID)
+	}
+	usable, err := srv.store.CanUseSourceForPublication(r.Context(), profileID, models.SourceType(note.SourceType), note.SourceID)
+	if err != nil || !usable {
+		return fmt.Errorf("笔记来源 %s/%s 已归档或不可用", note.SourceType, note.SourceID)
+	}
+	return srv.validateClaimOwnerNoteCitations(r, note)
+}
+
+func (srv *Server) validateClaimOwnerNoteCitations(r *http.Request, note *models.OwnerNote) error {
+	if note.Kind == "source_note" {
+		var citations []string
+		if err := json.Unmarshal([]byte(note.CitationsJSON), &citations); err != nil {
+			return fmt.Errorf("解析笔记引用失败: %w", err)
+		}
+		if len(citations) == 0 {
+			return fmt.Errorf("来源笔记 %s 缺少 Citation", note.ID)
+		}
+		valid, err := srv.store.ValidateSourceCitations(r.Context(), models.SourceType(note.SourceType), note.SourceID, citations)
+		if err != nil || !valid {
+			return fmt.Errorf("来源笔记 %s 的 Citation 已失效", note.ID)
+		}
+	} else if note.Kind == "owner_reflection" {
+		var references []string
+		if err := json.Unmarshal([]byte(note.ReferencesJSON), &references); err != nil {
+			return publicationDBError{fmt.Errorf("解析个人笔记 %s 的 Reference 失败: %w", note.ID, err)}
+		}
+		if len(references) > 0 {
+			valid, err := srv.store.ValidateSourceCitations(r.Context(), models.SourceType(note.SourceType), note.SourceID, references)
+			if err != nil || !valid {
+				return fmt.Errorf("个人笔记 %s 的 Reference 已失效", note.ID)
+			}
+		}
+	}
+	return nil
 }
 
 func markdownSourceList(sources []string) string {

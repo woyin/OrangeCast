@@ -64,87 +64,16 @@ func (srv *Server) currentKnowledgeEmbeddingConfig(ctx context.Context, id strin
 func (srv *Server) handleKnowledgeSemantic(w http.ResponseWriter, r *http.Request) {
 	var job *models.ProcessingJob
 	var err error
-	if r.Method == http.MethodGet {
-		if key := r.URL.Query().Get("request_key"); key != "" {
-			if _, e := uuid.Parse(key); e != nil {
-				semanticHTTPError(w, store.ErrInvalidEditorialState)
-				return
-			}
-			var jobID sql.NullString
-			if r.URL.Query().Get("request_action") == "query" {
-				err = srv.store.DB.QueryRowContext(r.Context(), `SELECT job_id FROM knowledge_query_requests WHERE request_key=?`, key).Scan(&jobID)
-			} else if r.URL.Query().Get("request_action") == "preflight" {
-				err = srv.store.DB.QueryRowContext(r.Context(), `SELECT job_id FROM knowledge_embedding_requests WHERE request_key=?`, "preflight:"+key).Scan(&jobID)
-			} else if r.URL.Query().Get("request_action") == "retry" {
-				err = srv.store.DB.QueryRowContext(r.Context(), `SELECT job_id FROM knowledge_embedding_requests WHERE request_key=?`, "retry:"+key).Scan(&jobID)
-			} else {
-				err = store.ErrInvalidEditorialState
-			}
-			if errors.Is(err, sql.ErrNoRows) || (err == nil && !jobID.Valid) {
-				err = store.ErrNotFound
-			}
-			if err == nil {
-				job, err = srv.store.GetJob(r.Context(), jobID.String)
-			}
-		} else if id := r.URL.Query().Get("job_id"); id != "" {
-			job, err = srv.store.GetJob(r.Context(), id)
-		} else {
-			job, err = srv.store.FindKnowledgeQueryEmbeddingJob(r.Context(), r.URL.Query().Get("config_id"), r.URL.Query().Get("query"))
-		}
-	} else if r.Method == http.MethodPost {
-		var command knowledgeSemanticCommand
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&command) != nil {
-			http.Error(w, "语义搜索请求无效或超过容量", 400)
+	switch r.Method {
+	case http.MethodGet:
+		job, err = srv.findKnowledgeSemanticJob(r)
+	case http.MethodPost:
+		var ok bool
+		job, err, ok = srv.reserveKnowledgeSemanticJob(w, r)
+		if !ok {
 			return
 		}
-		var tail any
-		if decoder.Decode(&tail) != io.EOF {
-			http.Error(w, "只允许一个语义搜索命令", 400)
-			return
-		}
-		switch command.Action {
-		case "preflight":
-			client, e := srv.selector.Embedding()
-			if e != nil {
-				semanticHTTPError(w, e)
-				return
-			}
-			job, _, err = srv.store.ReserveKnowledgeEmbeddingPreflight(r.Context(), command.RequestKey, client.Config())
-		case "query", "evaluation_query":
-			cfg, e := srv.currentKnowledgeEmbeddingConfig(r.Context(), command.ConfigID)
-			if e != nil {
-				semanticHTTPError(w, e)
-				return
-			}
-			if command.Action == "evaluation_query" && command.ExpectedRevision < 1 {
-				semanticHTTPError(w, store.ErrInvalidEditorialState)
-				return
-			}
-			if command.Action == "query" {
-				_, reason, e := srv.store.KnowledgeEmbeddingQualityGate(r.Context(), cfg.ID)
-				if e != nil {
-					semanticHTTPError(w, e)
-					return
-				}
-				if !cfg.SemanticEnabled || reason != "" {
-					http.Error(w, "语义检索尚未通过有效质量准入并开启；请继续使用FTS。", 409)
-					return
-				}
-			}
-			if command.ExpectedRevision > 0 && command.ExpectedRevision != cfg.Revision {
-				semanticHTTPError(w, store.ErrConflict)
-				return
-			}
-			job, _, err = srv.store.ReserveKnowledgeQueryEmbeddingRequest(r.Context(), cfg.ID, command.Query, command.RequestKey)
-		case "retry":
-			job, _, err = srv.store.RetryKnowledgeEmbeddingJob(r.Context(), command.JobID, command.RequestKey, command.ExpectedRevision, command.AllowUnknown)
-		default:
-			http.Error(w, "未知语义搜索操作", 400)
-			return
-		}
-	} else {
+	default:
 		w.WriteHeader(405)
 		return
 	}
@@ -152,6 +81,105 @@ func (srv *Server) handleKnowledgeSemantic(w http.ResponseWriter, r *http.Reques
 		semanticHTTPError(w, err)
 		return
 	}
+	srv.writeKnowledgeSemanticJobState(w, r, job)
+}
+
+func (srv *Server) findKnowledgeSemanticJob(r *http.Request) (*models.ProcessingJob, error) {
+	q := r.URL.Query()
+	if key := q.Get("request_key"); key != "" {
+		return srv.findKnowledgeSemanticJobByRequest(r.Context(), key, q.Get("request_action"))
+	}
+	if id := q.Get("job_id"); id != "" {
+		return srv.store.GetJob(r.Context(), id)
+	}
+	return srv.store.FindKnowledgeQueryEmbeddingJob(r.Context(), q.Get("config_id"), q.Get("query"))
+}
+
+func (srv *Server) findKnowledgeSemanticJobByRequest(ctx context.Context, key, action string) (*models.ProcessingJob, error) {
+	if _, err := uuid.Parse(key); err != nil {
+		return nil, store.ErrInvalidEditorialState
+	}
+	var jobID sql.NullString
+	var err error
+	switch action {
+	case "query":
+		err = srv.store.DB.QueryRowContext(ctx, `SELECT job_id FROM knowledge_query_requests WHERE request_key=?`, key).Scan(&jobID)
+	case "preflight", "retry":
+		err = srv.store.DB.QueryRowContext(ctx, `SELECT job_id FROM knowledge_embedding_requests WHERE request_key=?`, action+":"+key).Scan(&jobID)
+	default:
+		return nil, store.ErrInvalidEditorialState
+	}
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !jobID.Valid) {
+		return nil, store.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return srv.store.GetJob(ctx, jobID.String)
+}
+
+func (srv *Server) reserveKnowledgeSemanticJob(w http.ResponseWriter, r *http.Request) (*models.ProcessingJob, error, bool) {
+	var command knowledgeSemanticCommand
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&command) != nil {
+		http.Error(w, "语义搜索请求无效或超过容量", 400)
+		return nil, nil, false
+	}
+	var tail any
+	if decoder.Decode(&tail) != io.EOF {
+		http.Error(w, "只允许一个语义搜索命令", 400)
+		return nil, nil, false
+	}
+	switch command.Action {
+	case "preflight":
+		client, err := srv.selector.Embedding()
+		if err != nil {
+			return nil, err, true
+		}
+		job, _, err := srv.store.ReserveKnowledgeEmbeddingPreflight(r.Context(), command.RequestKey, client.Config())
+		return job, err, true
+	case "query", "evaluation_query":
+		return srv.reserveKnowledgeSemanticQuery(w, r.Context(), command)
+	case "retry":
+		job, _, err := srv.store.RetryKnowledgeEmbeddingJob(r.Context(), command.JobID, command.RequestKey, command.ExpectedRevision, command.AllowUnknown)
+		return job, err, true
+	default:
+		http.Error(w, "未知语义搜索操作", 400)
+		return nil, nil, false
+	}
+}
+
+func (srv *Server) reserveKnowledgeSemanticQuery(w http.ResponseWriter, ctx context.Context, command knowledgeSemanticCommand) (*models.ProcessingJob, error, bool) {
+	cfg, e := srv.currentKnowledgeEmbeddingConfig(ctx, command.ConfigID)
+	if e != nil {
+		semanticHTTPError(w, e)
+		return nil, nil, false
+	}
+	if command.Action == "evaluation_query" && command.ExpectedRevision < 1 {
+		semanticHTTPError(w, store.ErrInvalidEditorialState)
+		return nil, nil, false
+	}
+	if command.Action == "query" {
+		_, reason, e := srv.store.KnowledgeEmbeddingQualityGate(ctx, cfg.ID)
+		if e != nil {
+			semanticHTTPError(w, e)
+			return nil, nil, false
+		}
+		if !cfg.SemanticEnabled || reason != "" {
+			http.Error(w, "语义检索尚未通过有效质量准入并开启；请继续使用FTS。", 409)
+			return nil, nil, false
+		}
+	}
+	if command.ExpectedRevision > 0 && command.ExpectedRevision != cfg.Revision {
+		semanticHTTPError(w, store.ErrConflict)
+		return nil, nil, false
+	}
+	job, _, err := srv.store.ReserveKnowledgeQueryEmbeddingRequest(ctx, cfg.ID, command.Query, command.RequestKey)
+	return job, err, true
+}
+
+func (srv *Server) writeKnowledgeSemanticJobState(w http.ResponseWriter, r *http.Request, job *models.ProcessingJob) {
 	if job == nil || job.JobType != models.JobKnowledgeEmbedding {
 		http.NotFound(w, r)
 		return

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,47 +84,72 @@ func (srv *Server) handleDailyReview(w http.ResponseWriter, r *http.Request) {
 	}
 	data := map[string]any{"CSRF": auth.CSRFValue(r), "Timezone": prefs.Timezone, "Size": size, "Due": due, "ReviewRuleVersion": store.ReviewRuleVersion, "GeneratedBatches": batches, "DailyAnswers": answers, "Session": session, "StartKey": uuid.NewString(), "EndKey": uuid.NewString()}
 	if session != nil {
-		items, e := srv.store.ListReviewSessionItems(ctx, session.ID)
-		if e != nil {
-			dailyReadError(w, e)
+		views, err := srv.dailyReviewSessionViews(ctx, session.ID)
+		if err != nil {
+			dailyReadError(w, err)
 			return
-		}
-		var views []dailyReviewView
-		for _, item := range items {
-			v := dailyReviewView{Item: item, ActionKey: uuid.NewString()}
-			if item.Revealed {
-				var req provider.KnowledgeArticleRequest
-				var ids []string
-				if json.Unmarshal([]byte(item.InputJSON), &req) != nil || json.Unmarshal([]byte(item.MaterialIDsJSON), &ids) != nil {
-					dailyReadError(w, store.ErrInvalidEditorialState)
-					return
-				}
-				blocks := knowledgeArticleViews(req, []provider.KnowledgeBlock{{Kind: "synthesis", MaterialIDs: ids}})
-				if len(blocks) > 0 {
-					v.Links = blocks[0].Links
-				}
-				v.AnswerHint = item.AnswerBasis
-				for _, link := range v.Links {
-					switch link.Kind {
-					case "excerpt":
-						v.AnswerHint = ""
-					case "practice_question":
-						// Older local enrollments prefixed the optional hint with citation IDs.
-						if strings.HasPrefix(v.AnswerHint, "原文依据片段：") {
-							_, v.AnswerHint, _ = strings.Cut(v.AnswerHint, "；AI 回忆提示（非原文）：")
-						}
-					}
-				}
-				v.History, e = srv.store.LearningReviewAnswerHistory(ctx, item.ItemID)
-				if e != nil {
-					dailyReadError(w, e)
-					return
-				}
-			}
-			views = append(views, v)
 		}
 		data["Items"] = views
 	}
+	if err := srv.loadDailyReviewLists(r, data); err != nil {
+		dailyReadError(w, err)
+		return
+	}
+	if err = srv.tmpl.Render(w, "daily_review.html", data); err != nil {
+		http.Error(w, "渲染每日回顾失败", 500)
+	}
+}
+
+func (srv *Server) dailyReviewSessionViews(ctx context.Context, sessionID string) ([]dailyReviewView, error) {
+	items, e := srv.store.ListReviewSessionItems(ctx, sessionID)
+	if e != nil {
+		return nil, e
+	}
+	var views []dailyReviewView
+	for _, item := range items {
+		v := dailyReviewView{Item: item, ActionKey: uuid.NewString()}
+		if item.Revealed {
+			if err := populateDailyReviewAnswer(&v); err != nil {
+				return nil, err
+			}
+			v.History, e = srv.store.LearningReviewAnswerHistory(ctx, item.ItemID)
+			if e != nil {
+				return nil, e
+			}
+		}
+		views = append(views, v)
+	}
+	return views, nil
+}
+
+func populateDailyReviewAnswer(v *dailyReviewView) error {
+	item := v.Item
+	var req provider.KnowledgeArticleRequest
+	var ids []string
+	if json.Unmarshal([]byte(item.InputJSON), &req) != nil || json.Unmarshal([]byte(item.MaterialIDsJSON), &ids) != nil {
+		return store.ErrInvalidEditorialState
+	}
+	blocks := knowledgeArticleViews(req, []provider.KnowledgeBlock{{Kind: "synthesis", MaterialIDs: ids}})
+	if len(blocks) > 0 {
+		v.Links = blocks[0].Links
+	}
+	v.AnswerHint = item.AnswerBasis
+	for _, link := range v.Links {
+		switch link.Kind {
+		case "excerpt":
+			v.AnswerHint = ""
+		case "practice_question":
+			// Older local enrollments prefixed the optional hint with citation IDs.
+			if strings.HasPrefix(v.AnswerHint, "原文依据片段：") {
+				_, v.AnswerHint, _ = strings.Cut(v.AnswerHint, "；AI 回忆提示（非原文）：")
+			}
+		}
+	}
+	return nil
+}
+
+func (srv *Server) loadDailyReviewLists(r *http.Request, data map[string]any) error {
+	ctx := r.Context()
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	if offset < 0 {
 		offset = 0
@@ -131,8 +157,7 @@ func (srv *Server) handleDailyReview(w http.ResponseWriter, r *http.Request) {
 	status := r.URL.Query().Get("status")
 	schedules, err := srv.store.ListReviewSchedules(ctx, status, offset)
 	if err != nil {
-		dailyReadError(w, err)
-		return
+		return err
 	}
 	next := -1
 	if len(schedules) > 50 {
@@ -154,8 +179,7 @@ func (srv *Server) handleDailyReview(w http.ResponseWriter, r *http.Request) {
 	}
 	history, err := srv.store.ListReviewSessions(ctx, historyOffset)
 	if err != nil {
-		dailyReadError(w, err)
-		return
+		return err
 	}
 	historyNext := -1
 	if len(history) > 50 {
@@ -165,13 +189,10 @@ func (srv *Server) handleDailyReview(w http.ResponseWriter, r *http.Request) {
 	data["History"], data["HistoryNext"] = history, historyNext
 	questions, err := srv.store.ListLearningQuestions(ctx, "", "")
 	if err != nil {
-		dailyReadError(w, err)
-		return
+		return err
 	}
 	data["Questions"] = questions
-	if err = srv.tmpl.Render(w, "daily_review.html", data); err != nil {
-		http.Error(w, "渲染每日回顾失败", 500)
-	}
+	return nil
 }
 
 func (srv *Server) dailyReviewError(w http.ResponseWriter, r *http.Request, err error) {

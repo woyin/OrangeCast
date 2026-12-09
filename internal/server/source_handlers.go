@@ -25,36 +25,7 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if len(rest) >= 2 && rest[0] == "export" {
-		srv.handleSourceExport(w, r)
-		return
-	}
-	if len(rest) >= 1 && rest[0] == "download" {
-		srv.handleDownloadMarkdown(w, r)
-		return
-	}
-	if len(rest) >= 2 && rest[0] == "dj" && rest[1] == "plan" {
-		srv.handleDJPlanGenerate(w, r)
-		return
-	}
-	if len(rest) >= 1 && rest[0] == "dj" {
-		srv.handleDJ(w, r)
-		return
-	}
-	if len(rest) >= 1 && rest[0] == "translation" {
-		srv.handleSourceTranslation(w, r)
-		return
-	}
-	if len(rest) >= 1 && rest[0] == "mindmap" {
-		srv.handleMindMapPage(w, r)
-		return
-	}
-	if len(rest) >= 2 && rest[0] == "versions" && rest[1] == "revert" {
-		srv.handleRevertVersion(w, r)
-		return
-	}
-	if len(rest) >= 1 && rest[0] == "versions" {
-		srv.handleVersions(w, r)
+	if srv.dispatchSourceDetail(w, r, rest) {
 		return
 	}
 
@@ -80,6 +51,64 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 		"SourceID":   sourceID,
 		"CSRF":       auth.CSRFValue(r),
 	}
+	if err := srv.populateSourcePlayback(r, sourceType, sourceID, data, audio); err != nil {
+		http.Error(w, "检查播放来源失败", 500)
+		return
+	}
+	if err := srv.populateSourceMaterial(r, sourceType, sourceID, data); err != nil {
+		http.Error(w, "读取来源使用记录失败："+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	srv.populateSourceActivity(r, sourceType, sourceID, data, status, segments)
+	srv.populateSourceMetadata(r, sourceType, sourceID, data)
+	// 已保存 Snip 区间（用于时间轴标记与快速跳转）
+	if snips, err := srv.store.ListLearningExcerptsForSource(r.Context(), sourceType, sourceID); err == nil && len(snips) > 0 {
+		data["SourceSnips"] = snips
+	}
+
+	// 当前转录版本下的说话人映射与页内双语对齐译文
+	if transcript != nil {
+		srv.populateSourceTranscript(r, sourceType, sourceID, data, transcript.Version, segments)
+	}
+	srv.populateSourceExport(r, data)
+	srv.tmpl.RenderView(w, r, "source_detail.html", data)
+}
+
+func (srv *Server) dispatchSourceDetail(w http.ResponseWriter, r *http.Request, rest []string) bool {
+	if len(rest) == 0 {
+		return false
+	}
+	switch rest[0] {
+	case "export":
+		if len(rest) < 2 {
+			return false
+		}
+		srv.handleSourceExport(w, r)
+	case "download":
+		srv.handleDownloadMarkdown(w, r)
+	case "dj":
+		if len(rest) >= 2 && rest[1] == "plan" {
+			srv.handleDJPlanGenerate(w, r)
+		} else {
+			srv.handleDJ(w, r)
+		}
+	case "translation":
+		srv.handleSourceTranslation(w, r)
+	case "mindmap":
+		srv.handleMindMapPage(w, r)
+	case "versions":
+		if len(rest) >= 2 && rest[1] == "revert" {
+			srv.handleRevertVersion(w, r)
+		} else {
+			srv.handleVersions(w, r)
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func (srv *Server) populateSourcePlayback(r *http.Request, sourceType models.SourceType, sourceID string, data map[string]any, audio *models.EvidenceAudio) error {
 	var audioSHA string
 	if audio != nil {
 		audioSHA = audio.SHA256
@@ -87,8 +116,7 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	identity, checkErr := srv.store.CheckListeningIdentity(r.Context(), models.ListeningQueueItem{SourceType: sourceType, SourceID: sourceID, Mode: "original", AudioSHA256: audioSHA})
 	if checkErr != nil {
-		http.Error(w, "检查播放来源失败", 500)
-		return
+		return checkErr
 	}
 	availability := &models.ListeningQueue{Items: []models.ListeningQueueItem{identity}}
 	srv.listeningQueueAvailability(r.Context(), availability)
@@ -96,6 +124,10 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 		data["AudioURL"] = ""
 		data["PlaybackUnavailable"] = availability.Items[0].Reason
 	}
+	return nil
+}
+
+func (srv *Server) populateSourceMaterial(r *http.Request, sourceType models.SourceType, sourceID string, data map[string]any) error {
 	if policy, err := srv.store.GetSourcePolicy(r.Context(), sourceType, sourceID); err == nil {
 		data["SourcePolicy"] = policy
 	}
@@ -119,12 +151,15 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 	// 此查询是导航主数据：错误必须显式 500，不得静默空状态。
 	usages, usageErr := srv.store.FindUsageBySource(r.Context(), sourceType, sourceID)
 	if usageErr != nil {
-		http.Error(w, "读取来源使用记录失败："+usageErr.Error(), http.StatusInternalServerError)
-		return
+		return usageErr
 	}
 	if len(usages) > 0 {
 		data["MaterialUsage"] = usages
 	}
+	return nil
+}
+
+func (srv *Server) populateSourceActivity(r *http.Request, sourceType models.SourceType, sourceID string, data map[string]any, status models.EpisodeProcessingStatus, segments []provider.Segment) {
 	// B09：分阶段进度（知识 / DJ 高光 / 解说），失败阶段带原因与重试入口。
 	if stages, err := srv.store.SourceStageStatuses(r.Context(), sourceType, sourceID); err == nil {
 		data["Stages"] = stages
@@ -147,87 +182,98 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 	if digests, err := srv.store.ListEpisodeDigestsForSource(r.Context(), sourceType, sourceID); err == nil {
 		data["SourceDigests"] = digests
 	}
+}
+
+func (srv *Server) populateSourceMetadata(r *http.Request, sourceType models.SourceType, sourceID string, data map[string]any) {
 	// 原始节目简介（Shownotes）、所属播客、外部来源链接与原厂时间轴章节
-	if sourceType == models.SourceEpisode {
-		if ep, err := srv.store.GetEpisodeByID(r.Context(), sourceID); err == nil {
-			if cleaned := cleanShownotesText(ep.Description); cleaned != "" {
-				data["Shownotes"] = cleaned
-			}
-			if links := ExtractShownotesLinks(ep.Description, 20); len(links) > 0 {
-				data["ShownotesLinks"] = links
-			}
-			if ep.PublishedAt != nil {
-				data["PublishedAt"] = *ep.PublishedAt
-			}
-			if len(ep.Chapters) > 0 {
-				data["ShownotesChapters"] = ep.Chapters
-			}
-			if pod, perr := srv.store.GetPodcastByID(r.Context(), ep.PodcastID); perr == nil {
-				data["PodcastID"] = pod.ID
-				data["PodcastTitle"] = pod.Title
-				// 封面来自播客元数据（PrimarySource 元数据组），不是 AI 生成物。
-				if pod.ImageURL != "" {
-					data["PodcastImageURL"] = pod.ImageURL
-				}
-			}
-			// 单集原始链接：只在 <guid> 本身是网页地址时使用（内部标识不能当链接）。
-			if link := episodeSourceLink(*ep); link != "" {
-				data["OriginalSourceURL"] = link
-			}
+	switch sourceType {
+	case models.SourceEpisode:
+		srv.populateEpisodeMetadata(r, sourceID, data)
+	case models.SourceUpload:
+		up, err := srv.store.GetUploadByID(r.Context(), sourceID)
+		if err != nil {
+			return
 		}
-	} else if sourceType == models.SourceUpload {
-		if up, err := srv.store.GetUploadByID(r.Context(), sourceID); err == nil {
-			if cleaned := cleanShownotesText(up.Description); cleaned != "" {
-				data["Shownotes"] = cleaned
-			}
-			if links := ExtractShownotesLinks(up.Description, 20); len(links) > 0 {
-				data["ShownotesLinks"] = links
-			}
-			if up.SourceURL != "" {
-				data["OriginalSourceURL"] = up.SourceURL
-			}
+		populateSourceShownotes(data, up.Description)
+		if up.SourceURL != "" {
+			data["OriginalSourceURL"] = up.SourceURL
 		}
 	}
+}
 
-	// 已保存 Snip 区间（用于时间轴标记与快速跳转）
-	if snips, err := srv.store.ListLearningExcerptsForSource(r.Context(), sourceType, sourceID); err == nil && len(snips) > 0 {
-		data["SourceSnips"] = snips
+func (srv *Server) populateEpisodeMetadata(r *http.Request, sourceID string, data map[string]any) {
+	ep, err := srv.store.GetEpisodeByID(r.Context(), sourceID)
+	if err != nil {
+		return
 	}
-
-	// 当前转录版本下的说话人映射与页内双语对齐译文
-	if trVer := transcript; trVer != nil {
-		data["CurrentTranscriptVersion"] = trVer.Version
-		speakerSet := map[string]bool{}
-		var speakers []string
-		for _, seg := range segments {
-			if seg.Speaker != "" && !speakerSet[seg.Speaker] {
-				speakerSet[seg.Speaker] = true
-				speakers = append(speakers, seg.Speaker)
-			}
-		}
-		if len(speakers) > 0 {
-			data["DetectedSpeakers"] = speakers
-			if spkMap, merr := srv.store.ListSpeakerMappings(r.Context(), sourceType, sourceID, trVer.Version); merr == nil {
-				data["SpeakerMappings"] = spkMap
-			}
-		}
-		if langs, lerr := srv.store.ListTranslationLanguages(r.Context(), sourceType, sourceID); lerr == nil && len(langs) > 0 {
-			data["TranslationLangs"] = langs
-			activeLang := strings.TrimSpace(r.URL.Query().Get("trans_lang"))
-			if activeLang == "" {
-				activeLang = langs[0]
-			}
-			if transMap, terr := srv.store.ListSegmentTranslations(r.Context(), sourceType, sourceID, trVer.Version, activeLang); terr == nil && len(transMap) > 0 {
-				data["ActiveTranslationLang"] = activeLang
-				plainTrans := map[string]string{}
-				for k, v := range transMap {
-					plainTrans[k] = v.Text
-				}
-				data["Translations"] = plainTrans
-			}
+	populateSourceShownotes(data, ep.Description)
+	if ep.PublishedAt != nil {
+		data["PublishedAt"] = *ep.PublishedAt
+	}
+	if len(ep.Chapters) > 0 {
+		data["ShownotesChapters"] = ep.Chapters
+	}
+	if pod, perr := srv.store.GetPodcastByID(r.Context(), ep.PodcastID); perr == nil {
+		data["PodcastID"] = pod.ID
+		data["PodcastTitle"] = pod.Title
+		// 封面来自播客元数据（PrimarySource 元数据组），不是 AI 生成物。
+		if pod.ImageURL != "" {
+			data["PodcastImageURL"] = pod.ImageURL
 		}
 	}
+	// 单集原始链接：只在 <guid> 本身是网页地址时使用（内部标识不能当链接）。
+	if link := episodeSourceLink(*ep); link != "" {
+		data["OriginalSourceURL"] = link
+	}
+}
 
+func populateSourceShownotes(data map[string]any, description string) {
+	if cleaned := cleanShownotesText(description); cleaned != "" {
+		data["Shownotes"] = cleaned
+	}
+	if links := ExtractShownotesLinks(description, 20); len(links) > 0 {
+		data["ShownotesLinks"] = links
+	}
+}
+
+func (srv *Server) populateSourceTranscript(r *http.Request, sourceType models.SourceType, sourceID string, data map[string]any, version int, segments []provider.Segment) {
+	data["CurrentTranscriptVersion"] = version
+	speakerSet := map[string]bool{}
+	var speakers []string
+	for _, seg := range segments {
+		if seg.Speaker != "" && !speakerSet[seg.Speaker] {
+			speakerSet[seg.Speaker] = true
+			speakers = append(speakers, seg.Speaker)
+		}
+	}
+	if len(speakers) > 0 {
+		data["DetectedSpeakers"] = speakers
+		if spkMap, merr := srv.store.ListSpeakerMappings(r.Context(), sourceType, sourceID, version); merr == nil {
+			data["SpeakerMappings"] = spkMap
+		}
+	}
+	srv.populateSourceTranslations(r, sourceType, sourceID, data, version)
+}
+
+func (srv *Server) populateSourceTranslations(r *http.Request, sourceType models.SourceType, sourceID string, data map[string]any, version int) {
+	if langs, lerr := srv.store.ListTranslationLanguages(r.Context(), sourceType, sourceID); lerr == nil && len(langs) > 0 {
+		data["TranslationLangs"] = langs
+		activeLang := strings.TrimSpace(r.URL.Query().Get("trans_lang"))
+		if activeLang == "" {
+			activeLang = langs[0]
+		}
+		if transMap, terr := srv.store.ListSegmentTranslations(r.Context(), sourceType, sourceID, version, activeLang); terr == nil && len(transMap) > 0 {
+			data["ActiveTranslationLang"] = activeLang
+			plainTrans := map[string]string{}
+			for k, v := range transMap {
+				plainTrans[k] = v.Text
+			}
+			data["Translations"] = plainTrans
+		}
+	}
+}
+
+func (srv *Server) populateSourceExport(r *http.Request, data map[string]any) {
 	data["ReadwiseEnabled"] = srv.readwise != nil && srv.readwise.Token != ""
 	data["ObsidianEnabled"] = srv.cfg.ObsidianExportDir != ""
 	data["NotionEnabled"] = srv.notion != nil && srv.notion.Token != "" && srv.notion.DatabaseID != ""
@@ -239,7 +285,6 @@ func (srv *Server) handleSourceDetail(w http.ResponseWriter, r *http.Request) {
 		data["ExportMsg"] = truncateRunes(msg, 200)
 		data["ExportFailed"] = r.URL.Query().Get("export_ok") != "1"
 	}
-	srv.tmpl.RenderView(w, r, "source_detail.html", data)
 }
 
 // highlightClipViews 把当前高光版本解析为可播放/可下载的片段视图。
