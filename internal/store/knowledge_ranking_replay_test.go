@@ -11,7 +11,7 @@ import (
 // Replay actual, public-fixture model scores through the production ordering
 // function. This has no network dependency and does not label its own answers.
 func TestKnowledgeJinaPaidCandidateReplayNonRegression(t *testing.T) {
-	path := "../../docs/superpowers/validation/jina-retrieval-v3/v35-raw.json"
+	path := "testdata/jina-retrieval-v3-raw.json"
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
