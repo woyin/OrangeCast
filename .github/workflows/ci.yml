@@ -127,8 +127,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: store
-            cmd: "go test -race -timeout 10m ./internal/store -run 'Race|Concurrency|Pool|Hybrid'"
+          - name: store-concurrency
+            cmd: "go test -race -timeout 10m ./internal/store -run 'Race|Concurrency|Pool'"
+            ffmpeg: false
+          - name: store-hybrid
+            cmd: "go test -race -timeout 10m ./internal/store -run Hybrid"
             ffmpeg: false
           - name: provider-linkimport
             cmd: "go test -race -timeout 10m ./internal/provider ./internal/linkimport"
@@ -170,6 +173,18 @@ jobs:
           if [[ -x "$HOME/.local/ffmpeg/ffmpeg" ]]; then
             echo "$HOME/.local/ffmpeg" >> "$GITHUB_PATH"
           fi
+
+      - name: Locate Go build cache
+        if: startsWith(matrix.name, 'store-')
+        id: race-build-cache
+        run: echo "path=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache store race builds
+        if: startsWith(matrix.name, 'store-')
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.race-build-cache.outputs.path }}
+          key: store-race-${{ matrix.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}-v1
 
       - name: Run race tests (${{ matrix.name }})
         run: ${{ matrix.cmd }}
